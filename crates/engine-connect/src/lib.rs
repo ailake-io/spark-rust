@@ -18,6 +18,9 @@ mod duckdb_plugin;
 mod jvm_plugin;
 pub use jvm_plugin::register_cluster_codec as register_jvm_cluster_codec;
 mod sql_params;
+mod session_vars;
+mod sql_commands;
+mod table_stats;
 mod ml_command;
 mod local_relation_cache;
 mod python_cogroup_map;
@@ -449,6 +452,8 @@ pub struct ConnectSession {
     file_view_relations: Arc<std::sync::Mutex<HashMap<String, proto::Relation>>>,
     /// `CREATE TEMPORARY FUNCTION`: lower-case name → class name.
     temp_functions: Arc<std::sync::Mutex<std::collections::BTreeMap<String, String>>>,
+    /// `DECLARE VARIABLE` values by lowercase name (`system.session`).
+    session_variables: Arc<std::sync::Mutex<Vec<(String, datafusion::common::ScalarValue)>>>,
     /// Python UDTFs registered by name through Spark Connect.
     registered_udtf: Arc<RwLock<HashMap<String, python_udf::RegisteredUdtf>>>,
     /// Lowercase names of registered Python UDFs (for SQL `name => value`).
@@ -864,6 +869,7 @@ impl ConnectSession {
             file_views: Arc::default(),
             file_view_relations: Arc::default(),
             temp_functions: Arc::default(),
+            session_variables: Arc::default(),
             registered_udtf: Arc::default(),
             python_udf_names: Arc::default(),
             ml_models: Arc::default(),
@@ -893,6 +899,7 @@ impl ConnectSession {
             file_views: Arc::default(),
             file_view_relations: Arc::default(),
             temp_functions: Arc::default(),
+            session_variables: Arc::default(),
             registered_udtf: Arc::default(),
             python_udf_names: Arc::default(),
             ml_models: Arc::default(),
@@ -4109,6 +4116,48 @@ impl ConnectSession {
     /// `spark.sql`: comandos de catálogo rodam no catálogo de sessão; o resto
     /// segue ao DataFusion.
     async fn run_sql(&self, query: &str) -> Result<NativeQuery, ConnectError> {
+        let rewritten = engine_sql::rewrite_identifier_clauses(query);
+        let query = rewritten.as_deref().unwrap_or(query);
+        if let Some(result) = Box::pin(self.run_session_variable_statement(query)).await? {
+            return Ok(result);
+        }
+        if let Some(result) = Box::pin(self.run_sql_command(query)).await? {
+            return Ok(result);
+        }
+        if let Some((create, mode, view, temporary)) = sql_commands::split_view_schema_mode(query) {
+            if temporary {
+                let carets = "^".repeat(query.trim_end().chars().count());
+                return Err(ConnectError::UnsupportedPlan(format!(
+                    "\n[UNSUPPORTED_FEATURE.TEMPORARY_VIEW_WITH_SCHEMA_BINDING_MODE] The feature is not supported: Temporary views cannot be created with the WITH SCHEMA clause. Recreate the temporary view when the underlying schema changes, or use a persisted view. SQLSTATE: 0A000\n== SQL (line 1, position 1) ==\n{}\n{carets}\n",
+                    query.trim_end()
+                )));
+            }
+            let result = Box::pin(self.run_sql(&create)).await?;
+            let (db, bare) = catalog::parse_table_identifier(&view, &self.current_database()?)?;
+            if let Some(mut entry) = self.catalog_table(&db, &bare)? {
+                entry.properties.insert(sql_commands::VIEW_SCHEMA_MODE_PROPERTY.into(), mode);
+                self.update_catalog(|catalog| catalog.put(entry))?;
+            }
+            return Ok(result);
+        }
+        if let Some((create, table, columns)) = sql_commands::split_table_cluster_by(query) {
+            let result = Box::pin(self.run_sql(&create)).await?;
+            let paths = serde_json::to_string(
+                &columns.iter().map(|c| vec![c.clone()]).collect::<Vec<_>>(),
+            )
+            .unwrap_or_default();
+            self.update_table_properties(&table, |properties| {
+                properties.insert("clusteringColumns".into(), paths);
+                Ok(())
+            })
+            .await?;
+            return Ok(result);
+        }
+        if let Some(message) = engine_sql::spark_rejected_syntax(query) {
+            return Err(ConnectError::UnsupportedPlan(message));
+        }
+        let substituted = self.substitute_session_variables(query);
+        let query = substituted.as_deref().unwrap_or(query);
         match self.run_sql_unmapped(query).await {
             Err(error) => Err(self.user_function_error(error, query)),
             ok => ok,
@@ -4197,6 +4246,9 @@ impl ConnectSession {
         let query = rewritten.as_deref().unwrap_or(query);
         if self.restricted && !restricted_sql_ok(query) {
             return Err(restricted_error("this SQL statement"));
+        }
+        if let Some(error) = self.unsupported_table_operation(query)? {
+            return Err(error);
         }
         let file_tables = self.catalog_tables_as_files(query).await?;
         let query = file_tables.as_deref().unwrap_or(query);
@@ -4297,6 +4349,23 @@ impl ConnectSession {
         if let Some(udtf_query) = self.try_run_registered_udtf_sql(query).await? {
             return Ok(udtf_query);
         }
+        // `INSERT INTO t BY NAME <query>`: the query's column names become
+        // the column list.
+        let by_name;
+        let query = match insert_by_name_parts(query) {
+            Some((head, source)) => {
+                let planned = self.sql.sql(source).await?;
+                let names = planned
+                    .arrow_schema()
+                    .fields()
+                    .iter()
+                    .map(|field| quote_sql_identifier(field.name()))
+                    .collect::<Vec<_>>();
+                by_name = format!("{head} ({}) {source}", names.join(", "));
+                by_name.as_str()
+            }
+            None => query,
+        };
         if self.try_insert_into_catalog_table(query).await? {
             return Ok(self.sql.read_batches(
                 Arc::new(datafusion::arrow::datatypes::Schema::empty()),
@@ -4736,7 +4805,10 @@ impl ConnectSession {
                         ),
                     ];
                     if extended {
-                        for key in [
+                        let stats = catalog_table
+                            .as_ref()
+                            .and_then(|table| table_stats::column_statistics(table, field.name()));
+                        for (index, key) in [
                             "min",
                             "max",
                             "num_nulls",
@@ -4744,8 +4816,15 @@ impl ConnectSession {
                             "avg_col_len",
                             "max_col_len",
                             "histogram",
-                        ] {
-                            info.push((key.to_owned(), "NULL".to_owned()));
+                        ]
+                        .into_iter()
+                        .enumerate()
+                        {
+                            let value = stats
+                                .as_ref()
+                                .and_then(|values| values.get(index).cloned())
+                                .unwrap_or_else(|| "NULL".to_owned());
+                            info.push((key.to_owned(), value));
                         }
                     }
                     let schema = Arc::new(Schema::new(vec![
@@ -4800,6 +4879,17 @@ impl ConnectSession {
                         describe(&mut rows, field)?;
                     }
                 }
+                if let Some(columns) = catalog_table.as_ref().and_then(catalog::clustering_columns) {
+                    rows.push(("# Clustering Information".into(), String::new(), Some(String::new())));
+                    rows.push(("# col_name".into(), "data_type".into(), Some("comment".into())));
+                    for column in &columns {
+                        if let Some(field) =
+                            schema.fields().iter().find(|field| field.name().eq_ignore_ascii_case(column))
+                        {
+                            describe(&mut rows, field)?;
+                        }
+                    }
+                }
                 if let (true, Some(table)) = (extended, &catalog_table) {
                     let mut detail = |key: &str, value: String| {
                         rows.push((key.into(), value, Some(String::new())));
@@ -4826,7 +4916,14 @@ impl ConnectSession {
                             .unwrap_or_default();
                         detail("View Text", original.clone());
                         detail("View Original Text", original);
-                        detail("View Schema Mode", "COMPENSATION".into());
+                        detail(
+                            "View Schema Mode",
+                            table
+                                .properties
+                                .get(sql_commands::VIEW_SCHEMA_MODE_PROPERTY)
+                                .cloned()
+                                .unwrap_or_else(|| "COMPENSATION".into()),
+                        );
                         detail(
                             "View Catalog and Namespace",
                             format!(
@@ -4913,6 +5010,11 @@ impl ConnectSession {
                                     .join(", ")
                             ),
                         );
+                    }
+                    if let Some(text) =
+                        table_stats::table_statistics(table).and_then(|stats| table_stats::statistics_text(&stats))
+                    {
+                        detail("Statistics", text);
                     }
                     detail(
                         "Location",
@@ -8188,9 +8290,8 @@ impl ConnectSession {
             let statement = catalog::show_create_table(&table, &schema, &spark_type_name);
             return rows(&["createtab_stmt"], vec![vec![statement]]).map(Some);
         }
-        // Statistics are not kept: ANALYZE only checks the table exists.
         if let Some(rest) = rest_after("ANALYZE TABLE ") {
-            self.resolve_table_only(&table_word(rest), "ANALYZE TABLE").await?;
+            self.analyze_table(rest, &table_word(rest)).await?;
             return rows(&[], Vec::new()).map(Some);
         }
         if let Some(rest) = rest_after("SHOW TABLE EXTENDED ") {
@@ -12207,12 +12308,21 @@ impl ConnectSession {
                         let first = paths.next().ok_or_else(|| {
                             ConnectError::UnsupportedPlan("file data source has no path".into())
                         })?;
+                        // The streaming file source consumes its own options;
+                        // the reader never sees them.
+                        let streaming_options;
+                        let options = if read.is_streaming {
+                            streaming_options = streaming::without_file_source_options(&source.options);
+                            &streaming_options
+                        } else {
+                            &source.options
+                        };
                         let mut query = self
-                            .read_data_source(&format, first, &source.options, schema)
+                            .read_data_source(&format, first, options, schema)
                             .await?;
                         for path in paths {
                             let next = self
-                                .read_data_source(&format, path, &source.options, schema)
+                                .read_data_source(&format, path, options, schema)
                                 .await?;
                             query = query.union(&next).map_err(ConnectError::Sql)?;
                         }
@@ -14993,8 +15103,48 @@ impl ConnectSession {
                     let root = with.root.as_deref().ok_or_else(|| {
                         ConnectError::UnsupportedPlan("WithRelations has no root".into())
                     })?;
-                    // The outer query's columns, visible to correlated subqueries.
                     use proto::relation::RelType as R;
+                    // `spark.sql("... {df} ...", df=df)`: each DataFrame is a
+                    // named reference visible only to this query, as Spark's
+                    // CTE-like resolution of SQL with references.
+                    if matches!(root.rel_type, Some(R::Sql(_)))
+                        && !with.references.is_empty()
+                        && with
+                            .references
+                            .iter()
+                            .all(|r| matches!(&r.rel_type, Some(R::SubqueryAlias(a)) if a.input.is_some()))
+                    {
+                        let mut registered = Vec::new();
+                        let mut result = Ok(());
+                        for reference in &with.references {
+                            let Some(R::SubqueryAlias(alias)) = &reference.rel_type else {
+                                continue;
+                            };
+                            let Some(input) = alias.input.as_deref() else { continue };
+                            match self.plan_relation(input).await {
+                                Ok(query) => {
+                                    if let Err(error) = self.sql.register_view(&alias.alias, &query, true) {
+                                        result = Err(ConnectError::Sql(error));
+                                        break;
+                                    }
+                                    registered.push(alias.alias.clone());
+                                }
+                                Err(error) => {
+                                    result = Err(error);
+                                    break;
+                                }
+                            }
+                        }
+                        let planned = match result {
+                            Ok(()) => self.plan_relation(root).await,
+                            Err(error) => Err(error),
+                        };
+                        for name in registered {
+                            let _ = self.sql.deregister_table(&name);
+                        }
+                        return planned;
+                    }
+                    // The outer query's columns, visible to correlated subqueries.
                     let outer_input = match &root.rel_type {
                         Some(R::Filter(x)) => x.input.as_deref(),
                         Some(R::Project(x)) => x.input.as_deref(),
@@ -15052,6 +15202,159 @@ impl ConnectSession {
         self.sync_catalog_tables().await?;
         Ok(self.run_sql(statement).await?.collect().await?)
     }
+}
+
+impl ConnectSession {
+    /// Spark's `UNSUPPORTED_FEATURE.*` for operations its file-source tables
+    /// (session catalog, V1) cannot run: row-level DML, `REPLACE WHERE`,
+    /// time travel and generated columns. Delta and Iceberg tables proceed.
+    fn unsupported_table_operation(&self, sql: &str) -> Result<Option<ConnectError>, ConnectError> {
+        let tokens: Vec<&str> = sql.split_whitespace().collect();
+        let lower: Vec<String> = tokens.iter().map(|t| t.to_ascii_lowercase()).collect();
+        let at = |i: usize| lower.get(i).map(String::as_str).unwrap_or("");
+        // The session catalog has no procedures.
+        if at(0) == "show" && at(1).trim_end_matches(';') == "procedures" {
+            return Ok(Some(ConnectError::UnsupportedPlan(
+                "[MISSING_CATALOG_ABILITY.PROCEDURES] Catalog spark_catalog does not support procedures. SQLSTATE: 0A000".into(),
+            )));
+        }
+        if at(0) == "call" {
+            let name = sql.trim_start()[4..].trim_start();
+            let name = name.split('(').next().unwrap_or("").trim();
+            let parts = name
+                .split('.')
+                .map(|part| format!("`{}`", part.trim().trim_matches('`').replace('`', "``")))
+                .collect::<Vec<_>>()
+                .join(".");
+            return Ok(Some(ConnectError::UnsupportedPlan(format!(
+                "[UNRESOLVED_ROUTINE] Cannot resolve routine {parts} on search path [`system`.`builtin`, `system`.`session`, `spark_catalog`.`{}`]. SQLSTATE: 42883; line 1 pos 0",
+                self.current_database()?
+            ))));
+        }
+        // Hive table formats need Hive support (`STORED AS`, `ROW FORMAT`).
+        if at(0) == "create"
+            && lower.iter().any(|t| t == "table")
+            && !lower.iter().any(|t| t == "using")
+            && (lower.windows(2).any(|w| w == ["stored", "as"])
+                || lower.windows(2).any(|w| w == ["row", "format"]))
+        {
+            return Ok(Some(ConnectError::UnsupportedPlan(
+                "[NOT_SUPPORTED_COMMAND_WITHOUT_HIVE_SUPPORT] CREATE Hive TABLE (AS SELECT) is not supported, if you want to enable it, please set \"spark.sql.catalogImplementation\" to \"hive\". SQLSTATE: 0A000".into(),
+            )));
+        }
+        let table_at = |i: usize| -> Option<String> {
+            let raw = tokens.get(i)?;
+            let name = raw.trim_end_matches([';', ',', ')']).split('(').next()?.to_string();
+            (!name.is_empty()).then_some(name)
+        };
+        let (table, operation, unsupported_operation) = match at(0) {
+            "update" => (table_at(1), "UPDATE TABLE", true),
+            "delete" if at(1) == "from" => (table_at(2), "DELETE", false),
+            "merge" if at(1) == "into" => (table_at(2), "MERGE INTO TABLE", true),
+            "insert" if at(1) == "into" => {
+                let name = if at(2) == "table" { 3 } else { 2 };
+                if at(name + 1) == "replace" && at(name + 2) == "where" {
+                    (table_at(name), "INSERT INTO ... REPLACE WHERE", false)
+                } else {
+                    (None, "", false)
+                }
+            }
+            "create" if lower.iter().any(|t| t == "generated") => {
+                let mut i = 1;
+                while matches!(at(i), "or" | "replace" | "external") {
+                    i += 1;
+                }
+                if at(i) != "table" {
+                    (None, "", false)
+                } else {
+                    i += 1;
+                    if at(i) == "if" && at(i + 1) == "not" && at(i + 2) == "exists" {
+                        i += 3;
+                    }
+                    let generated = lower.windows(3).any(|w| w == ["generated", "always", "as"]);
+                    let provider = lower
+                        .iter()
+                        .position(|t| t == "using")
+                        .map(|p| at(p + 1).trim_end_matches(';').to_string());
+                    if generated
+                        && provider.as_deref().is_some_and(|p| !matches!(p, "delta" | "iceberg"))
+                    {
+                        let name = table_at(i).unwrap_or_default();
+                        let (db, bare) =
+                            catalog::parse_table_identifier(&name, &self.current_database()?)?;
+                        return Ok(Some(ConnectError::UnsupportedPlan(format!(
+                            "[UNSUPPORTED_FEATURE.TABLE_OPERATION] The feature is not supported: Table `spark_catalog`.`{db}`.`{bare}` does not support generated columns. Please check the current catalog and namespace to make sure the qualified table name is expected, and also check the catalog implementation which is configured by \"spark.sql.catalog\". SQLSTATE: 0A000"
+                        ))));
+                    }
+                    (None, "", false)
+                }
+            }
+            _ => (None, "", false),
+        };
+        let time_travel = lower.windows(3).position(|w| {
+            matches!(w[0].as_str(), "version" | "timestamp") && w[1] == "as" && w[2] == "of"
+        });
+        let (table, time_travel) = match (table, time_travel) {
+            (Some(table), _) => (table, false),
+            (None, Some(i)) if i > 0 => match table_at(i - 1) {
+                Some(table) => (table, true),
+                None => return Ok(None),
+            },
+            _ => return Ok(None),
+        };
+        let (db, bare) = catalog::parse_table_identifier(&table, &self.current_database()?)?;
+        let Some(target) = self.catalog_table(&db, &bare)? else {
+            return Ok(None);
+        };
+        if matches!(target.provider.to_ascii_lowercase().as_str(), "delta" | "iceberg") {
+            return Ok(None);
+        }
+        let name = target.quoted_name();
+        let message = if time_travel {
+            format!("[UNSUPPORTED_FEATURE.TIME_TRAVEL] The feature is not supported: Time travel on the relation: {name}. SQLSTATE: 0A000")
+        } else {
+            let text = format!("[UNSUPPORTED_FEATURE.TABLE_OPERATION] The feature is not supported: Table {name} does not support {operation}. Please check the current catalog and namespace to make sure the qualified table name is expected, and also check the catalog implementation which is configured by \"spark.sql.catalog\". SQLSTATE: 0A000");
+            if unsupported_operation {
+                format!("{JVM_EXCEPTION_PREFIX}org.apache.spark.SparkUnsupportedOperationException,java.lang.UnsupportedOperationException] {text}")
+            } else {
+                text
+            }
+        };
+        Ok(Some(ConnectError::UnsupportedPlan(message)))
+    }
+}
+
+/// `INSERT INTO|OVERWRITE [TABLE] name BY NAME <query>` split into the
+/// statement head (through the table name) and the query.
+fn insert_by_name_parts(sql: &str) -> Option<(&str, &str)> {
+    fn word<'a>(text: &'a str, expected: &str) -> Option<&'a str> {
+        let text = text.trim_start();
+        let head = text.get(..expected.len())?;
+        let rest = &text[expected.len()..];
+        (head.eq_ignore_ascii_case(expected) && rest.starts_with(char::is_whitespace))
+            .then_some(rest)
+    }
+    let rest = word(sql, "INSERT")?;
+    let rest = word(rest, "INTO").or_else(|| word(rest, "OVERWRITE"))?;
+    let rest = word(rest, "TABLE").unwrap_or(rest).trim_start();
+    // The table name runs to the first whitespace outside backticks.
+    let mut quoted = false;
+    let end = rest
+        .char_indices()
+        .find(|(_, c)| {
+            if *c == '`' {
+                quoted = !quoted;
+            }
+            !quoted && c.is_whitespace()
+        })
+        .map(|(i, _)| i)?;
+    let after_name = &rest[end..];
+    let source = word(word(after_name, "BY")?, "NAME")?.trim_start();
+    if source.is_empty() {
+        return None;
+    }
+    let head = &sql[..sql.len() - after_name.len()];
+    Some((head.trim_end(), source))
 }
 
 fn resolve_approx_quantile_columns(

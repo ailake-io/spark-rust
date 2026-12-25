@@ -1501,6 +1501,13 @@ fn concat_by_multi_lines(items: &[String]) -> String {
 }
 
 /// `ShowCreateTableCommand.showCreateDataSourceTable` do Spark 4.3.
+/// `CREATE TABLE ... CLUSTER BY` columns (Spark's `clusteringColumns`
+/// property: a JSON list of name paths).
+pub(crate) fn clustering_columns(table: &CatalogTable) -> Option<Vec<String>> {
+    let paths: Vec<Vec<String>> = serde_json::from_str(table.properties.get("clusteringColumns")?).ok()?;
+    (!paths.is_empty()).then(|| paths.iter().map(|path| path.join(".")).collect())
+}
+
 pub(crate) fn show_create_table(
     table: &CatalogTable,
     schema: &datafusion::arrow::datatypes::Schema,
@@ -1558,6 +1565,9 @@ pub(crate) fn show_create_table(
             "PARTITIONED BY ({})\n",
             table.partition_columns.join(", ")
         ));
+    }
+    if let Some(columns) = clustering_columns(table) {
+        out.push_str(&format!("PARTITIONED BY (cluster_by({}))\n", columns.join(", ")));
     }
     if let Some(spec) = table
         .bucket_spec
@@ -1637,7 +1647,11 @@ fn show_create_view(
         .get("viewOriginalText")
         .or_else(|| table.options.get("viewText"))
         .map_or("", String::as_str);
-    out.push_str(&format!("WITH SCHEMA COMPENSATION\nAS {text}\n"));
+    let mode = table
+        .properties
+        .get(crate::sql_commands::VIEW_SCHEMA_MODE_PROPERTY)
+        .map_or("COMPENSATION", String::as_str);
+    out.push_str(&format!("WITH SCHEMA {mode}\nAS {text}\n"));
     out
 }
 

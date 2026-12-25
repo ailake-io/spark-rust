@@ -167,6 +167,19 @@ fn rewrite(expr: Expr, schema: &DFSchema, ansi: bool) -> Result<Transformed<Expr
         Expr::Not(inner) if inner.get_type(schema).is_ok_and(|t| is_string(&t)) => Ok(
             Transformed::yes(Expr::Not(Box::new(cast_branch(*inner, &DataType::Boolean, schema)?))),
         ),
+        // `int_col LIKE '1%'`: Spark casts a non-string operand to STRING.
+        Expr::Like(mut like)
+            if like.expr.get_type(schema).is_ok_and(|t| {
+                !is_string(&t)
+                    && !matches!(
+                        t,
+                        DataType::Null | DataType::Binary | DataType::LargeBinary | DataType::BinaryView
+                    )
+            }) =>
+        {
+            like.expr = Box::new(cast_branch(*like.expr, &DataType::Utf8, schema)?);
+            Ok(Transformed::yes(Expr::Like(like)))
+        }
         Expr::Between(between) => rewrite_between(between, schema, ansi),
         Expr::InList(in_list) => rewrite_in_list(in_list, schema, ansi),
         Expr::ScalarFunction(function) => rewrite_branch_function(function, schema, ansi),

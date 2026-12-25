@@ -736,6 +736,16 @@ fn exception_override(class: &str, message: &str) -> Option<&'static [&'static s
             "java.lang.Exception",
             "java.lang.Throwable",
         ]),
+        "UNSUPPORTED_FEATURE.TEMPORARY_VIEW_WITH_SCHEMA_BINDING_MODE" => Some(&[
+            "org.apache.spark.sql.catalyst.parser.ParseException",
+            "org.apache.spark.sql.AnalysisException",
+            "java.lang.Exception",
+            "java.lang.Throwable",
+        ]),
+        "UNSUPPORTED_FEATURE.TABLE_OPERATION"
+        | "UNSUPPORTED_FEATURE.TIME_TRAVEL"
+        | "MISSING_CATALOG_ABILITY.PROCEDURES"
+        | "NOT_SUPPORTED_COMMAND_WITHOUT_HIVE_SUPPORT" => Some(ANALYSIS),
         "INVALID_PARAMETER_VALUE.START"
         | "INVALID_PARAMETER_VALUE.REGEX_GROUP_INDEX"
         | "INVALID_PARAMETER_VALUE.PATTERN"

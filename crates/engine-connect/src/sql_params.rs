@@ -28,15 +28,23 @@ pub(crate) fn bind_sql_parameters(sql: &proto::Sql) -> Result<String, ConnectErr
     for expression in &sql.pos_arguments {
         positional.push(expression_sql(expression)?);
     }
+    bind_parameters(&sql.query, &named, &positional)
+}
+
+/// `query` with its `:name` / `?` markers bound to SQL texts.
+pub(crate) fn bind_parameters(
+    query: &str,
+    named: &[(String, String)],
+    positional: &[String],
+) -> Result<String, ConnectError> {
     if named.is_empty() && positional.is_empty() {
-        return Ok(sql.query.clone());
+        return Ok(query.to_owned());
     }
     if !named.is_empty() && !positional.is_empty() {
         return Err(unsupported(
             "[INVALID_QUERY_MIXED_QUERY_PARAMETERS] Parameterized query must either use positional, or named parameters, but not both. SQLSTATE: 42613".into(),
         ));
     }
-    let query = &sql.query;
     let tokens = Tokenizer::new(&GenericDialect {}, query)
         .tokenize_with_location()
         .map_err(|error| {
@@ -98,8 +106,12 @@ pub(crate) fn bind_sql_parameters(sql: &proto::Sql) -> Result<String, ConnectErr
                 continue;
             }
             let value = positional.get(next_position).ok_or_else(|| {
+                // Spark names a positional marker by its character offset.
+                let at = query[..offset(token.span.start.line, token.span.start.column)]
+                    .chars()
+                    .count();
                 unsupported(format!(
-                    "[UNBOUND_SQL_PARAMETER] Found the unbound parameter: _{next_position}. Please, fix `args` and provide a mapping of the parameter to either a SQL literal or collection constructor functions such as `map()`, `array()`, `struct()`. SQLSTATE: 42P02"
+                    "[UNBOUND_SQL_PARAMETER] Found the unbound parameter: _{at}. Please, fix `args` and provide a mapping of the parameter to either a SQL literal or collection constructor functions such as `map()`, `array()`, `struct()`. SQLSTATE: 42P02"
                 ))
             })?;
             next_position += 1;

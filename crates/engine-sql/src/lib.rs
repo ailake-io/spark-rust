@@ -120,6 +120,18 @@ mod spark_ml_regex_tokenizer;
 mod spark_ml_stop_words_remover;
 mod spark_ml_string_indexer;
 mod spark_names;
+mod spark_order_by_all;
+mod spark_unpivot;
+mod spark_generator_aliases;
+mod spark_sort_by;
+mod spark_rejected_syntax;
+pub use spark_rejected_syntax::spark_rejected_syntax;
+mod spark_variant_colon;
+mod spark_session_variables;
+pub use spark_session_variables::{literal_sql as spark_literal_sql, substitute_session_variables};
+pub use spark_error_sql::type_sql as spark_type_sql;
+mod spark_identifier_clause;
+pub use spark_identifier_clause::rewrite_identifier_clauses;
 mod spark_nondeterministic;
 mod spark_nullability;
 pub use spark_nondeterministic::{
@@ -21724,6 +21736,34 @@ impl NativeSession {
                 );
             }
             if let Some(rewritten) = spark_pivot::rewrite_pivots(query, &columns) {
+                return Box::pin(self.sql_normalized(&rewritten)).await;
+            }
+        }
+        if let Some(rewritten) = spark_generator_aliases::rewrite_generator_aliases(query) {
+            return Box::pin(self.sql_normalized(&rewritten)).await;
+        }
+        if let Some(rewritten) = spark_sort_by::rewrite_sort_by(query) {
+            return Box::pin(self.sql_normalized(&rewritten)).await;
+        }
+        if let Some(rewritten) =
+            spark_variant_colon::rewrite_variant_colon(query, self.session_time_zone().as_deref())
+        {
+            return Box::pin(self.sql_normalized(&rewritten)).await;
+        }
+        if let Some(sources) = spark_unpivot::unpivot_sources(query) {
+            let mut columns = Vec::with_capacity(sources.len());
+            for source in sources {
+                let planned = Box::pin(self.sql_normalized(&format!("SELECT * FROM {source}"))).await?;
+                columns.push(planned.schema().fields().iter().map(|f| f.name().clone()).collect::<Vec<_>>());
+            }
+            if let Some(rewritten) = spark_unpivot::rewrite_unpivots(query, &columns) {
+                return Box::pin(self.sql_normalized(&rewritten)).await;
+            }
+        }
+        if let Some(source) = spark_order_by_all::source_query(query) {
+            let planned = Box::pin(self.sql_normalized(&source)).await?;
+            let columns = planned.schema().fields().len();
+            if let Some(rewritten) = spark_order_by_all::rewrite(query, columns) {
                 return Box::pin(self.sql_normalized(&rewritten)).await;
             }
         }

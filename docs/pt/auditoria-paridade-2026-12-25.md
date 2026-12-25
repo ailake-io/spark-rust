@@ -12,47 +12,46 @@ funções SQL, suítes s7–s20, DDL, erros q1–q8, streaming). Esta lista é o
 
 ## SQL: comandos e sintaxe que o Spark aceita e o spark-rust recusa
 
+Fechados nesta rodada (sonda igual ao Spark, salvo a nota):
+
+- `DECLARE [OR REPLACE] VARIABLE`, `SET VAR` (lista e tupla de subquery), `DROP TEMPORARY VARIABLE`, referência `v`/`session.v`/`system.session.v` com o nome de saída do Spark (`variablereference(system.session.v=5)`), erros `VARIABLE_ALREADY_EXISTS`/`VARIABLE_NOT_FOUND`/`UNRESOLVED_VARIABLE`. Nota: nome igual a coluna é tomado como variável (Spark prefere a coluna).
+- `EXECUTE IMMEDIATE` com literal ou variável, `USING` posicional/nomeado, `INTO`; `UNBOUND_SQL_PARAMETER` com o nome `_<offset>` do Spark.
+- `IDENTIFIER(...)`, `UNPIVOT [INCLUDE NULLS]`, `ORDER BY ALL`, `SELECT gen(...) AS (x, y)`, `INSERT ... BY NAME`, `NATURAL JOIN`, `LIKE ANY` sobre INT.
+- Caminho de VARIANT `v:a.b[1]` (vira `variant_get`, alias do Spark). Nota: dentro de expressão o nome inclui `AS chave` como o Spark.
+- `CLUSTER BY`/`DISTRIBUTE BY`/`SORT BY` em SELECT: mesmas linhas; a ordem é global (Spark ordena por partição).
+- `INSERT OVERWRITE [LOCAL] DIRECTORY ... USING fmt [OPTIONS]`; forma Hive dá `NOT_SUPPORTED_COMMAND_WITHOUT_HIVE_SUPPORT`.
+- `ADD FILE(S)/JAR(S)/ARCHIVE`, `LIST FILE(S)/JAR(S)/ARCHIVE(S)`. Nota: `LIST JARS` mostra `file:` (o Spark mostra a URL do servidor de arquivos).
+- `SHOW CURRENT NAMESPACE`.
+- `CREATE VIEW ... WITH SCHEMA BINDING|COMPENSATION|[TYPE] EVOLUTION` (modo no DESCRIBE e no SHOW CREATE TABLE; view temporária recusada como no Spark).
+- `CREATE TABLE ... CLUSTER BY (cols)` (`clusteringColumns`, `# Clustering Information`, `PARTITIONED BY (cluster_by(...))`).
+- `ANALYZE TABLE ... COMPUTE STATISTICS [NOSCAN | FOR COLUMNS | FOR ALL COLUMNS]`: estatísticas de coluna no `DESCRIBE EXTENDED t col` iguais; `Statistics` no DESCRIBE da tabela (bytes dependem do escritor). Uma escrita apaga as estatísticas, como no Spark.
+- `SELECT TRANSFORM(...) USING 'script' [AS ...]` (formato de linha padrão; `ROW FORMAT` ainda não).
+
+Ainda abertos:
+
 | Caso | spark-rust hoje |
 | --- | --- |
-| `DECLARE VARIABLE`, `SET VAR`, uso de variável de sessão | erro de sintaxe |
-| `EXECUTE IMMEDIATE '...' USING ...` | "USING is not supported" |
 | SQL scripting (`BEGIN ... DECLARE ... WHILE ... END`) | erro de sintaxe |
 | `CREATE [TEMPORARY] FUNCTION f(x INT) RETURNS INT RETURN ...` (UDF SQL escalar) e `RETURNS TABLE(...)` (UDTF SQL) | erro de sintaxe |
-| `IDENTIFIER('t')` em FROM, select, CREATE/DROP | função de tabela não encontrada / sintaxe |
-| `UNPIVOT` em SQL (com `INCLUDE NULLS`) | nó AST não suportado |
-| `ORDER BY ALL` (também com `GROUP BY ALL`) | `UNRESOLVED_COLUMN` |
-| `CLUSTER BY`, `DISTRIBUTE BY ... SORT BY` em SELECT | "not implemented" |
 | `COLLATE` / collations (`utf8_lcase`, `unicode_ci`, `collation()`) | nó AST não suportado |
-| Caminho de VARIANT `v:a.b[1]` (e `::tipo` depois) | operador `Colon` não suportado |
-| `NATURAL JOIN` | nome de campo duplicado |
-| `SELECT explode(...) AS (x)` (alias entre parênteses) | "multiple aliases" |
-| `TRANSFORM(...) USING 'script'` | erro de sintaxe |
-| `INSERT INTO t BY NAME ...` | erro de sintaxe |
-| `INSERT OVERWRITE DIRECTORY ... USING fmt` | erro de sintaxe |
-| `ADD JAR`/`ADD FILE`/`LIST FILES`/`LIST JARS`, `SET -v` | erro de sintaxe |
-| `SHOW CURRENT NAMESPACE` | erro de planejamento |
-| `CREATE VIEW ... WITH SCHEMA EVOLUTION` | erro de sintaxe |
-| `CREATE TABLE ... CLUSTER BY (col)` | erro de sintaxe |
-| `ANALYZE TABLE ... FOR ALL COLUMNS` e estatísticas de coluna em `DESCRIBE EXTENDED t col` | estatísticas ficam NULL |
-| `LIKE ANY (...)` sobre coluna INT | sem coerção para STRING |
-| `SET` sem argumento | lista só 4 chaves; `conf.getAll` idem |
+| `TRANSFORM ... ROW FORMAT DELIMITED` | erro de sintaxe |
+| `SET -v` e `SET` sem argumento | `SET -v` não existe; `SET` lista só 4 chaves (`conf.getAll` idem) |
 
 ## SQL: o Spark recusa e o spark-rust aceita, ou classe de erro diferente
 
-- `UPDATE`/`DELETE`/`MERGE` em tabela parquet: Spark `UNSUPPORTED_FEATURE.TABLE_OPERATION`; nosso texto é outro.
-- `INSERT ... REPLACE WHERE`, `VERSION AS OF`, `CALL`, `SHOW PROCEDURES`, Hive `STORED AS`/`ROW FORMAT`: Spark dá classe própria (`UNSUPPORTED_FEATURE.*`, `MISSING_CATALOG_ABILITY.PROCEDURES`, `NOT_SUPPORTED_COMMAND_WITHOUT_HIVE_SUPPORT`, `UNRESOLVED_ROUTINE`); nós, sintaxe ou "not implemented".
-- Coluna `GENERATED ALWAYS AS` em parquet: Spark recusa; nós criamos.
+Fechados: `UPDATE`/`DELETE`/`MERGE`/`INSERT ... REPLACE WHERE` (`UNSUPPORTED_FEATURE.TABLE_OPERATION`, com a classe Java de cada um), `VERSION|TIMESTAMP AS OF` (`UNSUPPORTED_FEATURE.TIME_TRAVEL`), `CALL` (`UNRESOLVED_ROUTINE`), `SHOW PROCEDURES` (`MISSING_CATALOG_ABILITY.PROCEDURES`), `STORED AS`/`ROW FORMAT` (`NOT_SUPPORTED_COMMAND_WITHOUT_HIVE_SUPPORT`, sem o plano que o Spark anexa), coluna `GENERATED ALWAYS AS` em parquet, `= ANY (subquery)`, `UNION BY NAME`, `TABLESAMPLE` sobre função de tabela (`PARSE_SYNTAX_ERROR` na mesma posição).
+
+Ainda abertos:
+
 - `writeTo(t).createOrReplace()` em tabela do catálogo de sessão: Spark recusa (`REPLACE TABLE AS SELECT`); nós gravamos.
-- `= ANY (subquery)`, `UNION BY NAME`, `TABLESAMPLE (n ROWS)`/`(BUCKET x OUT OF y)` sobre `range()`: Spark dá erro de sintaxe; nós executamos.
-- `:p` sem valor: Spark `UNBOUND_SQL_PARAMETER`; nós erro de execução.
 - Tipo de exceção: `dropDuplicatesWithinWatermark` em batch e `TIME` desligado saem como `SparkException`/`SparkRuntimeException` em vez de `AnalysisException` (mesmo texto).
 - `reflect`/`java_method`/`try_reflect` com classes Java (`Math.abs`, `String.valueOf`): sem JVM falham (ou `try_reflect` dá NULL).
+- Erros de análise: o Spark anexa o plano lógico (`'Project ...`) ao texto; nós não.
 
 ## DataFrame / Connect
 
 - `mapInPandas(..., barrier=True)` (e `mapInArrow`): recusado ("barrier execution is not supported by the local Rust scheduler").
-- `groupBy().cogroup().applyInPandas`: falha no worker (`Cannot convert pyarrow.lib.ChunkedArray to pyarrow.lib.Array`).
-- `spark.sql("... {d}", d=df)` (DataFrame como argumento): `TABLE_OR_VIEW_NOT_FOUND` da view temporária do cliente.
+- Corrigidos: `groupBy().cogroup().applyInPandas` e `mapInPandas` com pandas 3 (colunas `str` em pyarrow: lote montado por `combine_chunks`); `spark.sql("... {d}", d=df)`.
 - Tipo `GEOMETRY`: `st_geomfromwkb` devolve BINARY; Spark devolve `GeometryType(0)`.
 - Escrita Avro (`format("avro").save`) e tabela `iceberg` por `writeTo`: recusadas pelo escritor nativo.
 - `explain` (todos os modos): texto do plano do DataFusion, não do Catalyst.
@@ -72,14 +71,14 @@ Igual ao Spark nesta rodada: describe/summary, stat (`corr`, `cov`, `crosstab`, 
 - `Summarizer`: função `aggregate_metrics` não registrada.
 - `Imputer`, `RFormula`, `TargetEncoder`, `FPGrowth`: procuram a coluna `features` que não existe no DataFrame.
 - `StopWordsRemover`/`NGram` e `PipelineModel.load`: objeto `______ML_CONNECT_HELPER______` desconhecido.
-- `ClusteringEvaluator` (silhouette) dá 34,17 contra 0,774 do Spark: **resultado errado**.
+- `ClusteringEvaluator`: corrigido (silhouette do `engine-ml`, com `weightCol` e `distanceMeasure`; 0,7743104145 como o Spark).
 - Save/load de `LogisticRegressionModel`: `coefficients` volta como string JSON, não `DenseVector`.
 
 Igual ao Spark: LogisticRegression, DecisionTree, LinearSVC, NaiveBayes, MLP, FM, LinearRegression, KMeans, BisectingKMeans, GaussianMixture, pipeline TF-IDF, StandardScaler, MinMax, MaxAbs, PCA, Normalizer, PolynomialExpansion, ElementwiseProduct, DCT, VectorSlicer, StringIndexer+OneHotEncoder, Bucketizer, QuantileDiscretizer, RegexTokenizer, CrossValidator, TrainValidationSplit, avaliadores binário e de regressão.
 
 ## Streaming
 
-- `applyInPandasWithState`: falha ("streaming input has no supported streaming source") com fonte `rate`.
+- `applyInPandasWithState`: corrigido (estado `GroupState` por grupo entre micro-lotes, timeouts de processamento e evento, `remove`, opções de leitura de arquivo em streaming; em batch recusa com o texto do Spark).
 - Igual ao Spark: triggers `availableNow`, `once`, `continuous`, `transformWithStateInPandas`, `socket`, `readStream.table`, `toTable`, listeners, `streams.active`.
 
 ## RDD

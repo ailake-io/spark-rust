@@ -246,7 +246,7 @@ pub fn sql_context(sql: &str, start: usize, end: usize) -> String {
 }
 
 /// Spark's `DataType.sql` (`ARRAY<INT>`, `MAP<INT, STRING>`, `STRUCT<a: INT NOT NULL>`).
-pub(crate) fn type_sql(data_type: &DataType) -> String {
+pub fn type_sql(data_type: &DataType) -> String {
     match data_type {
         DataType::Null => "VOID".into(),
         DataType::Boolean => "BOOLEAN".into(),
