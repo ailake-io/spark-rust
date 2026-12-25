@@ -88,6 +88,7 @@ const FUNCTIONS: &[(&str, Rule)] = &[
     ("signum", Rule::Always),
     ("log1p", Rule::Always),
     // Conditionals.
+    ("coalesce", Rule::AllArgs),
     ("greatest", Rule::AllArgs),
     ("least", Rule::AllArgs),
     ("if", Rule::Branches),
@@ -554,7 +555,19 @@ impl ScalarUDFImpl for SparkNullability {
     }
 
     fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
-        let mut types = self.inner.inner().coerce_types(arg_types)?;
+        let mut types = match self.inner.inner().coerce_types(arg_types) {
+            // `coalesce(date, '2024-1-1')`: Spark's wider type (DataFusion
+            // has none for DATE and STRING, and fails at SQL planning).
+            Err(error) if self.inner.name() == "coalesce" => {
+                let target = crate::spark_cast_rules::branch_target(
+                    arg_types,
+                    self.ansi.load(Ordering::Relaxed),
+                )
+                .ok_or(error)?;
+                vec![target; arg_types.len()]
+            }
+            result => result?,
+        };
         if self.rule == Rule::Branches {
             if let Some(branches) = types.get_mut(1..) {
                 unify_struct_nullability(branches);

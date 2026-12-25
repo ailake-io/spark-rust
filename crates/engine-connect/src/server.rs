@@ -1796,7 +1796,22 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
                     .connect
                     .analyze_plan_schema(plan)
                     .await
-                    .map_err(connect_status)?;
+                    .map_err(|error| {
+                        // The same Spark texts as executing the plan.
+                        let request = proto::ExecutePlanRequest {
+                            plan: Some(plan.clone()),
+                            ..Default::default()
+                        };
+                        with_error_position(
+                            connect_status(error),
+                            plan_sql_text(&request).as_deref(),
+                            &plan_origins(&request),
+                            &session
+                                .connect
+                                .current_database()
+                                .unwrap_or_else(|_| "default".to_owned()),
+                        )
+                    })?;
                 proto::analyze_plan_response::Result::Schema(proto::analyze_plan_response::Schema {
                     schema: Some(schema_to_connect(schema.as_ref())),
                 })

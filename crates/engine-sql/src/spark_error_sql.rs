@@ -78,6 +78,7 @@ pub fn spark_sql_error(message: &str, sql: &str) -> Option<String> {
         filter_error,
         generator_error,
         extract_field_error,
+        coalesce_types_error,
         not_error,
         if_error,
         case_error,
@@ -929,6 +930,39 @@ fn extract_field_error(message: &str, sql: &str, nodes: &Nodes) -> Option<String
     })
 }
 
+/// `coalesce(d, array(1))`: inputs without a common type.
+fn coalesce_types_error(message: &str, sql: &str, nodes: &Nodes) -> Option<String> {
+    if !message.contains("Function 'coalesce' user-defined coercion failed") {
+        return None;
+    }
+    let types = between(message, "argument types 'coalesce(", ")'. You might")?;
+    let types = arrow_types(types)?;
+    // Types Spark widens in either mode are not this error.
+    if [true, false]
+        .iter()
+        .any(|&ansi| crate::spark_cast_rules::branch_target(&types, ansi).is_some())
+    {
+        return None;
+    }
+    nodes.exprs.iter().find_map(|expr| {
+        let Expr::Function(function) = expr else {
+            return None;
+        };
+        let args = arguments(function).filter(|_| function_name(function) == "coalesce")?;
+        (args.len() == types.len()).then_some(())?;
+        let shown = types
+            .iter()
+            .map(|t| format!("\"{}\"", type_sql(t)))
+            .collect::<Vec<_>>()
+            .join(" or ");
+        Some(format!(
+            "[DATATYPE_MISMATCH.DATA_DIFF_TYPES] Cannot resolve \"{}\" due to data type mismatch: Input to `coalesce` should all be the same type, but it's ({shown}). SQLSTATE: 42K09{};",
+            spark_name(expr)?,
+            place(sql, start(sql, expr)?)
+        ))
+    })
+}
+
 /// Spark places a LATERAL VIEW generator's error at `LATERAL`.
 fn lateral_view_start(sql: &str, offset: usize) -> usize {
     let before = sql[..offset].trim_end().to_ascii_lowercase();
@@ -1497,6 +1531,23 @@ mod tests {
                 "SELECT * FROM VALUES (1) t(a, b)"
             ),
             "\n[INVALID_INLINE_TABLE.NUM_COLUMNS_MISMATCH] Invalid inline table. Inline table expected 2 columns but found 1 columns in row 0. SQLSTATE: 42000\n== SQL (line 1, position 15) ==\nSELECT * FROM VALUES (1) t(a, b)\n              ^^^^^^^^^^^^^^^^^^\n"
+        );
+    }
+
+    #[test]
+    fn coalesce_without_common_type() {
+        assert!(spark_sql_error(
+            "Error during planning: Execution error: Function 'coalesce' user-defined coercion failed with: Execution error: Fail to find the coerced type, errors: Execution error: Expect to get struct but got Date32. No function matches the given name and argument types 'coalesce(Date32, List(non-null Int32, field: 'element'))'. You might need to add explicit type casts.\n\tCandidate functions:\n\tcoalesce(UserDefined)",
+            "SELECT coalesce(d, array(1)) FROM VALUES (DATE'2024-01-01') AS t(d)"
+        )
+        .is_some());
+        assert_eq!(
+            spark_sql_error(
+                "Error during planning: Execution error: Function 'coalesce' user-defined coercion failed with: Execution error: Fail to find the coerced type. No function matches the given name and argument types 'coalesce(Date32, List(non-null Int32, field: 'element'))'. You might need to add explicit type casts.",
+                "SELECT coalesce(d, array(1)) FROM t"
+            )
+            .as_deref(),
+            Some("[DATATYPE_MISMATCH.DATA_DIFF_TYPES] Cannot resolve \"coalesce(d, array(1))\" due to data type mismatch: Input to `coalesce` should all be the same type, but it's (\"DATE\" or \"ARRAY<INT>\"). SQLSTATE: 42K09; line 1 pos 7;")
         );
     }
 

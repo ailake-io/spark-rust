@@ -378,7 +378,7 @@ fn rewrite_branch_function(
 /// Spark's common type of branches ([`crate::spark_wider_type`]), when
 /// they differ. Without ANSI a STRING with numbers or datetimes is STRING
 /// (Spark's legacy string promotion).
-fn branch_target(branches: &[DataType], ansi: bool) -> Option<DataType> {
+pub(crate) fn branch_target(branches: &[DataType], ansi: bool) -> Option<DataType> {
     if !ansi && branches.iter().any(is_string) {
         let promoted = |t: &DataType| {
             // ponytail: TIMESTAMP branches keep the engine's type; their
