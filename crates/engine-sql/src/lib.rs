@@ -19001,8 +19001,6 @@ impl NativeSession {
         ));
         context.register_udf(ScalarUDF::new_from_impl(spark_misc::MonotonicId::new()));
         context.deregister_udf("collation");
-        // Spark's `range` is only a table function (NOT_A_SCALAR_FUNCTION).
-        context.deregister_udf("range");
         context.register_udf(ScalarUDF::new_from_impl(
             spark_misc::CollationFunction::new(),
         ));
@@ -21811,6 +21809,33 @@ impl NativeSession {
         // the comment `--x`.
         let unary = spark_dialect::rewrite_unary_minus(query);
         let query = unary.as_deref().unwrap_or(query);
+        // Spark's `range` is only a table function; the scalar stays for
+        // the engine's own plans (ML vectors).
+        if query.to_ascii_lowercase().contains("range") {
+            if let Some(statements) = parse_spark_sql(query) {
+                use sqlparser::ast::{Visit, Visitor};
+                struct ScalarRange(bool);
+                impl Visitor for ScalarRange {
+                    type Break = ();
+                    fn pre_visit_expr(&mut self, expr: &sqlparser::ast::Expr) -> std::ops::ControlFlow<()> {
+                        if let sqlparser::ast::Expr::Function(function) = expr {
+                            if function.name.to_string().eq_ignore_ascii_case("range") {
+                                self.0 = true;
+                                return std::ops::ControlFlow::Break(());
+                            }
+                        }
+                        std::ops::ControlFlow::Continue(())
+                    }
+                }
+                let mut found = ScalarRange(false);
+                let _ = statements.visit(&mut found);
+                if found.0 {
+                    return Err(DataFusionError::Plan(
+                        "[NOT_A_SCALAR_FUNCTION] `range` appears as a scalar expression here, but the function was defined as a table function. Please update the query to move the function call into the FROM clause, or redefine `range` as a scalar function instead. SQLSTATE: 42887".into(),
+                    ));
+                }
+            }
+        }
         // `CAST(x AS STRING COLLATE c)`, which sqlparser does not read.
         let collated_casts = spark_collation::mark_collated_casts(query);
         let query = collated_casts.as_deref().unwrap_or(query);

@@ -626,6 +626,8 @@ impl ConnectSession {
             _ => String::new(),
         };
         match (word(0).as_str(), word(1).as_str()) {
+            // Before the ADD/LIST handlers: a restricted session never touches resources.
+            ("add" | "list", _) if self.restricted => Err(crate::restricted_error("session resources")),
             ("show", "current") if word(2) == "namespace" && located.len() == 3 => Ok(Some(
                 self.string_rows(
                     &["catalog", "namespace"],
@@ -696,7 +698,6 @@ impl ConnectSession {
             ("insert", "overwrite") if self.restricted => {
                 Err(crate::restricted_error("INSERT OVERWRITE DIRECTORY"))
             }
-            ("add" | "list", _) if self.restricted => Err(crate::restricted_error("session resources")),
             ("insert", "overwrite") => {
                 let mut i = 2;
                 if word(i) == "local" {

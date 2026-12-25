@@ -16,7 +16,9 @@ use datafusion::arrow::datatypes::{DataType as ArrowDataType, Field, Schema};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::ScalarValue;
 use engine_ml::{
-    ALS, ALSModel, Binarizer, BisectingDistanceMeasure, BisectingKMeans, BisectingKMeansConfig,
+    AFTSurvivalRegression, AFTSurvivalRegressionModel, GeneralizedLinearRegression,
+    GeneralizedLinearRegressionModel, GlrFamily, GlrLink, IsotonicRegression,
+    IsotonicRegressionModel, ALS, ALSModel, Binarizer, BisectingDistanceMeasure, BisectingKMeans, BisectingKMeansConfig,
     BisectingKMeansModel, Bucketizer, BucketizerHandleInvalid, CountVectorizer,
     CountVectorizerModel, DCT, DecisionTreeClassificationModel, DecisionTreeClassifier,
     DecisionTreeImpurity, DecisionTreeRegressionModel, DecisionTreeRegressor, ElementwiseProduct,
@@ -71,6 +73,9 @@ pub(crate) enum FittedMlModel {
     MinMaxScaler(FittedMinMaxScaler),
     PCA(PCAModel),
     QuantileDiscretizer(QuantileDiscretizerModel),
+    GeneralizedLinearRegression(GeneralizedLinearRegressionModel),
+    IsotonicRegression(IsotonicRegressionModel),
+    AFTSurvivalRegression(AFTSurvivalRegressionModel),
 }
 
 /// Fitted PowerIterationClustering assignment (vertex -> cluster index),
@@ -106,6 +111,9 @@ pub(crate) struct MlSummaryData {
     pub(crate) mse: Option<f64>,
     pub(crate) mae: Option<f64>,
     pub(crate) r2: Option<f64>,
+    /// Binary logistic regression: areas under the ROC and PR curves.
+    pub(crate) area_under_roc: Option<f64>,
+    pub(crate) area_under_pr: Option<f64>,
 }
 
 fn param_scalar(params: Option<&proto::MlParams>, key: &str) -> Option<ScalarValue> {
@@ -3157,6 +3165,99 @@ impl ConnectSession {
                         .map_err(|e| sql_exec_err(e.to_string()))?
                 })
             }
+            "org.apache.spark.ml.regression.GeneralizedLinearRegression" => {
+                let family_name = param_string(params, "family").unwrap_or_else(|| "gaussian".into());
+                let family = match family_name.to_ascii_lowercase().as_str() {
+                    "gaussian" => GlrFamily::Gaussian,
+                    "poisson" => GlrFamily::Poisson,
+                    "gamma" => GlrFamily::Gamma,
+                    "inversegaussian" => GlrFamily::InverseGaussian,
+                    "tweedie" => GlrFamily::Tweedie(param_f64(params, "variancePower").unwrap_or(0.0)),
+                    other => {
+                        return Err(ConnectError::UnsupportedPlan(format!(
+                            "GeneralizedLinearRegression family {other:?} is not supported by the native engine yet"
+                        )));
+                    }
+                };
+                let mut est = GeneralizedLinearRegression::new()
+                    .with_family(family)
+                    .with_features_col(features_col.clone())
+                    .with_label_col(label_col.clone())
+                    .with_prediction_col(param_string(params, "predictionCol").unwrap_or_else(|| "prediction".into()));
+                if let Some(link) = param_string(params, "link") {
+                    let link = match link.as_str() {
+                        "identity" => GlrLink::Identity,
+                        "log" => GlrLink::Log,
+                        "inverse" => GlrLink::Inverse,
+                        "logit" => GlrLink::Logit,
+                        "cloglog" => GlrLink::Cloglog,
+                        "sqrt" => GlrLink::Sqrt,
+                        other => {
+                            return Err(ConnectError::UnsupportedPlan(format!(
+                                "GeneralizedLinearRegression link {other:?} is not supported by the native engine yet"
+                            )));
+                        }
+                    };
+                    est = est.with_link(link);
+                }
+                if let Some(value) = param_bool(params, "fitIntercept") {
+                    est = est.with_fit_intercept(value);
+                }
+                if let Some(value) = param_usize(params, "maxIter") {
+                    est = est.with_max_iter(value);
+                }
+                if let Some(value) = param_f64(params, "tol") {
+                    est = est.with_tol(value);
+                }
+                if let Some(value) = param_f64(params, "regParam") {
+                    est = est.with_reg_param(value);
+                }
+                FittedMlModel::GeneralizedLinearRegression(
+                    est.fit(&features, &labels).map_err(|e| sql_exec_err(e.to_string()))?,
+                )
+            }
+            "org.apache.spark.ml.regression.IsotonicRegression" => {
+                let index = param_usize(params, "featureIndex").unwrap_or(0);
+                let mut est = IsotonicRegression::new()
+                    .with_feature_index(index)
+                    .with_features_col(features_col.clone())
+                    .with_label_col(label_col.clone())
+                    .with_prediction_col(param_string(params, "predictionCol").unwrap_or_else(|| "prediction".into()));
+                if let Some(value) = param_bool(params, "isotonic") {
+                    est = est.with_isotonic(value);
+                }
+                let samples: Vec<(f64, f64)> = features
+                    .iter()
+                    .zip(&labels)
+                    .map(|(vector, label)| (vector.get(index).unwrap_or(f64::NAN), *label))
+                    .collect();
+                FittedMlModel::IsotonicRegression(
+                    est.fit(&samples).map_err(|e| sql_exec_err(e.to_string()))?,
+                )
+            }
+            "org.apache.spark.ml.regression.AFTSurvivalRegression" => {
+                let censor_col = param_string(params, "censorCol").unwrap_or_else(|| "censor".into());
+                let censors = extract_labels(&schema, &batches, &censor_col)?;
+                if let Some(bad) = censors.iter().find(|c| **c != 0.0 && **c != 1.0) {
+                    return Err(ConnectError::UnsupportedPlan(format!(
+                        "[USER_RAISED_EXCEPTION] Censors MUST be in {{0, 1}}, but got {bad:?} SQLSTATE: P0001"
+                    )));
+                }
+                let mut est = AFTSurvivalRegression::new()
+                    .with_features_col(features_col.clone())
+                    .with_label_col(label_col.clone())
+                    .with_censor_col(censor_col)
+                    .with_prediction_col(param_string(params, "predictionCol").unwrap_or_else(|| "prediction".into()));
+                if let Some(value) = param_bool(params, "fitIntercept") {
+                    est = est.with_fit_intercept(value);
+                }
+                if let Some(value) = param_usize(params, "maxIter") {
+                    est = est.with_max_iter(value);
+                }
+                FittedMlModel::AFTSurvivalRegression(
+                    est.fit(&features, &labels, &censors).map_err(|e| sql_exec_err(e.to_string()))?,
+                )
+            }
             other => {
                 return Err(ConnectError::UnsupportedPlan(format!(
                     "ML estimator {other:?} is not supported by the native engine yet (LinearRegression/LogisticRegression/DecisionTreeClassifier/DecisionTreeRegressor/RandomForestClassifier/RandomForestRegressor/GBTClassifier/GBTRegressor/LinearSVC/NaiveBayes/KMeans/MultilayerPerceptronClassifier/FMClassifier/FMRegressor/ALS/LDA/OneVsRest/StringIndexer/StandardScaler/MaxAbsScaler/GaussianMixture/BisectingKMeans/PowerIterationClustering/CountVectorizer/IDF/Word2Vec/MinMaxScaler/PCA/QuantileDiscretizer only)"
@@ -3445,6 +3546,23 @@ impl ConnectSession {
             schema.fields().iter().map(|f| f.as_ref().clone()).collect();
         let mut new_batches = Vec::with_capacity(batches.len());
         match &model {
+            FittedMlModel::GeneralizedLinearRegression(_)
+            | FittedMlModel::IsotonicRegression(_)
+            | FittedMlModel::AFTSurvivalRegression(_) => {
+                // ponytail: prediction column only (no linkPredictionCol /
+                // quantilesCol); add them when a caller asks for them.
+                out_fields.push(Field::new(prediction_col.clone(), ArrowDataType::Float64, true));
+                for batch in &batches {
+                    let mut preds = Vec::with_capacity(batch.num_rows());
+                    for row in 0..batch.num_rows() {
+                        let vector = arrow_row_to_ml_vector(batch.column(features_index), row)?;
+                        preds.push(regression_predict(&model, &vector)?);
+                    }
+                    let mut columns: Vec<ArrayRef> = batch.columns().to_vec();
+                    columns.push(Arc::new(Float64Array::from(preds)));
+                    new_batches.push(RecordBatch::try_new(Arc::new(Schema::new(out_fields.clone())), columns)?);
+                }
+            }
             FittedMlModel::LinearRegression(model) => {
                 out_fields.push(Field::new(
                     prediction_col.clone(),
@@ -6476,6 +6594,15 @@ impl ConnectSession {
             Some(proto::ml_command::write::Type::ObjRef(reference)) => {
                 let model = self.ml_get_model(&reference.id)?;
                 match &model {
+                    FittedMlModel::GeneralizedLinearRegression(model) => {
+                        model.save(path).map_err(|e| exec_err(e.to_string()))?
+                    }
+                    FittedMlModel::IsotonicRegression(model) => {
+                        model.save(path).map_err(|e| exec_err(e.to_string()))?
+                    }
+                    FittedMlModel::AFTSurvivalRegression(model) => {
+                        model.save(path).map_err(|e| exec_err(e.to_string()))?
+                    }
                     FittedMlModel::LinearRegression(model) => {
                         model.save(path).map_err(|e| exec_err(e.to_string()))?
                     }
@@ -6670,6 +6797,24 @@ impl ConnectSession {
                     None,
                 );
                 (FittedMlModel::LinearRegression(model), uid, params)
+            }
+            "org.apache.spark.ml.regression.GeneralizedLinearRegressionModel" => {
+                let model = GeneralizedLinearRegressionModel::load(path).map_err(|e| sql_exec_err(e.to_string()))?;
+                let uid = model.uid().to_string();
+                let params = model_params_proto(model.features_col(), model.label_col(), model.prediction_col(), None);
+                (FittedMlModel::GeneralizedLinearRegression(model), uid, params)
+            }
+            "org.apache.spark.ml.regression.IsotonicRegressionModel" => {
+                let model = IsotonicRegressionModel::load(path).map_err(|e| sql_exec_err(e.to_string()))?;
+                let uid = model.uid().to_string();
+                let params = model_params_proto(model.features_col(), model.label_col(), model.prediction_col(), None);
+                (FittedMlModel::IsotonicRegression(model), uid, params)
+            }
+            "org.apache.spark.ml.regression.AFTSurvivalRegressionModel" => {
+                let model = AFTSurvivalRegressionModel::load(path).map_err(|e| sql_exec_err(e.to_string()))?;
+                let uid = model.uid().to_string();
+                let params = model_params_proto(model.features_col(), model.label_col(), model.prediction_col(), None);
+                (FittedMlModel::AFTSurvivalRegression(model), uid, params)
             }
             "org.apache.spark.ml.classification.LogisticRegressionModel" => {
                 match LogisticRegressionModel::load(path) {
@@ -7332,6 +7477,15 @@ impl ConnectSession {
         let schema = query.arrow_schema();
         let batches = query.collect().await.map_err(ConnectError::Sql)?;
         let (features_col, label_col) = match &model {
+            FittedMlModel::GeneralizedLinearRegression(m) => {
+                (m.features_col().to_string(), m.label_col().to_string())
+            }
+            FittedMlModel::IsotonicRegression(m) => {
+                (m.features_col().to_string(), m.label_col().to_string())
+            }
+            FittedMlModel::AFTSurvivalRegression(m) => {
+                (m.features_col().to_string(), m.label_col().to_string())
+            }
             FittedMlModel::LinearRegression(m) => {
                 (m.features_col().to_string(), m.label_col().to_string())
             }
@@ -7399,10 +7553,18 @@ impl ConnectSession {
         let mut predictions = Vec::with_capacity(features.len());
         let mut log_loss_sum = 0.0_f64;
         let mut has_log_loss = true;
+        // Probability of class 1 (binary logistic regression).
+        let mut binary_scores: Vec<f64> = Vec::new();
         for (vector, label) in features.iter().zip(&labels) {
             let exec_err =
                 |e: String| ConnectError::Sql(datafusion::common::DataFusionError::Execution(e));
             match &model {
+                FittedMlModel::GeneralizedLinearRegression(_)
+                | FittedMlModel::IsotonicRegression(_)
+                | FittedMlModel::AFTSurvivalRegression(_) => {
+                    predictions.push(regression_predict(&model, vector)?);
+                    has_log_loss = false;
+                }
                 FittedMlModel::LinearRegression(m) => {
                     predictions.push(m.predict(vector).map_err(|e| exec_err(e.to_string()))?);
                     has_log_loss = false;
@@ -7412,6 +7574,7 @@ impl ConnectSession {
                     let p1 = m
                         .predict_probability(vector)
                         .map_err(|e| exec_err(e.to_string()))?;
+                    binary_scores.push(p1);
                     let p_true = if *label == 1.0 { p1 } else { 1.0 - p1 };
                     log_loss_sum += -p_true.clamp(1e-15, 1.0).ln();
                 }
@@ -7562,7 +7725,10 @@ impl ConnectSession {
             .count() as f64
             / n;
         let (rmse, mse, mae, r2) = match &model {
-            FittedMlModel::LinearRegression(_)
+            FittedMlModel::GeneralizedLinearRegression(_)
+            | FittedMlModel::IsotonicRegression(_)
+            | FittedMlModel::AFTSurvivalRegression(_)
+            | FittedMlModel::LinearRegression(_)
             | FittedMlModel::DecisionTreeRegressor(_)
             | FittedMlModel::RandomForestRegressor(_)
             | FittedMlModel::FMRegressor(_)
@@ -7644,7 +7810,10 @@ impl ConnectSession {
         }
         let has_class_metrics = !matches!(
             model,
-            FittedMlModel::LinearRegression(_)
+            FittedMlModel::GeneralizedLinearRegression(_)
+                | FittedMlModel::IsotonicRegression(_)
+                | FittedMlModel::AFTSurvivalRegression(_)
+                | FittedMlModel::LinearRegression(_)
                 | FittedMlModel::DecisionTreeRegressor(_)
                 | FittedMlModel::RandomForestRegressor(_)
                 | FittedMlModel::FMRegressor(_)
@@ -7662,7 +7831,10 @@ impl ConnectSession {
             prediction_distribution: distribution(&predictions),
             confusion_matrix: confusion,
             accuracy: match &model {
-                FittedMlModel::LinearRegression(_)
+                FittedMlModel::GeneralizedLinearRegression(_)
+                | FittedMlModel::IsotonicRegression(_)
+                | FittedMlModel::AFTSurvivalRegression(_)
+                | FittedMlModel::LinearRegression(_)
                 | FittedMlModel::DecisionTreeRegressor(_)
                 | FittedMlModel::RandomForestRegressor(_)
                 | FittedMlModel::GBTRegressor(_)
@@ -7680,7 +7852,21 @@ impl ConnectSession {
             mse,
             mae,
             r2,
+            area_under_roc: None,
+            area_under_pr: None,
         };
+        let mut summary = summary;
+        if binary_scores.len() == labels.len() && !labels.is_empty() {
+            // Spark's BinaryLogisticRegressionSummary bins the curve at 100.
+            if let Ok(metrics) = engine_ml::BinaryClassificationMetrics::evaluate_with_num_bins(&binary_scores, &labels, None, 100) {
+                summary.area_under_roc = Some(metrics.area_under_roc);
+                summary.area_under_pr = Some(metrics.area_under_pr);
+            }
+        }
+        // The client asks `<model>.summary.<metric>`: keep it under that name too.
+        if let Ok(mut summaries) = self.ml_summaries.write() {
+            summaries.insert(format!("{}.summary", model_ref.id), summary.clone());
+        }
         let summary_id = uuid::Uuid::new_v4().to_string();
         self.ml_summaries
             .write()
@@ -7771,6 +7957,8 @@ impl ConnectSession {
             mse: Some(mse),
             mae: Some(mae),
             r2: Some(r2),
+            area_under_roc: None,
+            area_under_pr: None,
         };
         let summary_id = uuid::Uuid::new_v4().to_string();
         self.ml_summaries
@@ -7793,12 +7981,31 @@ impl ConnectSession {
             .last()
             .map(|m| m.method.clone())
             .unwrap_or_default();
+        // `model.summary.<metric>` arrives as methods [summary, metric] on
+        // the model; the summary is kept as `<model>.summary`.
+        let summary_key = match fetch.methods.as_slice() {
+            [first, _] if first.method == "summary" => Some(format!("{}.summary", reference.id)),
+            _ => None,
+        };
+        if let Some(key) = &summary_key {
+            let known = self
+                .ml_summaries
+                .read()
+                .map_err(|_| ConnectError::UnsupportedPlan("ML summary registry lock is poisoned".into()))?
+                .contains_key(key);
+            if !known {
+                // The client then sends CreateSummary with the training data.
+                return Err(ConnectError::UnsupportedPlan(
+                    "[CONNECT_ML.MODEL_SUMMARY_LOST] Generic Spark Connect ML error. The model summary is lost because the cached model is offloaded. SQLSTATE: XX000".into(),
+                ));
+            }
+        }
         // Summary attribute fetch.
         {
             let summaries = self.ml_summaries.read().map_err(|_| {
                 ConnectError::UnsupportedPlan("ML summary registry lock is poisoned".into())
             })?;
-            if let Some(summary) = summaries.get(&reference.id) {
+            if let Some(summary) = summaries.get(summary_key.as_deref().unwrap_or(&reference.id)) {
                 let scalar = match method.as_str() {
                     "accuracy" => summary.accuracy,
                     "logLoss" | "weightedLogLoss" => summary.log_loss,
@@ -7806,6 +8013,8 @@ impl ConnectSession {
                     "mse" => summary.mse,
                     "mae" => summary.mae,
                     "r2" => summary.r2,
+                    "areaUnderROC" => summary.area_under_roc,
+                    "areaUnderPR" => summary.area_under_pr,
                     "weightedPrecision" => summary.weighted_precision,
                     "weightedRecall" | "weightedTruePositiveRate" => summary.weighted_recall,
                     "weightedFMeasure" | "f1" => summary.weighted_f_measure,
@@ -7874,8 +8083,14 @@ impl ConnectSession {
         // Model attribute fetch (subset).
         let model = self.ml_get_model(&reference.id)?;
         match method.as_str() {
-            "coefficients" => {
+            "coefficients" | "coefficientMatrix" => {
                 let json_value = match &model {
+                    FittedMlModel::GeneralizedLinearRegression(m) => {
+                        serde_json::to_string(m.coefficients()).unwrap()
+                    }
+                    FittedMlModel::AFTSurvivalRegression(m) => {
+                        serde_json::to_string(m.coefficients()).unwrap()
+                    }
                     FittedMlModel::LinearRegression(m) => {
                         serde_json::to_string(m.coefficients()).unwrap()
                     }
@@ -7898,18 +8113,35 @@ impl ConnectSession {
                         ));
                     }
                 };
-                Ok(param_result(ScalarValue::Utf8(Some(json_value)))?)
+                match serde_json::from_str::<Vec<f64>>(&json_value) {
+                    Ok(values) => vector_param_result(&values),
+                    Err(_) => match serde_json::from_str::<Vec<Vec<f64>>>(&json_value) {
+                        Ok(rows) => matrix_param_result(&rows),
+                        Err(_) => Ok(param_result(ScalarValue::Utf8(Some(json_value)))?),
+                    },
+                }
             }
+            "interceptVector" => match &model {
+                FittedMlModel::MulticlassLogisticRegression(m) => vector_param_result(m.intercepts()),
+                FittedMlModel::LogisticRegression(m) => vector_param_result(&[m.intercept()]),
+                _ => Err(ConnectError::UnsupportedPlan(format!(
+                    "fetch method {method:?} is not supported for this model kind"
+                ))),
+            },
             "intercept" => match &model {
+                FittedMlModel::GeneralizedLinearRegression(m) => {
+                    Ok(param_result(ScalarValue::Float64(Some(m.intercept())))?)
+                }
+                FittedMlModel::AFTSurvivalRegression(m) => {
+                    Ok(param_result(ScalarValue::Float64(Some(m.intercept())))?)
+                }
                 FittedMlModel::LinearRegression(m) => {
                     Ok(param_result(ScalarValue::Float64(Some(m.intercept())))?)
                 }
                 FittedMlModel::LogisticRegression(m) => {
                     Ok(param_result(ScalarValue::Float64(Some(m.intercept())))?)
                 }
-                FittedMlModel::MulticlassLogisticRegression(m) => Ok(param_result(
-                    ScalarValue::Utf8(Some(serde_json::to_string(m.intercepts()).unwrap())),
-                )?),
+                FittedMlModel::MulticlassLogisticRegression(m) => vector_param_result(m.intercepts()),
                 FittedMlModel::LinearSVC(m) => {
                     Ok(param_result(ScalarValue::Float64(Some(m.intercept())))?)
                 }
@@ -7945,8 +8177,52 @@ impl ConnectSession {
                     "fetch method {method:?} is not supported for this model kind"
                 ))),
             },
+            "trees" => {
+                // Each tree becomes a model object; the client reads the ids.
+                let trees: Vec<FittedMlModel> = match &model {
+                    FittedMlModel::RandomForestClassifier(m) => {
+                        m.trees().iter().cloned().map(FittedMlModel::DecisionTreeClassifier).collect()
+                    }
+                    FittedMlModel::RandomForestRegressor(m) => {
+                        m.trees().iter().cloned().map(FittedMlModel::DecisionTreeRegressor).collect()
+                    }
+                    FittedMlModel::GBTClassifier(m) => {
+                        m.trees().iter().cloned().map(FittedMlModel::DecisionTreeRegressor).collect()
+                    }
+                    FittedMlModel::GBTRegressor(m) => {
+                        m.trees().iter().cloned().map(FittedMlModel::DecisionTreeRegressor).collect()
+                    }
+                    _ => {
+                        return Err(ConnectError::UnsupportedPlan(
+                            "fetch method trees is only supported for tree ensemble models".into(),
+                        ));
+                    }
+                };
+                let mut registry = self
+                    .ml_models
+                    .write()
+                    .map_err(|_| ConnectError::UnsupportedPlan("ML model registry lock is poisoned".into()))?;
+                let ids: Vec<String> = trees
+                    .into_iter()
+                    .map(|tree| {
+                        let id = uuid::Uuid::new_v4().to_string();
+                        registry.insert(id.clone(), tree);
+                        id
+                    })
+                    .collect();
+                Ok(param_result(ScalarValue::Utf8(Some(ids.join(","))))?)
+            }
+            "vocabSize" => match &model {
+                FittedMlModel::LDA(m) => Ok(param_result(ScalarValue::Int32(Some(m.vocab_size() as i32)))?),
+                _ => Err(ConnectError::UnsupportedPlan(
+                    "fetch method vocabSize is only supported for LDA models".into(),
+                )),
+            },
             "numFeatures" => {
                 let num_features = match &model {
+                    FittedMlModel::GeneralizedLinearRegression(m) => m.coefficients().len(),
+                    FittedMlModel::AFTSurvivalRegression(m) => m.coefficients().len(),
+                    FittedMlModel::IsotonicRegression(_) => 1,
                     FittedMlModel::LinearRegression(m) => m.coefficients().len(),
                     FittedMlModel::LogisticRegression(m) => m.coefficients().len(),
                     FittedMlModel::MulticlassLogisticRegression(m) => {
@@ -8013,21 +8289,21 @@ impl ConnectSession {
                 ))),
             },
             "mean" => match &model {
-                FittedMlModel::StandardScaler(m) => json_param_result(serde_json::json!(m.means())),
+                FittedMlModel::StandardScaler(m) => vector_param_result(m.means()),
                 _ => Err(ConnectError::UnsupportedPlan(format!(
                     "fetch method {method:?} is not supported for this model kind"
                 ))),
             },
             "std" => match &model {
                 FittedMlModel::StandardScaler(m) => {
-                    json_param_result(serde_json::json!(m.standard_deviations()))
+                    vector_param_result(m.standard_deviations())
                 }
                 _ => Err(ConnectError::UnsupportedPlan(format!(
                     "fetch method {method:?} is not supported for this model kind"
                 ))),
             },
             "maxAbs" => match &model {
-                FittedMlModel::MaxAbsScaler(m) => json_param_result(serde_json::json!(m.max_abs())),
+                FittedMlModel::MaxAbsScaler(m) => vector_param_result(m.max_abs()),
                 _ => Err(ConnectError::UnsupportedPlan(format!(
                     "fetch method {method:?} is not supported for this model kind"
                 ))),
@@ -8063,13 +8339,13 @@ impl ConnectSession {
             },
             "weights" => match &model {
                 FittedMlModel::GaussianMixture(m) => {
-                    json_param_result(serde_json::json!(m.weights()))
+                    double_array_param_result(m.weights())
                 }
                 _ => Err(ConnectError::UnsupportedPlan(format!(
                     "fetch method {method:?} is not supported for this model kind"
                 ))),
             },
-            "clusterCenters" => {
+            "clusterCenters" | "clusterCenterMatrix" => {
                 let centers = match &model {
                     FittedMlModel::KMeans(m) => m
                         .centroids()
@@ -8087,10 +8363,13 @@ impl ConnectSession {
                         )));
                     }
                 };
+                if method == "clusterCenterMatrix" {
+                    return matrix_param_result(&centers);
+                }
                 json_param_result(serde_json::json!(centers))
             }
             "topicsMatrix" => match &model {
-                FittedMlModel::LDA(m) => json_param_result(serde_json::json!(m.topics_matrix())),
+                FittedMlModel::LDA(m) => matrix_param_result(m.topics_matrix()),
                 _ => Err(ConnectError::UnsupportedPlan(format!(
                     "fetch method {method:?} is not supported for this model kind"
                 ))),
@@ -8108,6 +8387,82 @@ fn param_result(value: ScalarValue) -> Result<proto::MlCommandResult, ConnectErr
             scalar_to_connect_literal(value)?,
         )),
     })
+}
+
+/// `org.apache.spark.ml.linalg` UDT literal, as pyspark's ML deserializer reads it.
+#[allow(deprecated)]
+fn ml_udt_param_result(
+    jvm_class: &str,
+    elements: Vec<proto::expression::Literal>,
+) -> Result<proto::MlCommandResult, ConnectError> {
+    let udt = proto::DataType {
+        kind: Some(proto::data_type::Kind::Udt(Box::new(proto::data_type::Udt {
+            r#type: "udt".into(),
+            jvm_class: Some(jvm_class.into()),
+            ..Default::default()
+        }))),
+    };
+    Ok(proto::MlCommandResult {
+        result_type: Some(proto::ml_command_result::ResultType::Param(
+            proto::expression::Literal {
+                data_type: None,
+                literal_type: Some(proto::expression::literal::LiteralType::Struct(
+                    proto::expression::literal::Struct {
+                        struct_type: Some(udt),
+                        elements,
+                    },
+                )),
+            },
+        )),
+    })
+}
+
+fn ml_literal(value: proto::expression::literal::LiteralType) -> proto::expression::Literal {
+    proto::expression::Literal { data_type: None, literal_type: Some(value) }
+}
+
+fn ml_doubles(values: Vec<f64>) -> proto::expression::Literal {
+    use proto::expression::literal::{specialized_array::ValueType, LiteralType, SpecializedArray};
+    ml_literal(LiteralType::SpecializedArray(SpecializedArray {
+        value_type: Some(ValueType::Doubles(proto::Doubles { values })),
+    }))
+}
+
+fn ml_null() -> proto::expression::Literal {
+    ml_literal(proto::expression::literal::LiteralType::Null(proto::DataType {
+        kind: Some(proto::data_type::Kind::Null(Default::default())),
+    }))
+}
+
+/// Spark returns model vectors (coefficients, mean, std ...) as DenseVector.
+fn vector_param_result(values: &[f64]) -> Result<proto::MlCommandResult, ConnectError> {
+    use proto::expression::literal::LiteralType;
+    ml_udt_param_result(
+        "org.apache.spark.ml.linalg.VectorUDT",
+        vec![ml_literal(LiteralType::Byte(1)), ml_null(), ml_null(), ml_doubles(values.to_vec())],
+    )
+}
+
+/// Row-major `rows` as a column-major DenseMatrix.
+fn matrix_param_result(rows: &[Vec<f64>]) -> Result<proto::MlCommandResult, ConnectError> {
+    use proto::expression::literal::LiteralType;
+    let num_rows = rows.len();
+    let num_cols = rows.first().map_or(0, Vec::len);
+    let values = (0..num_cols)
+        .flat_map(|col| rows.iter().map(move |row| row.get(col).copied().unwrap_or(0.0)))
+        .collect();
+    ml_udt_param_result(
+        "org.apache.spark.ml.linalg.MatrixUDT",
+        vec![
+            ml_literal(LiteralType::Byte(1)),
+            ml_literal(LiteralType::Integer(num_rows as i32)),
+            ml_literal(LiteralType::Integer(num_cols as i32)),
+            ml_null(),
+            ml_null(),
+            ml_doubles(values),
+            ml_literal(LiteralType::Boolean(false)),
+        ],
+    )
 }
 
 fn json_param_result(value: serde_json::Value) -> Result<proto::MlCommandResult, ConnectError> {
@@ -8244,8 +8599,30 @@ fn model_params_proto(
     proto::MlParams { params }
 }
 
+/// Prediction of the single-output regressors (GLR, isotonic, AFT).
+fn regression_predict(model: &FittedMlModel, vector: &MlVector) -> Result<f64, ConnectError> {
+    let err = |e: String| ConnectError::Sql(datafusion::common::DataFusionError::Execution(e));
+    match model {
+        FittedMlModel::GeneralizedLinearRegression(m) => m.predict(vector).map_err(|e| err(e.to_string())),
+        FittedMlModel::AFTSurvivalRegression(m) => m.predict(vector).map_err(|e| err(e.to_string())),
+        FittedMlModel::IsotonicRegression(m) => {
+            Ok(m.predict(vector.get(m.feature_index()).unwrap_or(f64::NAN)))
+        }
+        _ => Err(err("not a single-output regression model".into())),
+    }
+}
+
 fn ml_model_class_name(model: &FittedMlModel) -> String {
     match model {
+        FittedMlModel::GeneralizedLinearRegression(_) => {
+            "org.apache.spark.ml.regression.GeneralizedLinearRegressionModel".to_string()
+        }
+        FittedMlModel::IsotonicRegression(_) => {
+            "org.apache.spark.ml.regression.IsotonicRegressionModel".to_string()
+        }
+        FittedMlModel::AFTSurvivalRegression(_) => {
+            "org.apache.spark.ml.regression.AFTSurvivalRegressionModel".to_string()
+        }
         FittedMlModel::LinearRegression(_) => {
             "org.apache.spark.ml.regression.LinearRegressionModel".to_string()
         }
@@ -8331,6 +8708,9 @@ fn ml_model_size_bytes(model: &FittedMlModel) -> usize {
     // Estimated in-memory size (coefficient/intercept storage plus a
     // fixed per-model overhead), mirroring GetModelSize semantics.
     match model {
+        FittedMlModel::GeneralizedLinearRegression(m) => 8 * (m.coefficients().len() + 1) + 256,
+        FittedMlModel::AFTSurvivalRegression(m) => 8 * (m.coefficients().len() + 2) + 256,
+        FittedMlModel::IsotonicRegression(m) => 16 * m.boundaries().len() + 256,
         FittedMlModel::LinearRegression(m) => 8 * (m.coefficients().len() + 1) + 256,
         FittedMlModel::LogisticRegression(m) => 8 * (m.coefficients().len() + 1) + 256,
         FittedMlModel::MulticlassLogisticRegression(m) => {

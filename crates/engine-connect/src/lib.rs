@@ -22070,6 +22070,39 @@ fn connect_expression(
                     .call_native_function("named_struct", named_args)
                     .map_err(ConnectError::Sql);
             }
+            if name == "array_to_vector" && args.len() == 1 {
+                // pyspark.ml.functions.array_to_vector: dense VectorUDT storage.
+                let list_i32 = ArrowDataType::List(Arc::new(Field::new("element", ArrowDataType::Int32, false)));
+                let list_f64 = ArrowDataType::List(Arc::new(Field::new("element", ArrowDataType::Float64, true)));
+                return session
+                    .call_native_function(
+                        "named_struct",
+                        vec![
+                            lit("type"),
+                            lit(1i8),
+                            lit("size"),
+                            lit(ScalarValue::Int32(None)),
+                            lit("indices"),
+                            datafusion::prelude::cast(lit(ScalarValue::Null), list_i32),
+                            lit("values"),
+                            datafusion::prelude::cast(args[0].clone(), list_f64),
+                        ],
+                    )
+                    .map_err(ConnectError::Sql);
+            }
+            if name == "array_binary_search" && args.len() == 2 {
+                // PySpark's internal `array_binary_search` (vector_get on sparse
+                // vectors): the 0-based index of `value` in the sorted array.
+                // ponytail: -1 when absent, not Java's -(insertion point)-1;
+                // callers only test `>= 0`.
+                let position = session
+                    .call_native_function("array_position", args.clone())
+                    .map_err(ConnectError::Sql)?;
+                let index = datafusion::prelude::cast(position, ArrowDataType::Int32) - lit(1i32);
+                return session
+                    .call_native_function("coalesce", vec![index, lit(-1i32)])
+                    .map_err(ConnectError::Sql);
+            }
             if name == "distributed_sequence_id" && args.is_empty() {
                 // `DataFrame.zipWithIndex`: índice 0-based BIGINT NOT NULL na ordem das linhas.
                 // ponytail: row_number() OVER () segue a ordem de entrada do plano; com várias
@@ -23559,6 +23592,15 @@ mod restricted_sql_tests {
             "not sql at all",
         ] {
             assert!(!restricted_sql_ok(denied), "{denied}");
+        }
+    }
+
+    #[tokio::test]
+    async fn restricted_sessions_cannot_add_or_list_resources() {
+        let session = super::ConnectSession::for_principal(None, true);
+        for query in ["ADD FILE /etc/hostname", "ADD JAR /tmp/x.jar", "LIST FILES", "LIST ARCHIVES"] {
+            let error = session.run_sql_unmapped(query).await.err().expect("denied");
+            assert!(error.to_string().contains("INSUFFICIENT_PERMISSIONS"), "{query}: {error}");
         }
     }
 
