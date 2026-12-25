@@ -341,8 +341,8 @@ impl Statistics {
     }
 
     /// Spark MLlib `KolmogorovSmirnovTest`: one-sample KS test of the
-    /// sample against a theoretical distribution. The p-value uses the
-    /// standard asymptotic Kolmogorov distribution.
+    /// sample against a theoretical distribution. The p-value follows
+    /// commons-math (Durbin matrix up to 140 samples, Pelz-Good above).
     pub fn kolmogorov_smirnov_test(
         samples: &[f64],
         distribution: KsDistribution,
@@ -369,23 +369,8 @@ impl Statistics {
             let d_minus = cdf - i as f64 / n;
             statistic = statistic.max(d_plus.max(d_minus));
         }
-        let lambda = (n.sqrt() + 0.12 + 0.11 / n.sqrt()) * statistic;
-        let mut p_value = 0.0_f64;
-        if lambda > 0.0 {
-            let mut term_sign = 1.0_f64;
-            let mut sum = 0.0_f64;
-            for k in 1..=100 {
-                let term = 2.0 * (-2.0 * (k as f64).powi(2) * lambda * lambda).exp();
-                sum += term_sign * term;
-                if term.abs() < 1e-15 {
-                    break;
-                }
-                term_sign = -term_sign;
-            }
-            p_value = sum.clamp(0.0, 1.0);
-        } else {
-            p_value = 1.0;
-        }
+        // Spark: 1 - commons-math KolmogorovSmirnovTest.cdf(statistic, n).
+        let p_value = 1.0 - kolmogorov_cdf(statistic, sorted.len());
         Ok(KsTestResult { p_value, statistic })
     }
 
@@ -744,4 +729,188 @@ fn ln_gamma(x: f64) -> f64 {
 pub struct KsTestResult {
     pub p_value: f64,
     pub statistic: f64,
+}
+
+/// commons-math3 `KolmogorovSmirnovTest.cdf(d, n)` (non-exact mode):
+/// P(D_n < d), used by Spark's one-sample KS test.
+fn kolmogorov_cdf(d: f64, n: usize) -> f64 {
+    let nf = n as f64;
+    let ninv = 1.0 / nf;
+    let ninvhalf = 0.5 * ninv;
+    if d <= ninvhalf {
+        return 0.0;
+    } else if ninvhalf < d && d <= ninv {
+        let f = 2.0 * d - ninv;
+        return (1..=n).fold(1.0, |res, i| res * i as f64 * f);
+    } else if 1.0 - ninv <= d && d < 1.0 {
+        return 1.0 - 2.0 * (1.0 - d).powi(n as i32);
+    } else if 1.0 <= d {
+        return 1.0;
+    }
+    if n <= 140 { durbin_rounded_k(d, n) } else { pelz_good(d, n) }
+}
+
+/// Durbin matrix method (commons-math `roundedK`).
+fn durbin_rounded_k(d: f64, n: usize) -> f64 {
+    let nf = n as f64;
+    let k = (nf * d).ceil() as usize;
+    let m = 2 * k - 1;
+    let h = k as f64 - nf * d;
+    let mut hm = vec![vec![0.0_f64; m]; m];
+    for (i, row) in hm.iter_mut().enumerate() {
+        for (j, cell) in row.iter_mut().enumerate() {
+            *cell = if (i as i64) - (j as i64) + 1 < 0 { 0.0 } else { 1.0 };
+        }
+    }
+    let mut h_powers = vec![h; m];
+    for i in 1..m {
+        h_powers[i] = h * h_powers[i - 1];
+    }
+    for i in 0..m {
+        hm[i][0] -= h_powers[i];
+        hm[m - 1][i] -= h_powers[m - i - 1];
+    }
+    if 2.0 * h - 1.0 > 0.0 {
+        hm[m - 1][0] += (2.0 * h - 1.0).powi(m as i32);
+    }
+    for i in 0..m {
+        for j in 0..=i {
+            if i - j + 1 > 0 {
+                for g in 2..=(i - j + 1) {
+                    hm[i][j] /= g as f64;
+                }
+            }
+        }
+    }
+    let power = matrix_power(&hm, n);
+    let mut p = power[k - 1][k - 1];
+    for i in 1..=n {
+        p *= i as f64 / nf;
+    }
+    p
+}
+
+fn matrix_multiply(a: &[Vec<f64>], b: &[Vec<f64>]) -> Vec<Vec<f64>> {
+    let m = a.len();
+    (0..m)
+        .map(|i| {
+            (0..m)
+                .map(|j| (0..m).fold(0.0, |sum, k| sum + a[i][k] * b[k][j]))
+                .collect()
+        })
+        .collect()
+}
+
+/// commons-math `AbstractRealMatrix.power` multiplication order.
+fn matrix_power(a: &[Vec<f64>], power: usize) -> Vec<Vec<f64>> {
+    if power == 1 {
+        return a.to_vec();
+    }
+    let rest = power - 1;
+    let bits = usize::BITS - rest.leading_zeros();
+    let mut squares = vec![a.to_vec()];
+    for i in 1..bits as usize {
+        let next = matrix_multiply(&squares[i - 1], &squares[i - 1]);
+        squares.push(next);
+    }
+    let mut result = a.to_vec();
+    for position in (0..bits as usize).rev() {
+        if rest >> position & 1 == 1 {
+            result = matrix_multiply(&result, &squares[position]);
+        }
+    }
+    result
+}
+
+/// Pelz-Good asymptotic series (commons-math `pelzGood`).
+fn pelz_good(d: f64, n: usize) -> f64 {
+    use std::f64::consts::PI;
+    const ERR: f64 = 1e-10;
+    const MAX: usize = 100_000;
+    let pi2 = PI * PI;
+    let nf = n as f64;
+    let sqrt_n = nf.sqrt();
+    let z = d * sqrt_n;
+    let z2 = d * d * nf;
+    let z4 = z2 * z2;
+    let z6 = z4 * z2;
+    let z8 = z4 * z4;
+    let mut sum = 0.0;
+    let z2_term = pi2 / (8.0 * z2);
+    for k in 1..MAX {
+        let k_term = 2.0 * k as f64 - 1.0;
+        let increment = (-z2_term * k_term * k_term).exp();
+        sum += increment;
+        if increment <= ERR * sum {
+            break;
+        }
+    }
+    let mut ret = sum * (2.0 * PI).sqrt() / z;
+    let two_z2 = 2.0 * z2;
+    sum = 0.0;
+    for k in 0..MAX {
+        let k_term2 = (k as f64 + 0.5).powi(2);
+        let increment = (pi2 * k_term2 - z2) * (-pi2 * k_term2 / two_z2).exp();
+        sum += increment;
+        if increment.abs() < ERR * sum.abs() {
+            break;
+        }
+    }
+    let sqrt_half_pi = (PI / 2.0).sqrt();
+    ret += sum * sqrt_half_pi / (3.0 * z4 * sqrt_n);
+    let z4_term = 2.0 * z4;
+    let z6_term = 6.0 * z6;
+    let z2_term = 5.0 * z2;
+    let pi4 = pi2 * pi2;
+    sum = 0.0;
+    for k in 0..MAX {
+        let k_term2 = (k as f64 + 0.5).powi(2);
+        let increment = (z6_term
+            + z4_term
+            + pi2 * (z4_term - z2_term) * k_term2
+            + pi4 * (1.0 - two_z2) * k_term2 * k_term2)
+            * (-pi2 * k_term2 / two_z2).exp();
+        sum += increment;
+        if increment.abs() < ERR * sum.abs() {
+            break;
+        }
+    }
+    let mut sum2 = 0.0;
+    for k in 1..MAX {
+        let k_term2 = (k * k) as f64;
+        let increment = pi2 * k_term2 * (-pi2 * k_term2 / two_z2).exp();
+        sum2 += increment;
+        if increment.abs() < ERR * sum2.abs() {
+            break;
+        }
+    }
+    ret += (sqrt_half_pi / nf) * (sum / (36.0 * z2 * z2 * z2 * z) - sum2 / (18.0 * z2 * z));
+    let pi6 = pi4 * pi2;
+    sum = 0.0;
+    for k in 0..MAX {
+        let k_term2 = (k as f64 + 0.5).powi(2);
+        let k_term4 = k_term2 * k_term2;
+        let k_term6 = k_term4 * k_term2;
+        let increment = (pi6 * k_term6 * (5.0 - 30.0 * z2)
+            + pi4 * k_term4 * (-60.0 * z2 + 212.0 * z4)
+            + pi2 * k_term2 * (135.0 * z4 - 96.0 * z6)
+            - 30.0 * z6
+            - 90.0 * z8)
+            * (-pi2 * k_term2 / two_z2).exp();
+        sum += increment;
+        if increment.abs() < ERR * sum.abs() {
+            break;
+        }
+    }
+    sum2 = 0.0;
+    for k in 1..MAX {
+        let k_term2 = (k * k) as f64;
+        let k_term4 = k_term2 * k_term2;
+        let increment = (-pi4 * k_term4 + 3.0 * pi2 * k_term2 * z2) * (-pi2 * k_term2 / two_z2).exp();
+        sum2 += increment;
+        if increment.abs() < ERR * sum2.abs() {
+            break;
+        }
+    }
+    ret + (sqrt_half_pi / (sqrt_n * nf)) * (sum / (3240.0 * z6 * z4) + sum2 / (108.0 * z6))
 }

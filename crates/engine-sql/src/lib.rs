@@ -1330,7 +1330,8 @@ impl HigherOrderUDFImpl for SparkArrayAggregateFunction {
                 ));
             }
         };
-        if initial.data_type() != merge.data_type() {
+        // Spark: DataType.equalsStructurally(merge, zero, ignoreNullability = true).
+        if !equals_structurally(initial.data_type(), merge.data_type()) {
             return Err(DataFusionError::Plan(format!(
                 "aggregate merge lambda must return the initial state type {}, received {}",
                 initial.data_type(),
@@ -1339,7 +1340,7 @@ impl HigherOrderUDFImpl for SparkArrayAggregateFunction {
         }
         let result_type = finish
             .map(|field| field.data_type().clone())
-            .unwrap_or_else(|| merge.data_type().clone());
+            .unwrap_or_else(|| initial.data_type().clone());
         let nullable = array.is_nullable()
             || finish
                 .map(|field| field.is_nullable())
@@ -1449,6 +1450,7 @@ impl HigherOrderUDFImpl for SparkArrayAggregateFunction {
                     )?)
                 })?
                 .into_array(active_rows.len())?;
+            let merged = relabel_like(merged, state_array.data_type())?;
             for (index, row) in active_rows.into_iter().enumerate() {
                 states[row as usize] = ScalarValue::try_from_array(merged.as_ref(), index)?;
             }
@@ -24030,4 +24032,53 @@ pub fn as_nullable_field(
         other => other.clone(),
     };
     field.clone().with_data_type(data_type).with_nullable(true)
+}
+
+/// Spark's `DataType.equalsStructurally` with `ignoreNullability = true`:
+/// same shape and leaf types, field names ignored.
+fn equals_structurally(
+    left: &datafusion::arrow::datatypes::DataType,
+    right: &datafusion::arrow::datatypes::DataType,
+) -> bool {
+    use datafusion::arrow::datatypes::DataType;
+    match (left, right) {
+        (DataType::Struct(a), DataType::Struct(b)) => {
+            a.len() == b.len()
+                && a.iter().zip(b.iter()).all(|(x, y)| equals_structurally(x.data_type(), y.data_type()))
+        }
+        (DataType::List(a), DataType::List(b))
+        | (DataType::LargeList(a), DataType::LargeList(b)) => {
+            equals_structurally(a.data_type(), b.data_type())
+        }
+        (DataType::Map(a, _), DataType::Map(b, _)) => equals_structurally(a.data_type(), b.data_type()),
+        _ => left == right,
+    }
+}
+
+/// Gives a structurally equal array the target type's field names and
+/// nullability (the aggregate state keeps the start value's type).
+fn relabel_like(
+    array: datafusion::arrow::array::ArrayRef,
+    target: &datafusion::arrow::datatypes::DataType,
+) -> datafusion::common::Result<datafusion::arrow::array::ArrayRef> {
+    use datafusion::arrow::array::{Array, AsArray, StructArray};
+    use datafusion::arrow::datatypes::DataType;
+    if array.data_type() == target {
+        return Ok(array);
+    }
+    match target {
+        DataType::Struct(fields) if matches!(array.data_type(), DataType::Struct(_)) => {
+            let source = array.as_struct();
+            let columns = source
+                .columns()
+                .iter()
+                .zip(fields.iter())
+                .map(|(column, field)| relabel_like(Arc::clone(column), field.data_type()))
+                .collect::<datafusion::common::Result<Vec<_>>>()?;
+            // ponytail: keeps the start type's nullability; a NULL in a NOT NULL
+            // start field is an error (all states must share one type).
+            Ok(Arc::new(StructArray::try_new(fields.clone(), columns, source.nulls().cloned())?))
+        }
+        _ => Ok(datafusion::arrow::compute::cast(&array, target)?),
+    }
 }

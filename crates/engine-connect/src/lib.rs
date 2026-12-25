@@ -12475,8 +12475,11 @@ impl ConnectSession {
                     Some(proto::ml_relation::MlType::Transform(transform)) => {
                         self.ml_transform_query(transform).await
                     }
-                    _ => Err(ConnectError::UnsupportedPlan(
-                        "ML relation Fetch is not supported by the native engine yet".into(),
+                    Some(proto::ml_relation::MlType::Fetch(fetch)) => {
+                        self.ml_fetch_relation(fetch).await
+                    }
+                    None => Err(ConnectError::UnsupportedPlan(
+                        "ML relation has no type".into(),
                     )),
                 },
                 Some(proto::relation::RelType::ShowString(show)) => {
@@ -18206,6 +18209,17 @@ fn spark_auto_name(expression: &proto::Expression) -> Option<String> {
         {
             Some("session_window".into())
         }
+        // ML Summarizer: Spark's MetricsAggregate shows (features, weight) only.
+        ExprType::UnresolvedFunction(function)
+            if function.function_name == "aggregate_metrics" && function.arguments.len() == 3 =>
+        {
+            let name = |e: &proto::Expression| spark_auto_name(e).or_else(|| spark_sql_text(e));
+            Some(format!(
+                "aggregate_metrics({}, {})",
+                name(&function.arguments[1])?,
+                name(&function.arguments[2])?
+            ))
+        }
         _ => {
             let text = spark_sql_text(expression)?;
             engine_sql::spark_expression_name(&text).or(Some(text))
@@ -22069,6 +22083,27 @@ fn connect_expression(
                 return session
                     .call_native_function("named_struct", named_args)
                     .map_err(ConnectError::Sql);
+            }
+            if name == "aggregate_metrics" && args.len() == 3 {
+                // pyspark.ml.stat.Summarizer: aggregate_metrics(array(lit metrics), features, weight).
+                let metrics = match &args[0] {
+                    Expr::ScalarFunction(function) => function
+                        .args
+                        .iter()
+                        .map(|arg| match arg {
+                            Expr::Literal(ScalarValue::Utf8(Some(v)), _) => Ok(v.clone()),
+                            _ => Err(ConnectError::UnsupportedPlan(
+                                "aggregate_metrics metrics must be string literals".into(),
+                            )),
+                        })
+                        .collect::<Result<Vec<_>, _>>()?,
+                    _ => {
+                        return Err(ConnectError::UnsupportedPlan(
+                            "aggregate_metrics expects array(metric names) first".into(),
+                        ));
+                    }
+                };
+                return crate::ml_command::summarizer_expr(metrics, args[1].clone(), args[2].clone());
             }
             if name == "array_to_vector" && args.len() == 1 {
                 // pyspark.ml.functions.array_to_vector: dense VectorUDT storage.

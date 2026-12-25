@@ -1125,6 +1125,62 @@ fn append_local_input_files(path: &str, output: &mut Vec<String>) -> Result<(), 
     Ok(())
 }
 
+/// Spark ML vectors and matrices travel as their UDT storage structs; the
+/// exact storage shape marks the column as `VectorUDT` / `MatrixUDT`.
+/// ponytail: shape-based, a user struct with these exact fields is also
+/// reported as a vector/matrix.
+fn ml_linalg_udt(fields: &datafusion::arrow::datatypes::Fields) -> Option<(&'static str, &'static str)> {
+    let shape: Vec<(&str, &ArrowDataType)> =
+        fields.iter().map(|field| (field.name().as_str(), field.data_type())).collect();
+    let is_list = |data_type: &ArrowDataType, element: &ArrowDataType| {
+        matches!(data_type, ArrowDataType::List(item) if item.data_type() == element)
+    };
+    match shape.as_slice() {
+        [("type", ArrowDataType::Int8), ("size", ArrowDataType::Int32), ("indices", indices), ("values", values)]
+            if is_list(indices, &ArrowDataType::Int32) && is_list(values, &ArrowDataType::Float64) =>
+        {
+            Some(("org.apache.spark.ml.linalg.VectorUDT", "pyspark.ml.linalg.VectorUDT"))
+        }
+        [("type", ArrowDataType::Int8), ("numRows", ArrowDataType::Int32), ("numCols", ArrowDataType::Int32), ("colPtrs", col_ptrs), ("rowIndices", row_indices), ("values", values), ("isTransposed", ArrowDataType::Boolean)]
+            if is_list(col_ptrs, &ArrowDataType::Int32)
+                && is_list(row_indices, &ArrowDataType::Int32)
+                && is_list(values, &ArrowDataType::Float64) =>
+        {
+            Some(("org.apache.spark.ml.linalg.MatrixUDT", "pyspark.ml.linalg.MatrixUDT"))
+        }
+        _ => None,
+    }
+}
+
+fn contains_ml_udt(data_type: &ArrowDataType) -> bool {
+    match data_type {
+        ArrowDataType::Struct(fields) => {
+            ml_linalg_udt(fields).is_some() || fields.iter().any(|f| contains_ml_udt(f.data_type()))
+        }
+        ArrowDataType::List(item) | ArrowDataType::LargeList(item) => contains_ml_udt(item.data_type()),
+        ArrowDataType::Map(entries, _) => contains_ml_udt(entries.data_type()),
+        _ => false,
+    }
+}
+
+/// The plain struct mapping (UDT storage type).
+fn arrow_type_to_connect_struct(data_type: &ArrowDataType) -> Option<proto::data_type::Kind> {
+    use proto::data_type::{self, Kind};
+    let ArrowDataType::Struct(fields) = data_type else { return None };
+    Some(Kind::Struct(data_type::Struct {
+        fields: fields
+            .iter()
+            .map(|field| proto::data_type::StructField {
+                name: field.name().clone(),
+                data_type: Some(arrow_type_to_connect(field.data_type())),
+                nullable: field.is_nullable(),
+                metadata: crate::arrow_metadata_to_connect(field.metadata()),
+            })
+            .collect(),
+        type_variation_reference: 0,
+    }))
+}
+
 pub(crate) fn arrow_type_to_connect(data_type: &ArrowDataType) -> proto::DataType {
     use proto::data_type::{self, Kind};
     let kind = match data_type {
@@ -1244,6 +1300,19 @@ pub(crate) fn arrow_type_to_connect(data_type: &ArrowDataType) -> proto::DataTyp
         data_type if engine_sql::is_variant_type(data_type) => Kind::Variant(data_type::Variant {
             type_variation_reference: 0,
         }),
+        ArrowDataType::Struct(fields) if ml_linalg_udt(fields).is_some() => {
+            let (jvm_class, python_class) = ml_linalg_udt(fields).unwrap_or_default();
+            let storage = ArrowDataType::Struct(fields.clone());
+            Kind::Udt(Box::new(data_type::Udt {
+                r#type: "udt".into(),
+                jvm_class: Some(jvm_class.into()),
+                python_class: Some(python_class.into()),
+                serialized_python_class: None,
+                sql_type: Some(Box::new(proto::DataType {
+                    kind: arrow_type_to_connect_struct(&storage),
+                })),
+            }))
+        }
         ArrowDataType::Struct(fields) => Kind::Struct(data_type::Struct {
             fields: fields
                 .iter()
@@ -1626,7 +1695,29 @@ impl SparkConnectServer {
         let operation_id = request
             .operation_id
             .unwrap_or_else(|| Uuid::new_v4().to_string());
-        let mut responses = Vec::with_capacity(chunks.len() + 1);
+        let mut responses = Vec::with_capacity(chunks.len() + 2);
+        // Spark announces the result schema first; PySpark converts UDT
+        // columns (ML vectors/matrices) only with it.
+        // ponytail: sent only when a top-level column is an ML UDT.
+        if let Some(schema) = chunks.first().and_then(|(data, _)| {
+            datafusion::arrow::ipc::reader::StreamReader::try_new(std::io::Cursor::new(data.as_slice()), None)
+                .ok()
+                .map(|reader| reader.schema())
+        }) {
+            let has_udt = schema.fields().iter().any(|field| contains_ml_udt(field.data_type()));
+            if has_udt {
+                responses.push(Ok(proto::ExecutePlanResponse {
+                    session_id: request.session_id.clone(),
+                    server_side_session_id: session.server_side_session_id.clone(),
+                    operation_id: operation_id.clone(),
+                    response_id: Uuid::new_v4().to_string(),
+                    metrics: None,
+                    observed_metrics: Vec::new(),
+                    schema: Some(schema_to_connect(schema.as_ref())),
+                    response_type: None,
+                }));
+            }
+        }
         let mut start_offset = 0_i64;
         let last = chunks.len().saturating_sub(1);
         for (index, (data, row_count)) in chunks.into_iter().enumerate() {
