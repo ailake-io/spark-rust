@@ -3,7 +3,7 @@
 
 use datafusion::common::ScalarValue;
 use datafusion::sql::sqlparser::dialect::GenericDialect;
-use datafusion::sql::sqlparser::tokenizer::{Token, Tokenizer};
+use datafusion::sql::sqlparser::tokenizer::{Span, Token, Tokenizer};
 use engine_sql::NativeQuery;
 
 use crate::{ConnectError, ConnectSession};
@@ -19,19 +19,39 @@ fn word(token: &Token) -> Option<String> {
     }
 }
 
-/// Tokens without whitespace and comments.
-fn tokens(sql: &str) -> Option<Vec<Token>> {
-    let tokens = Tokenizer::new(&GenericDialect {}, sql).tokenize().ok()?;
+/// Tokens without whitespace and comments, with their spans.
+fn tokens(sql: &str) -> Option<(Vec<Token>, Vec<Span>)> {
+    let tokens = Tokenizer::new(&GenericDialect {}, sql).tokenize_with_location().ok()?;
     Some(
         tokens
             .into_iter()
-            .filter(|t| !matches!(t, Token::Whitespace(_) | Token::SemiColon | Token::EOF))
-            .collect(),
+            .filter(|t| !matches!(t.token, Token::Whitespace(_) | Token::SemiColon | Token::EOF))
+            .map(|t| (t.token, t.span))
+            .unzip(),
     )
 }
 
-fn text(tokens: &[Token]) -> String {
-    tokens.iter().map(ToString::to_string).collect::<Vec<_>>().join(" ")
+/// The statement's tokens and their source text.
+struct Source<'a> {
+    sql: &'a str,
+    tokens: &'a [Token],
+    spans: Vec<Span>,
+}
+
+impl Source<'_> {
+    /// The original text of `part` (a subslice of the tokens): SQL is never
+    /// rebuilt from tokens, whose rendering can differ from the source.
+    fn text(&self, part: &[Token]) -> String {
+        if part.is_empty() {
+            return String::new();
+        }
+        let size = std::mem::size_of::<Token>().max(1);
+        let first = (part.as_ptr() as usize - self.tokens.as_ptr() as usize) / size;
+        let last = first + part.len() - 1;
+        let start = crate::sql_commands::offset_of(self.sql, self.spans[first].start);
+        let end = crate::sql_commands::offset_of(self.sql, self.spans[last].end);
+        self.sql[start..end].to_owned()
+    }
 }
 
 /// Splits `tokens` at depth-0 commas.
@@ -193,9 +213,10 @@ impl ConnectSession {
         {
             return Ok(None);
         }
-        let Some(tokens) = tokens(query) else {
+        let Some((tokens, spans)) = tokens(query) else {
             return Ok(None);
         };
+        let src = Source { sql: query, tokens: &tokens, spans };
         let words: Vec<Option<String>> = tokens.iter().map(word).collect();
         let at = |i: usize| words.get(i).cloned().flatten().unwrap_or_default();
         match at(0).as_str() {
@@ -234,11 +255,11 @@ impl ConnectSession {
                         "[VARIABLE_ALREADY_EXISTS] Cannot create the variable `system`.`session`.`{name}` because it already exists.\nChoose a different name, or drop or replace the existing variable. SQLSTATE: 42723"
                     )));
                 }
-                let expr = expr_tokens.map_or_else(|| "NULL".to_owned(), text);
+                let expr = expr_tokens.map_or_else(|| "NULL".to_owned(), |t| src.text(t));
                 let select = if type_tokens.is_empty() {
                     format!("SELECT {expr}")
                 } else {
-                    format!("SELECT CAST({expr} AS {})", text(type_tokens))
+                    format!("SELECT CAST({expr} AS {})", src.text(type_tokens))
                 };
                 let value = self
                     .select_row(&select)
@@ -260,7 +281,7 @@ impl ConnectSession {
                     for part in split_commas(inner) {
                         names.push(variable_name(part).ok_or_else(|| error("bad SET VAR".into()))?);
                     }
-                    let query = text(&body[eq + 1..]);
+                    let query = src.text(&body[eq + 1..]);
                     let query = query.trim();
                     let query = query
                         .strip_prefix('(')
@@ -277,7 +298,7 @@ impl ConnectSession {
                         };
                         let name = variable_name(&part[..eq]).ok_or_else(|| error("bad SET VAR".into()))?;
                         names.push(name);
-                        exprs.push(text(&part[eq + 1..]));
+                        exprs.push(src.text(&part[eq + 1..]));
                     }
                     let current = self.variables();
                     for name in &names {
@@ -323,10 +344,9 @@ impl ConnectSession {
                 let source_end = into.or(using).unwrap_or(body.len());
                 let source = &body[..source_end];
                 let statement = match source {
-                    [Token::SingleQuotedString(s)] | [Token::DoubleQuotedString(s)] => s.clone(),
                     _ => {
                         let value = self
-                            .select_row(&format!("SELECT {}", text(source)))
+                            .select_row(&format!("SELECT {}", src.text(source)))
                             .await?
                             .and_then(|row| row.into_iter().next());
                         match value {
@@ -349,7 +369,7 @@ impl ConnectSession {
                             && word(&part[part.len() - 2]).as_deref() == Some("as");
                         let expr = if alias { &part[..part.len() - 2] } else { part };
                         let value = self
-                            .select_row(&format!("SELECT {}", text(expr)))
+                            .select_row(&format!("SELECT {}", src.text(expr)))
                             .await?
                             .and_then(|row| row.into_iter().next())
                             .unwrap_or(ScalarValue::Null);

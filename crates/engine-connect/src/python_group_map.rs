@@ -732,7 +732,13 @@ pub(super) async fn execute_with_state(
     let input_relation = plan.input.as_deref().ok_or_else(|| {
         ConnectError::UnsupportedPlan("ApplyInPandasWithState has no input relation".into())
     })?;
-    if !super::streaming::contains_streaming(input_relation) {
+    // A micro-batch arrives without its streaming source, under a query id.
+    let in_stream = session
+        .current_tws_query_id
+        .lock()
+        .ok()
+        .is_some_and(|guard| guard.is_some());
+    if !in_stream && !super::streaming::contains_streaming(input_relation) {
         return Err(ConnectError::UnsupportedPlan(format!(
             "{}java.lang.UnsupportedOperationException] applyInPandasWithState is unsupported in batch query. Use applyInPandas instead.",
             super::JVM_EXCEPTION_PREFIX

@@ -139,7 +139,7 @@ pub(crate) fn split_table_cluster_by(sql: &str) -> Option<(String, String, Vec<S
 }
 
 /// Byte offset of a token's start (or end) in `sql`.
-fn offset_of(sql: &str, location: datafusion::sql::sqlparser::tokenizer::Location) -> usize {
+pub(crate) fn offset_of(sql: &str, location: datafusion::sql::sqlparser::tokenizer::Location) -> usize {
     let line_start: usize = sql
         .split_inclusive('\n')
         .take(location.line.saturating_sub(1) as usize)
@@ -517,6 +517,10 @@ impl ConnectSession {
                     .unwrap_or_default();
                 Ok(Some(self.string_rows(&["Results"], rows)?))
             }
+            ("insert", "overwrite") if self.restricted => {
+                Err(crate::restricted_error("INSERT OVERWRITE DIRECTORY"))
+            }
+            ("add" | "list", _) if self.restricted => Err(crate::restricted_error("session resources")),
             ("insert", "overwrite") => {
                 let mut i = 2;
                 if word(i) == "local" {

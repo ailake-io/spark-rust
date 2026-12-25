@@ -4116,6 +4116,9 @@ impl ConnectSession {
     /// `spark.sql`: comandos de catálogo rodam no catálogo de sessão; o resto
     /// segue ao DataFusion.
     async fn run_sql(&self, query: &str) -> Result<NativeQuery, ConnectError> {
+        if self.restricted && !restricted_sql_ok(query) {
+            return Err(restricted_error("this SQL statement"));
+        }
         let rewritten = engine_sql::rewrite_identifier_clauses(query);
         let query = rewritten.as_deref().unwrap_or(query);
         if let Some(result) = Box::pin(self.run_session_variable_statement(query)).await? {
@@ -15112,7 +15115,11 @@ impl ConnectSession {
                         && with
                             .references
                             .iter()
-                            .all(|r| matches!(&r.rel_type, Some(R::SubqueryAlias(a)) if a.input.is_some()))
+                            .all(|r| matches!(&r.rel_type, Some(R::SubqueryAlias(a))
+                                if a.input.is_some()
+                                    && !a.alias.is_empty()
+                                    // A bare name only: a dotted one would reach other schemas.
+                                    && a.alias.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')))
                     {
                         let mut registered = Vec::new();
                         let mut result = Ok(());
@@ -15123,7 +15130,8 @@ impl ConnectSession {
                             let Some(input) = alias.input.as_deref() else { continue };
                             match self.plan_relation(input).await {
                                 Ok(query) => {
-                                    if let Err(error) = self.sql.register_view(&alias.alias, &query, true) {
+                                    // Never replace an existing view or table of that name.
+                                    if let Err(error) = self.sql.register_view(&alias.alias, &query, false) {
                                         result = Err(ConnectError::Sql(error));
                                         break;
                                     }
