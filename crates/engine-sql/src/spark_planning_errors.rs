@@ -87,6 +87,26 @@ pub(crate) fn spark_planning_error(text: &str, diagnostic: Option<&Diagnostic>) 
             ));
         }
     }
+    // `sqrt('a', 1)`: a fixed-width signature given another argument count.
+    if let Some(name) = between(text, "Failed to coerce arguments to satisfy a call to '", "' function") {
+        let types = between(text, "' function: coercion from ", " to the signature ")?;
+        let expected = between(text, " to the signature Uniform(", ",")?;
+        let mut depth = 0_i32;
+        let mut actual = usize::from(!types.is_empty());
+        for c in types.chars() {
+            match c {
+                '(' | '<' | '[' => depth += 1,
+                ')' | '>' | ']' => depth -= 1,
+                ',' if depth == 0 => actual += 1,
+                _ => {}
+            }
+        }
+        if expected.parse::<usize>().ok()? != actual {
+            return Some(format!(
+                "[WRONG_NUM_ARGS.WITHOUT_SUGGESTION] The `{name}` requires {expected} parameters but the actual number is {actual}. Please, refer to 'https://spark.apache.org/docs/latest/sql-ref-functions.html' for a fix. SQLSTATE: 42605"
+            ));
+        }
+    }
     if text.contains("Aggregate function calls cannot be nested") {
         return Some("[NESTED_AGGREGATE_FUNCTION] It is not allowed to use an aggregate function in the argument of another aggregate function. Please use the inner aggregate function in a sub-query. SQLSTATE: 42607".to_owned());
     }
@@ -116,6 +136,8 @@ mod tests {
         );
         assert!(spark("Execution error: Function 'abs' user-defined coercion failed with: Error during planning: Function 'abs' expects 1 arguments but received 2. No function matches")
             .starts_with("[WRONG_NUM_ARGS.WITHOUT_SUGGESTION] The `abs` requires 1 parameters but the actual number is 2."));
+        assert!(spark("Error during planning: Failed to coerce arguments to satisfy a call to 'sqrt' function: coercion from Float64, Float64 to the signature Uniform(1, [Float64, Float32]) failed.")
+            .starts_with("[WRONG_NUM_ARGS.WITHOUT_SUGGESTION] The `sqrt` requires 1 parameters but the actual number is 2."));
         assert_eq!(
             spark("Arrow error: Compute error: [ARITHMETIC_OVERFLOW] overflow. SQLSTATE: 22003"),
             "[ARITHMETIC_OVERFLOW] overflow. SQLSTATE: 22003"

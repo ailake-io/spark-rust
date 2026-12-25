@@ -7,17 +7,25 @@
 //! - `VALUES (DATE '..'), (TIMESTAMP '..')`: Spark's wider type is TIMESTAMP
 //!   (DataFusion's is a zone-less nanosecond timestamp); such DATE literals
 //!   are written as TIMESTAMP literals (midnight in the session zone).
+//! - `NOT 'text'`: Spark casts the text to BOOLEAN.
+//! - `SELECT 1 HAVING 1 > 0`: without FROM, GROUP BY or aggregates Spark's
+//!   HAVING filters the one row (DataFusion asks for a GROUP BY).
 
 use sqlparser::ast::{
-    AccessExpr, ArrayElemTypeDef, DataType, Expr, Ident, Query, SetExpr, Subscript, TimezoneInfo,
-    Value, VisitMut, VisitorMut,
+    AccessExpr, ArrayElemTypeDef, BinaryOperator, CastKind, DataType, Expr, Ident, Query, SetExpr,
+    Subscript, TimezoneInfo, UnaryOperator, Value, ValueWithSpan, VisitMut, VisitorMut,
 };
 use sqlparser::parser::Parser;
 use std::ops::ControlFlow;
 
 pub(crate) fn rewrite_spark_ast(sql: &str) -> Option<String> {
     let upper = sql.to_ascii_uppercase();
-    if !sql.contains("->") && !upper.contains("STRUCT<") && !upper.contains("VALUES") {
+    if !sql.contains("->")
+        && !upper.contains("STRUCT<")
+        && !upper.contains("VALUES")
+        && !upper.contains("HAVING")
+        && !upper.contains("NOT '")
+    {
         return None;
     }
     let mut statements = Parser::parse_sql(&crate::spark_dialect::SparkDialect, sql).ok()?;
@@ -52,6 +60,25 @@ impl VisitorMut for LambdaFields {
     type Break = ();
 
     fn post_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
+        if let SetExpr::Select(select) = query.body.as_mut() {
+            let global = select.from.is_empty()
+                && crate::spark_error_sql::group_by_is_empty(select)
+                && !crate::spark_error_sql::has_aggregate(&select.projection)
+                && !crate::spark_error_sql::has_aggregate(&select.having);
+            if global {
+                if let Some(having) = select.having.take() {
+                    select.selection = Some(match select.selection.take() {
+                        Some(selection) => Expr::BinaryOp {
+                            left: Box::new(selection),
+                            op: BinaryOperator::And,
+                            right: Box::new(having),
+                        },
+                        None => having,
+                    });
+                    self.changed = true;
+                }
+            }
+        }
         let SetExpr::Values(values) = query.body.as_mut() else {
             return ControlFlow::Continue(());
         };
@@ -104,6 +131,21 @@ impl VisitorMut for LambdaFields {
             }
             Expr::Cast { data_type, .. } => {
                 self.changed |= quote_struct_fields(data_type);
+            }
+            Expr::UnaryOp { op: UnaryOperator::Not, expr: inner }
+                if matches!(
+                    inner.as_ref(),
+                    Expr::Value(ValueWithSpan { value: Value::SingleQuotedString(_), .. })
+                ) =>
+            {
+                let text = std::mem::replace(inner.as_mut(), Expr::value(Value::Null));
+                **inner = Expr::Cast {
+                    kind: CastKind::Cast,
+                    expr: Box::new(text),
+                    data_type: DataType::Boolean,
+                    format: None,
+                };
+                self.changed = true;
             }
             Expr::CompoundIdentifier(parts) if parts.len() > 1 && self.is_param(&parts[0]) => {
                 let access_chain = parts[1..]

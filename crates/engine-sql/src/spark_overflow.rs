@@ -811,6 +811,21 @@ impl datafusion::logical_expr::planner::ExprPlanner for StringArithmeticPlanner 
             B::BitwiseAnd => (OpKind::Bitwise, "&", None),
             B::BitwiseOr => (OpKind::Bitwise, "|", None),
             B::BitwiseXor | B::PGBitwiseXor => (OpKind::Bitwise, "^", None),
+            // Spark's AND / OR inputs: text cast to BOOLEAN, other types refused.
+            B::And | B::Or => {
+                let op = if expr.op == B::And { Operator::And } else { Operator::Or };
+                let binary = datafusion::logical_expr::BinaryExpr::new(
+                    Box::new(expr.left.clone()),
+                    op,
+                    Box::new(expr.right.clone()),
+                );
+                let rewritten = crate::spark_cast_rules::rewrite_logical(binary, schema)?;
+                if let (true, Expr::BinaryExpr(binary)) = (rewritten.transformed, rewritten.data) {
+                    expr.left = *binary.left;
+                    expr.right = *binary.right;
+                }
+                return Ok(PlannerResult::Original(expr));
+            }
             B::Eq | B::NotEq | B::Lt | B::LtEq | B::Gt | B::GtEq | B::Spaceship => {
                 // Spark has one day-time interval type; the engine has two.
                 if let (Ok(lt), Ok(rt)) = (expr.left.get_type(schema), expr.right.get_type(schema))

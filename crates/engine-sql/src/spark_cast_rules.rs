@@ -160,6 +160,14 @@ fn rewrite(expr: Expr, schema: &DFSchema, ansi: bool) -> Result<Transformed<Expr
                 None => Ok(Transformed::no(Expr::BinaryExpr(binary))),
             }
         }
+        Expr::BinaryExpr(binary) if matches!(binary.op, Operator::And | Operator::Or) => {
+            rewrite_logical(binary, schema)
+        }
+        // `NOT 'true'`: Spark casts the text to BOOLEAN.
+        Expr::Not(inner) if inner.get_type(schema).is_ok_and(|t| is_string(&t)) => Ok(
+            Transformed::yes(Expr::Not(Box::new(cast_branch(*inner, &DataType::Boolean, schema)?))),
+        ),
+        Expr::Between(between) => rewrite_between(between, schema, ansi),
         Expr::InList(in_list) => rewrite_in_list(in_list, schema, ansi),
         Expr::ScalarFunction(function) => rewrite_branch_function(function, schema, ansi),
         // Spark's FILTER (WHERE ...) of an aggregate must be BOOLEAN.
@@ -176,6 +184,94 @@ fn rewrite(expr: Expr, schema: &DFSchema, ansi: bool) -> Result<Transformed<Expr
             Ok(Transformed::no(Expr::AggregateFunction(aggregate)))
         }
         other => Ok(Transformed::no(other)),
+    }
+}
+
+/// BETWEEN compares as `expr >= low AND expr <= high`: each bound takes
+/// Spark's comparison casts (`1 BETWEEN '2' AND 3` compares as BIGINT).
+fn rewrite_between(
+    between: datafusion::logical_expr::Between,
+    schema: &DFSchema,
+    ansi: bool,
+) -> Result<Transformed<Expr>> {
+    let types = (
+        between.expr.get_type(schema),
+        between.low.get_type(schema),
+        between.high.get_type(schema),
+    );
+    let (Ok(t), Ok(lt), Ok(ht)) = types else {
+        return Ok(Transformed::no(Expr::Between(between)));
+    };
+    let low = crate::spark_wider_type::comparison_operands(&between.expr, &t, &between.low, &lt, ansi);
+    let high = crate::spark_wider_type::comparison_operands(&between.expr, &t, &between.high, &ht, ansi);
+    // A bound the value cannot be compared with fails with its own types.
+    let incomparable = |cast: &Option<(Expr, Expr)>, bound: &DataType| {
+        cast.is_none()
+            && datafusion::logical_expr::type_coercion::binary::comparison_coercion(&t, bound)
+                .is_none()
+    };
+    if (low.is_none() && high.is_none()) || incomparable(&low, &lt) || incomparable(&high, &ht) {
+        return Ok(Transformed::no(Expr::Between(between)));
+    }
+    let value = low
+        .as_ref()
+        .or(high.as_ref())
+        .map(|(value, _)| value.clone())
+        .unwrap_or_else(|| (*between.expr).clone());
+    Ok(Transformed::yes(Expr::Between(datafusion::logical_expr::Between::new(
+        Box::new(value),
+        between.negated,
+        Box::new(low.map_or(*between.low, |(_, low)| low)),
+        Box::new(high.map_or(*between.high, |(_, high)| high)),
+    ))))
+}
+
+/// AND / OR: text beside a BOOLEAN is cast to it; other inputs fail as in
+/// Spark (text with a number is promoted to the number's type first).
+pub(crate) fn rewrite_logical(binary: BinaryExpr, schema: &DFSchema) -> Result<Transformed<Expr>> {
+    let (Ok(lt), Ok(rt)) = (binary.left.get_type(schema), binary.right.get_type(schema)) else {
+        return Ok(Transformed::no(Expr::BinaryExpr(binary)));
+    };
+    let boolean = |t: &DataType| matches!(t, DataType::Boolean | DataType::Null);
+    if boolean(&lt) && boolean(&rt) {
+        return Ok(Transformed::no(Expr::BinaryExpr(binary)));
+    }
+    if (boolean(&lt) || is_string(&lt)) && (boolean(&rt) || is_string(&rt)) {
+        let cast = |expr: Expr, t: &DataType| {
+            if is_string(t) {
+                cast_branch(expr, &DataType::Boolean, schema)
+            } else {
+                Ok(expr)
+            }
+        };
+        let BinaryExpr { left, op, right } = binary;
+        return Ok(Transformed::yes(Expr::BinaryExpr(BinaryExpr::new(
+            Box::new(cast(*left, &lt)?),
+            op,
+            Box::new(cast(*right, &rt)?),
+        ))));
+    }
+    let name = crate::spark_overflow::spark_text(&Expr::BinaryExpr(binary));
+    let promoted = |t: &DataType| if t.is_integer() { DataType::Int64 } else { DataType::Float64 };
+    let actual = if is_string(&lt) && rt.is_numeric() {
+        Some(promoted(&rt))
+    } else if is_string(&rt) && lt.is_numeric() {
+        Some(promoted(&lt))
+    } else if lt == rt {
+        Some(rt.clone())
+    } else {
+        None
+    };
+    match actual {
+        Some(t) => plan_err!(
+            "[DATATYPE_MISMATCH.BINARY_OP_WRONG_TYPE] Cannot resolve \"{name}\" due to data type mismatch: the binary operator requires the input type \"BOOLEAN\", not \"{}\". SQLSTATE: 42K09",
+            crate::spark_error_sql::type_sql(&t)
+        ),
+        None => plan_err!(
+            "[DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES] Cannot resolve \"{name}\" due to data type mismatch: the left and right operands of the binary operator have incompatible types (\"{}\" and \"{}\"). SQLSTATE: 42K09",
+            crate::spark_error_sql::type_sql(&lt),
+            crate::spark_error_sql::type_sql(&rt)
+        ),
     }
 }
 
@@ -647,6 +743,22 @@ fn widen_set_operation(join: Join, ansi: bool) -> Result<LogicalPlan> {
     if !set_operation {
         return Ok(LogicalPlan::Join(join));
     }
+    // Spark's check of the column types (DataFusion would fail comparing them).
+    let pairs = join.left.schema().fields().iter().zip(join.right.schema().fields());
+    for (index, (left, right)) in pairs.enumerate() {
+        let (l, r) = (left.data_type(), right.data_type());
+        if branch_target(&[l.clone(), r.clone()], ansi).is_none()
+            && datafusion::logical_expr::type_coercion::binary::comparison_coercion(l, r).is_none()
+        {
+            let operator = if join.join_type == JoinType::LeftSemi { "INTERSECT" } else { "EXCEPT" };
+            return plan_err!(
+                "[INCOMPATIBLE_COLUMN_TYPE] {operator} can only be performed on tables with compatible column types. The {} column of the second table is \"{}\" type which is not compatible with \"{}\" at the same column of the first table.. SQLSTATE: 42825",
+                crate::spark_error_sql::ordinal(index),
+                crate::spark_error_sql::type_sql(r),
+                crate::spark_error_sql::type_sql(l)
+            );
+        }
+    }
     let targets = join
         .left
         .schema()
@@ -681,7 +793,7 @@ fn widen_set_operation(join: Join, ansi: bool) -> Result<LogicalPlan> {
     )?))
 }
 
-fn cast_branch(expr: Expr, target: &DataType, schema: &DFSchema) -> Result<Expr> {
+pub(crate) fn cast_branch(expr: Expr, target: &DataType, schema: &DFSchema) -> Result<Expr> {
     let data_type = expr.get_type(schema)?;
     let needs_cast = match target {
         // A TIMESTAMP_NTZ reads as local time in a TIMESTAMP.
@@ -872,6 +984,24 @@ const INPUT_TYPES: &[(&str, &[usize], Accepts)] = &[
     ("to_base32", &[0], Accepts::TextOrBinary),
 ];
 
+fn nested(data_type: &DataType) -> bool {
+    matches!(
+        data_type,
+        DataType::List(_)
+            | DataType::LargeList(_)
+            | DataType::FixedSizeList(..)
+            | DataType::Map(..)
+            | DataType::Struct(_)
+    )
+}
+
+/// Spark's input types Spark cannot implicitly cast to: (function, argument,
+/// Spark's required types, accepted).
+type Accept = fn(&DataType) -> bool;
+// (`abs`, `array_contains` fail at SQL planning: spark_error_sql names them.)
+const SPARK_INPUTS: &[(&str, usize, &str, Accept)] =
+    &[("length", 0, "(\"STRING\" or \"BINARY\")", |t| !nested(t))];
+
 fn check_input_types(function: &ScalarFunction, schema: &DFSchema, ansi: bool) -> Result<()> {
     let name = function.func.name();
     // The one-argument form converts a DATE; Spark rejects other inputs.
@@ -917,6 +1047,24 @@ fn check_input_types(function: &ScalarFunction, schema: &DFSchema, ansi: bool) -
                 "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"({sign} {text})\" due to data type mismatch: The first parameter requires the (\"NUMERIC\" or \"INTERVAL DAY TO SECOND\" or \"INTERVAL YEAR TO MONTH\" or \"INTERVAL\") type, however \"{text}\" has the type \"{}\". SQLSTATE: 42K09",
                 crate::spark_overflow::spark_type(&data_type)
             );
+        }
+    }
+    if let Some((_, position, required, accepts)) =
+        SPARK_INPUTS.iter().find(|(n, ..)| *n == name)
+    {
+        if let Some(arg) = function.args.get(*position) {
+            let data_type = arg.get_type(schema)?;
+            if !accepts(&data_type) {
+                let text = crate::spark_overflow::spark_text;
+                let args: Vec<String> = function.args.iter().map(text).collect();
+                return plan_err!(
+                    "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"{name}({})\" due to data type mismatch: The {} parameter requires the {required} type, however \"{}\" has the type \"{}\". SQLSTATE: 42K09",
+                    args.join(", "),
+                    crate::spark_error_sql::ordinal(*position),
+                    text(arg),
+                    crate::spark_error_sql::type_sql(&data_type)
+                );
+            }
         }
     }
     if name == "~" {

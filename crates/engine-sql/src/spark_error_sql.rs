@@ -86,6 +86,14 @@ pub fn spark_sql_error(message: &str, sql: &str) -> Option<String> {
         case_error,
         in_error,
         union_error,
+        set_operation_error,
+        logical_error,
+        arithmetic_error,
+        between_error,
+        concat_error,
+        unary_error,
+        function_input_error,
+        coercion_input_error,
         ambiguous_error,
         group_by_error,
         position_aggregate_error,
@@ -103,6 +111,22 @@ pub fn spark_sql_error(message: &str, sql: &str) -> Option<String> {
 pub fn spark_runtime_fragment(message: &str, sql: &str) -> Option<(usize, usize)> {
     let nodes = nodes(sql)?;
     let span = |expr: &Expr| Some((start(sql, expr)?, end(sql, expr)?));
+    // INTERSECT / EXCEPT cast their columns: the origin is the whole query.
+    let set_cast = message.starts_with("[CAST_INVALID_INPUT]")
+        && nodes.queries.iter().any(|query| {
+            matches!(
+                query.body.as_ref(),
+                SetExpr::SetOperation {
+                    op: SetOperator::Except | SetOperator::Intersect | SetOperator::Minus,
+                    ..
+                }
+            )
+        });
+    if set_cast {
+        let text = sql.trim_end().trim_end_matches(';').trim_end();
+        let from = sql.len() - sql.trim_start().len();
+        return Some((from, text.len()));
+    }
     let mut spans: Vec<(usize, usize)> = if message.starts_with("[CAST_INVALID_INPUT]") {
         let value = between(message, "The value ", " of the type")?;
         let literal = |expr: &Expr| {
@@ -128,14 +152,29 @@ pub fn spark_runtime_fragment(message: &str, sql: &str) -> Option<(usize, usize)
                             | BinaryOperator::Gt
                             | BinaryOperator::GtEq
                             | BinaryOperator::Spaceship
+                            | BinaryOperator::And
+                            | BinaryOperator::Or
                     ) && (literal(left.as_ref()) || literal(right.as_ref()))
                 }
+                Expr::UnaryOp {
+                    op: UnaryOperator::Not | UnaryOperator::Minus | UnaryOperator::Plus,
+                    expr: inner,
+                } => literal(inner.as_ref()),
                 Expr::Function(function) => {
                     arguments(function).is_some_and(|args| args.into_iter().any(literal))
                 }
                 _ => false,
             })
             .filter_map(span)
+            .chain(nodes.exprs.iter().filter_map(|expr| match expr {
+                // Spark's origin of BETWEEN starts at the keyword.
+                Expr::Between { low, high, .. } if literal(low) || literal(high) => {
+                    let from = start(sql, expr)?;
+                    let keyword = sql.get(from..)?.to_ascii_uppercase().find("BETWEEN")? + from;
+                    Some((keyword, end(sql, expr)?))
+                }
+                _ => None,
+            }))
             .collect()
     } else if message.starts_with("[INVALID_ARRAY_INDEX]") {
         nodes
@@ -276,7 +315,7 @@ fn quote_if_needed(name: &str) -> String {
 }
 
 /// Spark's `ordinalNumber`.
-fn ordinal(index: usize) -> String {
+pub(crate) fn ordinal(index: usize) -> String {
     match index {
         0 => "first".into(),
         1 => "second".into(),
@@ -435,6 +474,15 @@ fn start(sql: &str, expr: &Expr) -> Option<usize> {
             expr: inner,
             ..
         } => start(sql, inner),
+        // `struct(1)`: sqlparser spans only the values.
+        Expr::Struct { values, .. } => {
+            let at = before_space(sql, start(sql, values.first()?)?);
+            let at = before_space(sql, sql[..at].strip_suffix('(')?.len());
+            let word = sql[..at]
+                .trim_end_matches(|c: char| c.is_ascii_alphanumeric() || c == '_')
+                .len();
+            (word < at).then_some(word)
+        }
         Expr::Cast { expr: inner, .. } => {
             let at = before_space(sql, start(sql, inner)?);
             let at = before_space(sql, sql[..at].strip_suffix('(')?.len());
@@ -485,7 +533,7 @@ fn end(sql: &str, expr: &Expr) -> Option<usize> {
             let from = start(sql, expr)?;
             Some(closing(sql, from + sql[from..].find('(')?)? + 1)
         }
-        Expr::BinaryOp { right, .. } => end(sql, right),
+        Expr::BinaryOp { right, .. } | Expr::Between { high: right, .. } => end(sql, right),
         Expr::UnaryOp { expr: inner, .. } => end(sql, inner),
         Expr::CompoundFieldAccess { access_chain, .. } => match access_chain.last()? {
             AccessExpr::Subscript(Subscript::Index { index }) => {
@@ -657,12 +705,16 @@ fn item_name(item: &SelectItem) -> Option<String> {
     }
 }
 
-fn group_by_is_empty(select: &Select) -> bool {
+pub(crate) fn group_by_is_empty(select: &Select) -> bool {
     matches!(&select.group_by, GroupByExpr::Expressions(exprs, _) if exprs.is_empty())
 }
 
 fn is_aggregate(function: &Function) -> bool {
     function.over.is_none() && AGGREGATES.contains(&format!(" {} ", function_name(function)))
+}
+
+pub(crate) fn has_aggregate<V: Visit>(node: &V) -> bool {
+    !aggregate_calls(node).is_empty()
 }
 
 /// The outermost aggregate calls of `node`.
@@ -1211,6 +1263,282 @@ fn union_error(message: &str, sql: &str, nodes: &Nodes) -> Option<String> {
     })
 }
 
+/// The analyzer's AND / OR type errors: named from the SQL, at the operation.
+fn logical_error(message: &str, sql: &str, nodes: &Nodes) -> Option<String> {
+    let start_at = ["[DATATYPE_MISMATCH.BINARY_OP_WRONG_TYPE] ", "[DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES] "]
+        .iter()
+        .find_map(|class| message.find(class))?;
+    let message = message[start_at..].lines().next()?;
+    if message.contains("; line ") {
+        return None;
+    }
+    let name = between(message, "Cannot resolve \"", "\" due to")?;
+    let op = if name.contains(" AND ") {
+        BinaryOperator::And
+    } else if name.contains(" OR ") {
+        BinaryOperator::Or
+    } else {
+        return None;
+    };
+    let expr = nodes
+        .exprs
+        .iter()
+        .filter(|expr| matches!(expr, Expr::BinaryOp { op: found, .. } if *found == op))
+        .find(|expr| spark_name(expr).is_some_and(|written| written == name))
+        .or_else(|| {
+            nodes
+                .exprs
+                .iter()
+                .find(|expr| matches!(expr, Expr::BinaryOp { op: found, .. } if *found == op))
+        })?;
+    Some(format!(
+        "{};",
+        message.replacen(name, &spark_name(expr)?, 1) + &place(sql, start(sql, expr)?)
+    ))
+}
+
+/// Split `text` at the first top-level `separator` whose two sides are
+/// Arrow types (their texts contain separators).
+fn split_types(text: &str, separator: &str) -> Option<(DataType, DataType)> {
+    text.match_indices(separator).find_map(|(at, _)| {
+        Some((arrow_type(&text[..at])?, arrow_type(&text[at + separator.len()..])?))
+    })
+}
+
+/// `named_struct('a', 1) + 1`: DataFusion's arithmetic coercion error.
+fn arithmetic_error(message: &str, sql: &str, nodes: &Nodes) -> Option<String> {
+    let rest = between(message, "Cannot coerce arithmetic expression ", " to valid types")?;
+    let operators = [
+        (" + ", BinaryOperator::Plus),
+        (" - ", BinaryOperator::Minus),
+        (" * ", BinaryOperator::Multiply),
+        (" / ", BinaryOperator::Divide),
+        (" % ", BinaryOperator::Modulo),
+    ];
+    let (left_type, op, right_type) = operators.into_iter().find_map(|(symbol, op)| {
+        let (left, right) = split_types(rest, symbol)?;
+        Some((left, op, right))
+    })?;
+    let expr = nodes.exprs.iter().find(|expr| {
+        matches!(expr, Expr::BinaryOp { left, op: found, right }
+            if *found == op && could_be(left, &left_type) && could_be(right, &right_type))
+    })?;
+    Some(format!(
+        "[DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES] Cannot resolve \"{}\" due to data type mismatch: the left and right operands of the binary operator have incompatible types (\"{}\" and \"{}\"). SQLSTATE: 42K09{};",
+        spark_name(expr)?,
+        type_sql(&left_type),
+        type_sql(&right_type),
+        place(sql, start(sql, expr)?)
+    ))
+}
+
+/// BETWEEN with incompatible bounds: Spark compares `expr >= low` and then
+/// `expr <= high`, the expression shown as `commonexpressionref()`.
+fn between_error(message: &str, sql: &str, nodes: &Nodes) -> Option<String> {
+    let rest = between(message, "Failed to coerce types ", " in BETWEEN expression")?;
+    // `A, B and C` (the three types) or `A and B` (the value and its low bound).
+    let (value, low, high) = match rest
+        .match_indices(" and ")
+        .find_map(|(at, _)| Some((split_types(&rest[..at], ", ")?, arrow_type(&rest[at + 5..])?)))
+    {
+        Some(((value, low), high)) => (value, low, high),
+        None => {
+            let (value, low) = split_types(rest, " and ")?;
+            (value, low, DataType::Null)
+        }
+    };
+    let fails = |a: &DataType, b: &DataType| {
+        datafusion::logical_expr::type_coercion::binary::comparison_coercion(a, b).is_none()
+    };
+    let (expr, low_expr, high_expr) = nodes.exprs.iter().find_map(|expr| match expr {
+        Expr::Between { low, high, .. } => Some((expr, low, high)),
+        _ => None,
+    })?;
+    let (symbol, bound, bound_type) = if fails(&value, &low) {
+        (">=", low_expr, low)
+    } else {
+        ("<=", high_expr, high)
+    };
+    let keyword = sql.to_ascii_uppercase()[start(sql, expr)?..].find("BETWEEN")? + start(sql, expr)?;
+    Some(format!(
+        "[DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES] Cannot resolve \"(commonexpressionref() {symbol} {})\" due to data type mismatch: the left and right operands of the binary operator have incompatible types (\"{}\" and \"{}\"). SQLSTATE: 42K09{};",
+        spark_name(bound)?,
+        type_sql(&value),
+        type_sql(&bound_type),
+        place(sql, keyword)
+    ))
+}
+
+/// `'a' || array(1)`: DataFusion plans `||` with an array as array_prepend /
+/// array_append; Spark's concat wants one type.
+fn concat_error(message: &str, sql: &str, nodes: &Nodes) -> Option<String> {
+    let rest = after(message, "Failed to coerce arguments to satisfy a call to 'array_")?;
+    let types = between(rest, "coercion from ", " to the signature")?;
+    let (left, right) = split_types(types, ", ")?;
+    let expr = nodes
+        .exprs
+        .iter()
+        .find(|expr| matches!(expr, Expr::BinaryOp { op: BinaryOperator::StringConcat, .. }))?;
+    let Expr::BinaryOp { left: l, right: r, .. } = expr else {
+        return None;
+    };
+    Some(format!(
+        "[DATATYPE_MISMATCH.DATA_DIFF_TYPES] Cannot resolve \"concat({}, {})\" due to data type mismatch: Input to `concat` should all be the same type, but it's (\"{}\" or \"{}\"). SQLSTATE: 42K09{};",
+        spark_name(l)?,
+        spark_name(r)?,
+        type_sql(&left),
+        type_sql(&right),
+        place(sql, start(sql, expr)?)
+    ))
+}
+
+/// DataFusion's planning-time input errors of `abs` and `array_contains`:
+/// Spark's UNEXPECTED_INPUT_TYPE (NULL_TYPE for a NULL array).
+fn coercion_input_error(message: &str, sql: &str, nodes: &Nodes) -> Option<String> {
+    let (name, required) = if message.contains("Function 'abs' expects Numeric but received ") {
+        (
+            "abs",
+            "(\"NUMERIC\" or \"INTERVAL DAY TO SECOND\" or \"INTERVAL YEAR TO MONTH\")",
+        )
+    } else if message.contains("array_contains expects an ARRAY, got ")
+        || message.contains("array_contains requires an ARRAY as its first argument")
+    {
+        ("array_contains", "\"ARRAY\"")
+    } else {
+        return None;
+    };
+    let types = between(message, &format!("argument types '{name}("), ")'. ")?;
+    let input = arrow_types(types)?.into_iter().next()?;
+    let input_sql = type_sql(&input);
+    let calls: Vec<&Expr> = nodes
+        .exprs
+        .iter()
+        .filter(|expr| matches!(expr, Expr::Function(f) if function_name(f) == name))
+        .collect();
+    fn first(expr: &Expr) -> Option<&Expr> {
+        match expr {
+            Expr::Function(function) => arguments(function)?.first().copied(),
+            _ => None,
+        }
+    }
+    // Several calls: the one whose literal argument has the failing type.
+    let expr = match calls.as_slice() {
+        [only] => *only,
+        _ => calls
+            .iter()
+            .copied()
+            .find(|call| first(call).and_then(literal_type).is_some_and(|t| t == input_sql))?,
+    };
+    let at = place(sql, start(sql, expr)?);
+    if input == DataType::Null {
+        return Some(format!(
+            "[DATATYPE_MISMATCH.NULL_TYPE] Cannot resolve \"{}\" due to data type mismatch: Null typed values cannot be used as arguments of `{name}`. SQLSTATE: 42K09{at};",
+            spark_name(expr)?
+        ));
+    }
+    Some(format!(
+        "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"{}\" due to data type mismatch: The first parameter requires the {required} type, however \"{}\" has the type \"{input_sql}\". SQLSTATE: 42K09{at};",
+        spark_name(expr)?,
+        spark_name(first(expr)?)?
+    ))
+}
+
+/// The analyzer's function input errors: named from the SQL, at the call.
+fn function_input_error(message: &str, sql: &str, nodes: &Nodes) -> Option<String> {
+    let at = message.find("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"")?;
+    let message = message[at..].lines().next()?;
+    if message.contains("; line ") {
+        return None;
+    }
+    let named = between(message, "Cannot resolve \"", "\" due")?;
+    let name = &named[..named.find('(')?];
+    if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return None;
+    }
+    let word = between(message, "mismatch: The ", " parameter")?;
+    let index = (0..8).find(|i| ordinal(*i) == word)?;
+    let input = between(message, "however \"", "\" has the type")?;
+    let mut calls = nodes.exprs.iter().filter(|expr| {
+        matches!(expr, Expr::Function(function) if function_name(function).eq_ignore_ascii_case(name))
+    });
+    let (Some(expr), None) = (calls.next(), calls.next()) else {
+        return None;
+    };
+    let Expr::Function(function) = expr else {
+        return None;
+    };
+    let arg = *arguments(function)?.get(index)?;
+    Some(format!(
+        "{}{};",
+        message
+            .replacen(&format!("\"{named}\""), &format!("\"{}\"", spark_name(expr)?), 1)
+            .replacen(&format!("however \"{input}\""), &format!("however \"{}\"", spark_name(arg)?), 1),
+        place(sql, start(sql, expr)?)
+    ))
+}
+
+/// The analyzer's `-x` / `+x` / `~x` input errors: named from the SQL, placed.
+fn unary_error(message: &str, sql: &str, nodes: &Nodes) -> Option<String> {
+    let at = message.find("[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"")?;
+    let message = message[at..].lines().next()?;
+    if message.contains("; line ") {
+        return None;
+    }
+    let (text, wanted) = if let Some(text) = between(message, "resolve \"(- ", ")\" due") {
+        (text, UnaryOperator::Minus)
+    } else if let Some(text) = between(message, "resolve \"(+ ", ")\" due") {
+        (text, UnaryOperator::Plus)
+    } else if let Some(text) = between(message, "resolve \"~", "\" due") {
+        (text, UnaryOperator::BitwiseNot)
+    } else {
+        return None;
+    };
+    // Spark's dialect reads `~x` as the call `~`(x).
+    let (expr, inner) = nodes.exprs.iter().find_map(|expr| match expr {
+        Expr::UnaryOp { op, expr: inner } if *op == wanted => Some((expr, inner.as_ref())),
+        Expr::Function(function)
+            if wanted == UnaryOperator::BitwiseNot && function_name(function) == "~" =>
+        {
+            Some((expr, *arguments(function)?.first()?))
+        }
+        _ => None,
+    })?;
+    let at = match wanted {
+        UnaryOperator::BitwiseNot => sql[..start(sql, inner)?].rfind('~')?,
+        _ => start(sql, expr)?,
+    };
+    Some(format!(
+        "{}{};",
+        message.replace(&format!("\"{text}\""), &format!("\"{}\"", spark_name(inner)?))
+            .replacen(&format!(" {text})"), &format!(" {})", spark_name(inner)?), 1)
+            .replacen(&format!("~{text}\""), &format!("~{}\"", spark_name(inner)?), 1),
+        place(sql, at)
+    ))
+}
+
+/// INTERSECT/EXCEPT column types (the analyzer's text): Spark's position,
+/// the set operation's first SELECT.
+fn set_operation_error(message: &str, sql: &str, nodes: &Nodes) -> Option<String> {
+    let start = message.find("[INCOMPATIBLE_COLUMN_TYPE] ")?;
+    let message = message[start..].lines().next()?;
+    let wanted = if message.contains("] INTERSECT ") {
+        SetOperator::Intersect
+    } else if message.contains("] EXCEPT ") {
+        SetOperator::Except
+    } else {
+        return None;
+    };
+    let body = nodes.queries.iter().find_map(|query| match query.body.as_ref() {
+        body @ SetExpr::SetOperation { op, .. }
+            if *op == wanted || (wanted == SetOperator::Except && *op == SetOperator::Minus) =>
+        {
+            Some(body)
+        }
+        _ => None,
+    })?;
+    Some(format!("{message}{};", place(sql, set_start(sql, body)?)))
+}
+
 /// The first unqualified reference to `name` in `node`: its offset and text.
 fn reference<V: Visit>(sql: &str, node: &V, name: &str) -> Option<(usize, String)> {
     let mut found = None;
@@ -1308,6 +1636,49 @@ fn group_by_error(message: &str, sql: &str, nodes: &Nodes) -> Option<String> {
     let select = nodes.selects.iter().find(|select| {
         group_by_is_empty(select) && !select.from.is_empty() && (!having || select.having.is_some())
     })?;
+    // Only aggregates selected: Spark's HAVING sees just their outputs.
+    let only_aggregates = select.projection.iter().all(|item| match item {
+        SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => {
+            has_aggregate(expr) || literal_type(expr).is_some()
+        }
+        _ => false,
+    });
+    if only_aggregates && select.having.is_some() {
+        let calls = aggregate_calls(&select.having);
+        let mut column = None;
+        let _ = sqlparser::ast::visit_expressions(&select.having, |expr| {
+            if matches!(expr, Expr::Identifier(_) | Expr::CompoundIdentifier(_))
+                && !calls.iter().any(|call| contains(call, expr))
+            {
+                column = Some(expr.clone());
+                return ControlFlow::Break(());
+            }
+            ControlFlow::Continue(())
+        });
+        if let Some(column) = column {
+            let proposal = select
+                .projection
+                .iter()
+                .filter_map(item_name)
+                .collect::<Vec<_>>();
+            // Spark lists the closest names first.
+            let wanted = column.to_string().replace('`', "");
+            let mut proposal = proposal;
+            proposal.sort_by_key(|name| {
+                datafusion::common::utils::datafusion_strsim::levenshtein(name, &wanted)
+            });
+            let proposal = proposal
+                .iter()
+                .map(|name| format!("`{}`", name.replace('`', "``")))
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Some(format!(
+                "[UNRESOLVED_COLUMN.WITH_SUGGESTION] A column, variable, or function parameter with name `{}` cannot be resolved. Did you mean one of the following? [{proposal}]. SQLSTATE: 42703{};",
+                column.to_string().replace('`', ""),
+                place(sql, start(sql, &column)?)
+            ));
+        }
+    }
     Some(format!(
         "[MISSING_GROUP_BY] The query does not include a GROUP BY clause. Add GROUP BY or turn it into the window functions using OVER clauses. SQLSTATE: 42803{};",
         place(sql, select_start(sql, select)?)
@@ -1551,6 +1922,34 @@ mod tests {
                 "SELECT CASE WHEN 1 > 0 THEN 1 WHEN 2 THEN 3 END"
             ),
             "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"CASE WHEN (1 > 0) THEN 1 WHEN 2 THEN 3 END\" due to data type mismatch: The second parameter requires the \"BOOLEAN\" type, however \"2\" has the type \"INT\". SQLSTATE: 42K09; line 1 pos 7;"
+        );
+        assert_eq!(
+            error(
+                "This feature is not implemented: Unsupported CAST from Struct(\"col1\": non-null Int32) to List(Int32)",
+                "SELECT CAST(map(1,2) AS STRING) x, CAST(struct(1) AS ARRAY<INT>)"
+            ),
+            "[DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION] Cannot resolve \"struct(1)\" due to data type mismatch: cannot cast \"STRUCT<col1: INT NOT NULL>\" to \"ARRAY<INT>\". SQLSTATE: 42K09; line 1 pos 35;"
+        );
+        assert_eq!(
+            error(
+                "Error during planning: Execution error: Function 'abs' user-defined coercion failed with: Error during planning: Function 'abs' expects Numeric but received List(non-null Int32). No function matches the given name and argument types 'abs(List(non-null Int32, field: 'element'))'. You might need to add explicit type casts.",
+                "SELECT abs(array(1))"
+            ),
+            "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"abs(array(1))\" due to data type mismatch: The first parameter requires the (\"NUMERIC\" or \"INTERVAL DAY TO SECOND\" or \"INTERVAL YEAR TO MONTH\") type, however \"array(1)\" has the type \"ARRAY<INT>\". SQLSTATE: 42K09; line 1 pos 7;"
+        );
+        assert_eq!(
+            error(
+                "Error during planning: Execution error: Function 'abs' user-defined coercion failed with: Error during planning: Function 'abs' expects Numeric but received Boolean. No function matches the given name and argument types 'abs(Boolean)'. You might need to add explicit type casts.",
+                "SELECT abs('1'), abs(true)"
+            ),
+            "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"abs(true)\" due to data type mismatch: The first parameter requires the (\"NUMERIC\" or \"INTERVAL DAY TO SECOND\" or \"INTERVAL YEAR TO MONTH\") type, however \"true\" has the type \"BOOLEAN\". SQLSTATE: 42K09; line 1 pos 17;"
+        );
+        assert_eq!(
+            error(
+                "Error during planning: Execution error: Function 'array_contains' user-defined coercion failed with: Error during planning: array_contains expects an ARRAY, got Map(\"entries\": non-null Struct(\"key\": non-null Int32, \"value\": non-null Int32), unsorted). No function matches the given name and argument types 'array_contains(Map(\"entries\": non-null Struct(\"key\": non-null Int32, \"value\": non-null Int32), unsorted), Int32)'. You might need to add explicit type casts.",
+                "SELECT array_contains(map(1,2), 1)"
+            ),
+            "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"array_contains(map(1, 2), 1)\" due to data type mismatch: The first parameter requires the \"ARRAY\" type, however \"map(1, 2)\" has the type \"MAP<INT, INT>\". SQLSTATE: 42K09; line 1 pos 7;"
         );
         assert_eq!(
             error(
