@@ -60,21 +60,13 @@ Igual ao Spark nesta rodada: describe/summary, stat (`corr`, `cov`, `crosstab`, 
 
 ## MLlib (Connect)
 
-33 de 65 casos divergem. Recusado ("not supported by the native engine yet"):
+Rodada de 2026-12-25 (commits 1f2fcf0 e 8f2ccb2): 54 de 63 casos iguais ao Spark (sonda de 65 casos; diferenças de último bit em float aceitas).
 
-- Estimadores: `GeneralizedLinearRegression`, `IsotonicRegression`, `AFTSurvivalRegression`, `ChiSqSelector`, `UnivariateFeatureSelector`, `VarianceThresholdSelector`, `RobustScaler`, `VectorIndexer`, `BucketedRandomProjectionLSH`, `MinHashLSH`.
-- Transformadores: `SQLTransformer`, `Interaction`, `FeatureHasher`.
-- Modelos de árvore (`RandomForest*`, `GBT*`): fit falha no fetch de `trees`.
-- `OneVsRest`: função `array_binary_search` não registrada.
-- Fetch de relação ML (Word2Vec `getVectors`, ALS `recommendForAllUsers`, PIC, PrefixSpan, `Correlation`, `ChiSquareTest`, `KolmogorovSmirnovTest`).
-- Atributos de modelo/summary: `LDA.vocabSize`, `summary.areaUnderROC`, `summary.r2` etc.
-- `Summarizer`: função `aggregate_metrics` não registrada.
-- `Imputer`, `RFormula`, `TargetEncoder`, `FPGrowth`: procuram a coluna `features` que não existe no DataFrame.
-- `StopWordsRemover`/`NGram` e `PipelineModel.load`: objeto `______ML_CONNECT_HELPER______` desconhecido.
-- `ClusteringEvaluator`: corrigido (silhouette do `engine-ml`, com `weightCol` e `distanceMeasure`; 0,7743104145 como o Spark).
-- Save/load de `LogisticRegressionModel`: `coefficients` volta como string JSON, não `DenseVector`.
+Corrigido nesta rodada: GLR, Isotonic, AFT, árvores (`trees`), OneVsRest (`aggregate` com tipo comparado estruturalmente), fetch de relação ML (Word2Vec, ALS, PIC, PrefixSpan, FPGrowth, `Correlation`, `ChiSquareTest`, `KolmogorovSmirnovTest` com p-valor da commons-math), atributos de summary (`r2`, `areaUnderROC`, `areaUnderPR`), `Summarizer` (`aggregate_metrics`; `numNonzeros` falha como no Spark 4.3), `Imputer`, `RFormula`, `TargetEncoder`, `FPGrowth`, helpers `______ML_CONNECT_HELPER______` (StopWords, `handleOverwrite`, `countVectorizerModelFromVocabulary`), `PipelineModel.load`, colunas vetor/matriz devolvidas como `DenseVector`/`DenseMatrix` (schema com VectorUDT/MatrixUDT).
 
-Igual ao Spark: LogisticRegression, DecisionTree, LinearSVC, NaiveBayes, MLP, FM, LinearRegression, KMeans, BisectingKMeans, GaussianMixture, pipeline TF-IDF, StandardScaler, MinMax, MaxAbs, PCA, Normalizer, PolynomialExpansion, ElementwiseProduct, DCT, VectorSlicer, StringIndexer+OneHotEncoder, Bucketizer, QuantileDiscretizer, RegexTokenizer, CrossValidator, TrainValidationSplit, avaliadores binário e de regressão.
+Em andamento: `ChiSqSelector`, `UnivariateFeatureSelector`, `VarianceThresholdSelector`, `RobustScaler`, `VectorIndexer`, `BucketedRandomProjectionLSH`, `MinHashLSH`, `SQLTransformer`, `Interaction`, `FeatureHasher`.
+
+Ainda aberto: save de `FPGrowthModel`; relações de summary (`roc`, `pr`); `stringIndexerModelFromLabels`.
 
 ## Streaming
 

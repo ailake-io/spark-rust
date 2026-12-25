@@ -68,6 +68,7 @@ pub(crate) enum FittedMlModel {
     TargetEncoder(engine_ml::TargetEncoderModel),
     FPGrowth(Arc<FpGrowthFitted>),
     RFormula(engine_ml::RFormulaModel),
+    VectorFeature(Arc<VectorFeatureFitted>),
     GaussianMixture(GaussianMixtureModel),
     BisectingKMeans(BisectingKMeansModel),
     PowerIterationClustering(PicFittedModel),
@@ -3436,6 +3437,29 @@ impl ConnectSession {
         ) {
             return self.ml_transform_ngram(&query, params).await;
         }
+        if let proto::ml_relation::transform::Operator::Transformer(transformer) = operator {
+            match transformer.name.as_str() {
+                "org.apache.spark.ml.feature.SQLTransformer" => {
+                    let statement = param_string(params, "statement")
+                        .ok_or_else(|| ml_err("SQLTransformer needs a statement"))?;
+                    // Spark registers the input under a fresh temp view name.
+                    let view = format!("SQLTransformer_{}", uuid::Uuid::new_v4().simple());
+                    self.sql.register_view(&view, &query, true).map_err(ConnectError::Sql)?;
+                    let result = self.run_sql(&statement.replace("__THIS__", &view)).await;
+                    let result = match result {
+                        Ok(q) => q.collect().await.map(|b| (q.arrow_schema(), b)).map_err(ConnectError::Sql),
+                        Err(e) => Err(e),
+                    };
+                    let _ = self.sql.deregister_table(&view);
+                    let (schema, batches) = result?;
+                    return self.sql.read_batches(schema, vec![batches]).map_err(ConnectError::Sql);
+                }
+                "org.apache.spark.ml.feature.Interaction" | "org.apache.spark.ml.feature.FeatureHasher" => {
+                    return self.ml_transform_row_hashing(&transformer.name, &query, params).await;
+                }
+                _ => {}
+            }
+        }
         if let proto::ml_relation::transform::Operator::ObjRef(reference) = operator {
             let model = self
                 .ml_models
@@ -3478,6 +3502,9 @@ impl ConnectSession {
                 }
                 FittedMlModel::RFormula(model) => {
                     return self.ml_transform_rformula(&query, &model, params).await;
+                }
+                FittedMlModel::VectorFeature(model) => {
+                    return self.ml_transform_vector_feature(&query, &model, params).await;
                 }
                 FittedMlModel::MinMaxScaler(model) => {
                     return self
@@ -4305,7 +4332,7 @@ impl ConnectSession {
             | FittedMlModel::TargetEncoder(_)
             | FittedMlModel::FPGrowth(_)
             | FittedMlModel::RFormula(_)
-            | FittedMlModel::RFormula(_) => {
+            | FittedMlModel::VectorFeature(_) => {
                 unreachable!("transformed before the vector path")
             }
             FittedMlModel::MaxAbsScaler(model) => {
@@ -6709,6 +6736,7 @@ impl ConnectSession {
                     FittedMlModel::RFormula(model) => {
                         model.save(path).map_err(|e| exec_err(e.to_string()))?
                     }
+                    FittedMlModel::VectorFeature(model) => model.save(path)?,
                     FittedMlModel::CountVectorizer(model) => {
                         model.save(path).map_err(|e| exec_err(e.to_string()))?
                     }
@@ -7180,6 +7208,17 @@ impl ConnectSession {
                     proto::MlParams { params: params_map },
                 )
             }
+            name if VectorFeatureFitted::class_names().contains(&name) => {
+                let model = VectorFeatureFitted::load(name, path)?;
+                let uid = model.uid();
+                let mut params_map = std::collections::HashMap::new();
+                for (key, value) in [(model.input_param(), model.input_col.clone()), ("outputCol", model.output_col.clone())] {
+                    if let Ok(lit) = scalar_to_connect_literal(ScalarValue::Utf8(Some(value))) {
+                        params_map.insert(key.to_string(), lit);
+                    }
+                }
+                (FittedMlModel::VectorFeature(Arc::new(model)), uid, proto::MlParams { params: params_map })
+            }
             "org.apache.spark.ml.feature.RFormulaModel" => {
                 let model = engine_ml::RFormulaModel::load(path).map_err(ml_err)?;
                 let uid = model.uid().to_string();
@@ -7557,6 +7596,7 @@ impl ConnectSession {
             | FittedMlModel::TargetEncoder(_)
             | FittedMlModel::FPGrowth(_)
             | FittedMlModel::RFormula(_)
+            | FittedMlModel::VectorFeature(_)
             | FittedMlModel::GaussianMixture(_)
             | FittedMlModel::BisectingKMeans(_)
             | FittedMlModel::PowerIterationClustering(_)
@@ -7650,6 +7690,7 @@ impl ConnectSession {
             | FittedMlModel::TargetEncoder(_)
             | FittedMlModel::FPGrowth(_)
             | FittedMlModel::RFormula(_)
+            | FittedMlModel::VectorFeature(_)
             | FittedMlModel::GaussianMixture(_)
             | FittedMlModel::BisectingKMeans(_)
             | FittedMlModel::PowerIterationClustering(_)
@@ -7822,12 +7863,7 @@ impl ConnectSession {
                 | FittedMlModel::TargetEncoder(_)
                 | FittedMlModel::FPGrowth(_)
                 | FittedMlModel::RFormula(_)
-            | FittedMlModel::RFormula(_)
-            | FittedMlModel::FPGrowth(_)
-            | FittedMlModel::RFormula(_)
-            | FittedMlModel::TargetEncoder(_)
-            | FittedMlModel::FPGrowth(_)
-            | FittedMlModel::RFormula(_)
+                | FittedMlModel::VectorFeature(_)
                 | FittedMlModel::GaussianMixture(_)
                 | FittedMlModel::BisectingKMeans(_)
                 | FittedMlModel::PowerIterationClustering(_)
@@ -8406,6 +8442,7 @@ impl ConnectSession {
                     FittedMlModel::Imputer(m) => m.surrogates().len(),
                     FittedMlModel::TargetEncoder(m) => m.input_cols().len(),
                     FittedMlModel::FPGrowth(_) | FittedMlModel::RFormula(_) => 0,
+                    FittedMlModel::VectorFeature(m) => m.num_features(),
                 };
                 Ok(param_result(ScalarValue::Int64(Some(num_features as i64)))?)
             }
@@ -8416,6 +8453,22 @@ impl ConnectSession {
                 _ => Err(ConnectError::UnsupportedPlan(format!(
                     "fetch method {method:?} is not supported for this model kind"
                 ))),
+            },
+            "selectedFeatures" => match &model {
+                FittedMlModel::VectorFeature(m) => match &m.kind {
+                    VectorFeatureKind::ChiSq(x) => int_array_param_result(&x.selected_features().iter().map(|i| *i as i32).collect::<Vec<_>>()),
+                    VectorFeatureKind::Univariate(x) => int_array_param_result(&x.selected_features().iter().map(|i| *i as i32).collect::<Vec<_>>()),
+                    VectorFeatureKind::Variance(x) => int_array_param_result(&x.selected_features().iter().map(|i| *i as i32).collect::<Vec<_>>()),
+                    _ => Err(ml_err("selectedFeatures needs a selector model")),
+                },
+                _ => Err(ml_err("selectedFeatures needs a selector model")),
+            },
+            "median" | "range" => match &model {
+                FittedMlModel::VectorFeature(m) => match &m.kind {
+                    VectorFeatureKind::Robust(x) => vector_param_result(if method == "median" { x.medians() } else { x.ranges() }),
+                    _ => Err(ml_err(format!("{method} needs a RobustScalerModel"))),
+                },
+                _ => Err(ml_err(format!("{method} needs a RobustScalerModel"))),
             },
             "mean" => match &model {
                 FittedMlModel::StandardScaler(m) => vector_param_result(m.means()),
@@ -8813,6 +8866,7 @@ fn ml_model_class_name(model: &FittedMlModel) -> String {
         FittedMlModel::TargetEncoder(_) => "org.apache.spark.ml.feature.TargetEncoderModel".to_string(),
         FittedMlModel::FPGrowth(_) => "org.apache.spark.ml.fpm.FPGrowthModel".to_string(),
         FittedMlModel::RFormula(_) => "org.apache.spark.ml.feature.RFormulaModel".to_string(),
+        FittedMlModel::VectorFeature(m) => m.class_name().to_string(),
         FittedMlModel::GaussianMixture(_) => {
             "org.apache.spark.ml.clustering.GaussianMixtureModel".to_string()
         }
@@ -8892,6 +8946,7 @@ fn ml_model_size_bytes(model: &FittedMlModel) -> usize {
         FittedMlModel::TargetEncoder(m) => 64 * m.input_cols().len() + 256,
         FittedMlModel::FPGrowth(m) => 64 * m.model.freq_itemsets().len() + 256,
         FittedMlModel::RFormula(_) => 4096,
+        FittedMlModel::VectorFeature(m) => 64 * m.num_features() + 256,
         FittedMlModel::GaussianMixture(m) => {
             8 * (m.weights().len() + m.means().iter().map(|v| v.len()).sum::<usize>()) + 256
         }
@@ -12980,6 +13035,31 @@ impl ConnectSession {
         }
         let model = self.ml_get_model(&reference.id)?;
         match (&model, method.method.as_str()) {
+            (FittedMlModel::VectorFeature(m), "categoryMapsDF") => {
+                let VectorFeatureKind::Indexer(indexer) = &m.kind else {
+                    return Err(ml_err("categoryMapsDF needs a VectorIndexerModel"));
+                };
+                let (mut features, mut originals, mut categories) = (Vec::new(), Vec::new(), Vec::new());
+                for (feature, values) in indexer.category_values().into_iter().enumerate() {
+                    for (category, value) in values.unwrap_or(&[]).iter().enumerate() {
+                        features.push(feature as i32);
+                        originals.push(*value);
+                        categories.push(category as i32);
+                    }
+                }
+                batch(
+                    vec![
+                        Field::new("featureIndex", ArrowDataType::Int32, false),
+                        Field::new("originalValue", ArrowDataType::Float64, false),
+                        Field::new("categoryIndex", ArrowDataType::Int32, false),
+                    ],
+                    vec![
+                        Arc::new(Int32Array::from(features)),
+                        Arc::new(datafusion::arrow::array::Float64Array::from(originals)),
+                        Arc::new(Int32Array::from(categories)),
+                    ],
+                )
+            }
             (FittedMlModel::FPGrowth(m), "freqItemsets") => {
                 let list_type = ArrowDataType::List(Arc::new(Field::new("element", m.item_type.clone(), true)));
                 let sets = m.model.freq_itemsets();
@@ -13612,6 +13692,10 @@ impl ConnectSession {
                 }
                 Ok(Some(FittedMlModel::Imputer(imputer.fit(&samples).map_err(ml_err)?)))
             }
+            name if VectorFeatureFitted::estimator_names().contains(&name) => {
+                let model = VectorFeatureFitted::fit(name, query, params).await?;
+                Ok(Some(FittedMlModel::VectorFeature(Arc::new(model))))
+            }
             "org.apache.spark.ml.feature.RFormula" => {
                 let formula = param_string(params, "formula")
                     .ok_or_else(|| ml_err("RFormula needs a formula"))?;
@@ -13672,6 +13756,166 @@ impl ConnectSession {
             }
             _ => Ok(None),
         }
+    }
+
+    /// Interaction (product of numeric/vector inputs) and FeatureHasher.
+    async fn ml_transform_row_hashing(
+        &self,
+        name: &str,
+        query: &NativeQuery,
+        params: Option<&proto::MlParams>,
+    ) -> Result<NativeQuery, ConnectError> {
+        let inputs = columns_param(params, "inputCol", "inputCols");
+        let output_col = param_string(params, "outputCol").unwrap_or_else(|| "output".into());
+        let schema = query.arrow_schema();
+        let batches = query.collect().await.map_err(ConnectError::Sql)?;
+        let indices = inputs.iter().map(|c| schema.index_of(c)).collect::<Result<Vec<_>, _>>()?;
+        let interaction = name == "org.apache.spark.ml.feature.Interaction";
+        let hasher = if interaction {
+            None
+        } else {
+            let mut hasher = engine_ml::FeatureHasher::new(inputs.clone()).map_err(ml_err)?;
+            if let Some(n) = param_usize(params, "numFeatures") {
+                hasher = hasher.with_num_features(n).map_err(ml_err)?;
+            }
+            if let Some(cols) = param_string_list(params, "categoricalCols") {
+                hasher = hasher.with_categorical_cols(cols);
+            }
+            Some(hasher)
+        };
+        if interaction {
+            // Spark's Interaction needs the vector size from ML attributes.
+            for index in &indices {
+                let field = schema.field(*index);
+                if !matches!(field.data_type(), ArrowDataType::Struct(_)) {
+                    continue;
+                }
+                let has_size = super::arrow_metadata_to_connect(field.metadata())
+                    .and_then(|m| serde_json::from_str::<serde_json::Value>(&m).ok())
+                    .and_then(|m| m.get("ml_attr").cloned())
+                    .map(|g| match g {
+                        serde_json::Value::String(text) => serde_json::from_str(&text).unwrap_or_default(),
+                        other => other,
+                    })
+                    .is_some_and(|g: serde_json::Value| g.get("num_attrs").is_some() || g.get("attrs").is_some());
+                if !has_size {
+                    return Err(ConnectError::UnsupportedPlan("Vector attributes must be defined for interaction.".into()));
+                }
+            }
+        }
+        let interaction = if interaction {
+            Some(engine_ml::Interaction::new(inputs.clone(), output_col.clone()).map_err(ml_err)?)
+        } else {
+            None
+        };
+        let mut fields: Vec<Field> = schema.fields().iter().map(|f| f.as_ref().clone()).collect();
+        fields.push(Field::new(output_col, vector_udt_field_type(), true));
+        let out_schema = Arc::new(Schema::new(fields));
+        let mut out = Vec::with_capacity(batches.len());
+        for batch in &batches {
+            let mut rows = Vec::with_capacity(batch.num_rows());
+            for row in 0..batch.num_rows() {
+                let scalars = indices
+                    .iter()
+                    .map(|i| ScalarValue::try_from_array(batch.column(*i), row))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let vector = if let Some(interaction) = &interaction {
+                    let vectors = indices
+                        .iter()
+                        .zip(&scalars)
+                        .map(|(i, v)| match v {
+                            ScalarValue::Struct(_) => arrow_row_to_ml_vector(batch.column(*i), row).map(Some),
+                            _ => Ok(None),
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let values = scalars
+                        .iter()
+                        .zip(&vectors)
+                        .map(|(v, vector)| match (v, vector) {
+                            (_, Some(vector)) => engine_ml::InteractionInput::Vector(vector),
+                            (ScalarValue::Boolean(Some(b)), _) => engine_ml::InteractionInput::Boolean(*b),
+                            (v, _) if v.is_null() => engine_ml::InteractionInput::Null,
+                            (v, _) => match v.cast_to(&ArrowDataType::Float64) {
+                                Ok(ScalarValue::Float64(Some(x))) => engine_ml::InteractionInput::Numeric(x),
+                                _ => engine_ml::InteractionInput::Null,
+                            },
+                        })
+                        .collect::<Vec<_>>();
+                    interaction.transform(&values).map_err(ml_err)?
+                } else {
+                    let hasher = hasher.as_ref().expect("FeatureHasher");
+                    let texts: Vec<Option<String>> = scalars
+                        .iter()
+                        .map(|v| match v {
+                            ScalarValue::Utf8(Some(s)) | ScalarValue::LargeUtf8(Some(s)) | ScalarValue::Utf8View(Some(s)) => Some(s.clone()),
+                            _ => None,
+                        })
+                        .collect();
+                    let values = scalars
+                        .iter()
+                        .zip(&texts)
+                        .map(|(v, text)| match (v, text) {
+                            (_, Some(text)) => engine_ml::FeatureHasherValue::String(text.as_str()),
+                            (ScalarValue::Int8(Some(x)), _) => engine_ml::FeatureHasherValue::Byte(*x),
+                            (ScalarValue::Int16(Some(x)), _) => engine_ml::FeatureHasherValue::Short(*x),
+                            (ScalarValue::Int32(Some(x)), _) => engine_ml::FeatureHasherValue::Integer(*x),
+                            (ScalarValue::Int64(Some(x)), _) => engine_ml::FeatureHasherValue::Long(*x),
+                            (ScalarValue::Float32(Some(x)), _) => engine_ml::FeatureHasherValue::Float(*x),
+                            (ScalarValue::Float64(Some(x)), _) => engine_ml::FeatureHasherValue::Numeric(*x),
+                            (ScalarValue::Boolean(Some(x)), _) => engine_ml::FeatureHasherValue::Boolean(*x),
+                            _ => engine_ml::FeatureHasherValue::Null,
+                        })
+                        .collect::<Vec<_>>();
+                    hasher.transform(&values).map_err(ml_err)?
+                };
+                rows.push(vector);
+            }
+            let mut columns = batch.columns().to_vec();
+            columns.push(ml_vectors_array(&rows));
+            out.push(RecordBatch::try_new(Arc::clone(&out_schema), columns)?);
+        }
+        self.sql.read_batches(out_schema, vec![out]).map_err(ConnectError::Sql)
+    }
+
+    async fn ml_transform_vector_feature(
+        &self,
+        query: &NativeQuery,
+        model: &VectorFeatureFitted,
+        params: Option<&proto::MlParams>,
+    ) -> Result<NativeQuery, ConnectError> {
+        let input_col = param_string(params, model.input_param()).unwrap_or_else(|| model.input_col.clone());
+        let output_col = param_string(params, "outputCol").unwrap_or_else(|| model.output_col.clone());
+        let schema = query.arrow_schema();
+        let batches = query.collect().await.map_err(ConnectError::Sql)?;
+        let output_type = if model.is_lsh() {
+            ArrowDataType::List(Arc::new(Field::new("element", vector_udt_field_type(), true)))
+        } else {
+            vector_udt_field_type()
+        };
+        let mut fields: Vec<Field> = schema.fields().iter().map(|f| f.as_ref().clone()).collect();
+        fields.push(Field::new(output_col, output_type, true));
+        let out_schema = Arc::new(Schema::new(fields));
+        let mut out = Vec::with_capacity(batches.len());
+        for batch in &batches {
+            let vectors = extract_features(&schema, std::slice::from_ref(batch), &input_col)?;
+            let (kept, column) = model.transform(&vectors)?;
+            let batch = match kept {
+                Some(rows) => {
+                    let indices = datafusion::arrow::array::UInt32Array::from(rows.iter().map(|r| *r as u32).collect::<Vec<_>>());
+                    let columns = batch
+                        .columns()
+                        .iter()
+                        .map(|c| datafusion::arrow::compute::take(c, &indices, None))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    RecordBatch::try_new(batch.schema(), columns)?
+                }
+                None => batch.clone(),
+            };
+            let mut columns = batch.columns().to_vec();
+            columns.push(column);
+            out.push(RecordBatch::try_new(Arc::clone(&out_schema), columns)?);
+        }
+        self.sql.read_batches(out_schema, vec![out]).map_err(ConnectError::Sql)
     }
 
     async fn ml_transform_rformula(
@@ -13939,4 +14183,363 @@ fn formula_columns(
         }
     }
     Ok(out)
+}
+
+/// Fitted vector-to-vector feature models (selectors, RobustScaler,
+/// VectorIndexer, LSH), sharing one fit/transform/persist path.
+#[derive(Debug)]
+pub(crate) enum VectorFeatureKind {
+    ChiSq(engine_ml::ChiSqSelectorModel),
+    Univariate(engine_ml::UnivariateFeatureSelectorModel),
+    Variance(engine_ml::VarianceThresholdSelectorModel),
+    Robust(engine_ml::RobustScalerModel),
+    Indexer(engine_ml::VectorIndexerModel),
+    MinHash(engine_ml::MinHashLSHModel),
+    Brp(engine_ml::BucketedRandomProjectionLSHModel),
+}
+
+#[derive(Debug)]
+pub(crate) struct VectorFeatureFitted {
+    kind: VectorFeatureKind,
+    input_col: String,
+    output_col: String,
+    num_features: usize,
+}
+
+const VECTOR_FEATURE_CLASSES: [(&str, &str); 7] = [
+    ("org.apache.spark.ml.feature.ChiSqSelector", "org.apache.spark.ml.feature.ChiSqSelectorModel"),
+    ("org.apache.spark.ml.feature.UnivariateFeatureSelector", "org.apache.spark.ml.feature.UnivariateFeatureSelectorModel"),
+    ("org.apache.spark.ml.feature.VarianceThresholdSelector", "org.apache.spark.ml.feature.VarianceThresholdSelectorModel"),
+    ("org.apache.spark.ml.feature.RobustScaler", "org.apache.spark.ml.feature.RobustScalerModel"),
+    ("org.apache.spark.ml.feature.VectorIndexer", "org.apache.spark.ml.feature.VectorIndexerModel"),
+    ("org.apache.spark.ml.feature.MinHashLSH", "org.apache.spark.ml.feature.MinHashLSHModel"),
+    ("org.apache.spark.ml.feature.BucketedRandomProjectionLSH", "org.apache.spark.ml.feature.BucketedRandomProjectionLSHModel"),
+];
+
+impl VectorFeatureFitted {
+    fn estimator_names() -> [&'static str; 7] {
+        VECTOR_FEATURE_CLASSES.map(|(e, _)| e)
+    }
+    fn class_names() -> [&'static str; 7] {
+        VECTOR_FEATURE_CLASSES.map(|(_, m)| m)
+    }
+    fn index(&self) -> usize {
+        match self.kind {
+            VectorFeatureKind::ChiSq(_) => 0,
+            VectorFeatureKind::Univariate(_) => 1,
+            VectorFeatureKind::Variance(_) => 2,
+            VectorFeatureKind::Robust(_) => 3,
+            VectorFeatureKind::Indexer(_) => 4,
+            VectorFeatureKind::MinHash(_) => 5,
+            VectorFeatureKind::Brp(_) => 6,
+        }
+    }
+    fn class_name(&self) -> &'static str {
+        VECTOR_FEATURE_CLASSES[self.index()].1
+    }
+    fn is_lsh(&self) -> bool {
+        matches!(self.kind, VectorFeatureKind::MinHash(_) | VectorFeatureKind::Brp(_))
+    }
+    /// Selectors read `featuresCol`, the others `inputCol`.
+    fn input_param(&self) -> &'static str {
+        if self.index() <= 2 { "featuresCol" } else { "inputCol" }
+    }
+    fn num_features(&self) -> usize {
+        self.num_features
+    }
+    fn uid(&self) -> String {
+        match &self.kind {
+            VectorFeatureKind::ChiSq(m) => m.uid().to_string(),
+            VectorFeatureKind::Univariate(m) => m.uid().to_string(),
+            VectorFeatureKind::Variance(m) => m.uid().to_string(),
+            VectorFeatureKind::Robust(m) => m.uid().to_string(),
+            VectorFeatureKind::Indexer(m) => m.uid().to_string(),
+            VectorFeatureKind::MinHash(m) => m.uid().to_string(),
+            VectorFeatureKind::Brp(m) => m.uid().to_string(),
+        }
+    }
+
+    async fn fit(
+        name: &str,
+        query: &NativeQuery,
+        params: Option<&proto::MlParams>,
+    ) -> Result<Self, ConnectError> {
+        let is_selector = matches!(
+            name,
+            "org.apache.spark.ml.feature.ChiSqSelector"
+                | "org.apache.spark.ml.feature.UnivariateFeatureSelector"
+                | "org.apache.spark.ml.feature.VarianceThresholdSelector"
+        );
+        let input_col = if is_selector {
+            param_string(params, "featuresCol").unwrap_or_else(|| "features".into())
+        } else {
+            param_string(params, "inputCol").ok_or_else(|| ml_err("inputCol is required"))?
+        };
+        let output_col = param_string(params, "outputCol").unwrap_or_else(|| "output".into());
+        let label_col = param_string(params, "labelCol").unwrap_or_else(|| "label".into());
+        let schema = query.arrow_schema();
+        let batches = query.collect().await.map_err(ConnectError::Sql)?;
+        let vectors = extract_features(&schema, &batches, &input_col)?;
+        let num_features = vectors.first().map_or(0, |v| v.size());
+        let seed = param_scalar(params, "seed").and_then(|v| match v {
+            ScalarValue::Int64(Some(v)) => Some(v),
+            ScalarValue::Int32(Some(v)) => Some(i64::from(v)),
+            _ => None,
+        });
+        let kind = match name {
+            "org.apache.spark.ml.feature.ChiSqSelector" => {
+                let labels = extract_labels(&schema, &batches, &label_col)?;
+                let mut est = engine_ml::ChiSqSelector::new();
+                est = est.with_selector_type(match param_string(params, "selectorType").as_deref() {
+                    Some("percentile") => engine_ml::ChiSqSelectorType::Percentile,
+                    Some("fpr") => engine_ml::ChiSqSelectorType::Fpr,
+                    Some("fdr") => engine_ml::ChiSqSelectorType::Fdr,
+                    Some("fwe") => engine_ml::ChiSqSelectorType::Fwe,
+                    _ => engine_ml::ChiSqSelectorType::NumTopFeatures,
+                });
+                if let Some(v) = param_usize(params, "numTopFeatures") {
+                    est = est.with_num_top_features(v).map_err(ml_err)?;
+                }
+                if let Some(v) = param_f64(params, "percentile") {
+                    est = est.with_percentile(v).map_err(ml_err)?;
+                }
+                if let Some(v) = param_f64(params, "fpr") {
+                    est = est.with_fpr(v).map_err(ml_err)?;
+                }
+                if let Some(v) = param_f64(params, "fdr") {
+                    est = est.with_fdr(v).map_err(ml_err)?;
+                }
+                if let Some(v) = param_f64(params, "fwe") {
+                    est = est.with_fwe(v).map_err(ml_err)?;
+                }
+                est = est.with_features_col(input_col.clone()).with_label_col(label_col).with_output_col(output_col.clone());
+                VectorFeatureKind::ChiSq(est.fit(&vectors, &labels).map_err(ml_err)?)
+            }
+            "org.apache.spark.ml.feature.UnivariateFeatureSelector" => {
+                let labels = extract_labels(&schema, &batches, &label_col)?;
+                let mut est = engine_ml::UnivariateFeatureSelector::new()
+                    .with_feature_type(match param_string(params, "featureType").as_deref() {
+                        Some("categorical") => engine_ml::UnivariateFeatureType::Categorical,
+                        Some("continuous") => engine_ml::UnivariateFeatureType::Continuous,
+                        _ => return Err(ml_err("UnivariateFeatureSelector needs featureType (categorical or continuous)")),
+                    })
+                    .with_label_type(match param_string(params, "labelType").as_deref() {
+                        Some("categorical") => engine_ml::UnivariateLabelType::Categorical,
+                        Some("continuous") => engine_ml::UnivariateLabelType::Continuous,
+                        _ => return Err(ml_err("UnivariateFeatureSelector needs labelType (categorical or continuous)")),
+                    })
+                    .with_selection_mode(match param_string(params, "selectionMode").as_deref() {
+                        Some("percentile") => engine_ml::UnivariateSelectionMode::Percentile,
+                        Some("fpr") => engine_ml::UnivariateSelectionMode::Fpr,
+                        Some("fdr") => engine_ml::UnivariateSelectionMode::Fdr,
+                        Some("fwe") => engine_ml::UnivariateSelectionMode::Fwe,
+                        _ => engine_ml::UnivariateSelectionMode::NumTopFeatures,
+                    });
+                if let Some(v) = param_f64(params, "selectionThreshold") {
+                    est = est.with_selection_threshold(v).map_err(ml_err)?;
+                }
+                est = est.with_features_col(input_col.clone()).with_label_col(label_col).with_output_col(output_col.clone());
+                VectorFeatureKind::Univariate(est.fit(&vectors, &labels).map_err(ml_err)?)
+            }
+            "org.apache.spark.ml.feature.VarianceThresholdSelector" => {
+                let mut est = engine_ml::VarianceThresholdSelector::new();
+                if let Some(v) = param_f64(params, "varianceThreshold") {
+                    est = est.with_variance_threshold(v).map_err(ml_err)?;
+                }
+                est = est.with_features_col(input_col.clone()).with_output_col(output_col.clone());
+                VectorFeatureKind::Variance(est.fit(&vectors).map_err(ml_err)?)
+            }
+            "org.apache.spark.ml.feature.RobustScaler" => {
+                let mut est = engine_ml::RobustScaler::new().with_input_col(input_col.clone()).with_output_col(output_col.clone());
+                let lower = param_f64(params, "lower").unwrap_or(0.25);
+                let upper = param_f64(params, "upper").unwrap_or(0.75);
+                est = est.with_quantile_range(lower, upper).map_err(ml_err)?;
+                if let Some(v) = param_f64(params, "relativeError") {
+                    est = est.with_relative_error(v).map_err(ml_err)?;
+                }
+                if let Some(v) = param_bool(params, "withCentering") {
+                    est = est.with_centering(v);
+                }
+                if let Some(v) = param_bool(params, "withScaling") {
+                    est = est.with_scaling(v);
+                }
+                VectorFeatureKind::Robust(est.fit(&vectors).map_err(ml_err)?)
+            }
+            "org.apache.spark.ml.feature.VectorIndexer" => {
+                let mut est = engine_ml::VectorIndexer::new().with_input_col(input_col.clone()).with_output_col(output_col.clone());
+                if let Some(v) = param_usize(params, "maxCategories") {
+                    est = est.with_max_categories(v).map_err(ml_err)?;
+                }
+                est = est.with_handle_invalid(match param_string(params, "handleInvalid").as_deref() {
+                    Some("skip") => engine_ml::VectorIndexerHandleInvalid::Skip,
+                    Some("keep") => engine_ml::VectorIndexerHandleInvalid::Keep,
+                    _ => engine_ml::VectorIndexerHandleInvalid::Error,
+                });
+                VectorFeatureKind::Indexer(est.fit(&vectors).map_err(ml_err)?)
+            }
+            "org.apache.spark.ml.feature.MinHashLSH" => {
+                let mut est = engine_ml::MinHashLSH::new().with_input_col(input_col.clone()).with_output_col(output_col.clone());
+                if let Some(v) = param_usize(params, "numHashTables") {
+                    est = est.with_num_hash_tables(v).map_err(ml_err)?;
+                }
+                if let Some(seed) = seed {
+                    est = est.with_seed(seed);
+                }
+                VectorFeatureKind::MinHash(est.fit(&vectors).map_err(ml_err)?)
+            }
+            "org.apache.spark.ml.feature.BucketedRandomProjectionLSH" => {
+                let mut est = engine_ml::BucketedRandomProjectionLSH::new().with_input_col(input_col.clone()).with_output_col(output_col.clone());
+                if let Some(v) = param_f64(params, "bucketLength") {
+                    est = est.with_bucket_length(v).map_err(ml_err)?;
+                }
+                if let Some(v) = param_usize(params, "numHashTables") {
+                    est = est.with_num_hash_tables(v).map_err(ml_err)?;
+                }
+                if let Some(seed) = seed {
+                    est = est.with_seed(seed);
+                }
+                VectorFeatureKind::Brp(est.fit(&vectors).map_err(ml_err)?)
+            }
+            other => return Err(ml_err(format!("not a vector feature estimator: {other}"))),
+        };
+        Ok(Self { kind, input_col, output_col, num_features })
+    }
+
+    /// Output column for the vectors, plus the kept row indices when
+    /// rows are dropped (VectorIndexer handleInvalid=skip).
+    fn transform(&self, vectors: &[MlVector]) -> Result<(Option<Vec<usize>>, ArrayRef), ConnectError> {
+        let dense = |rows: Vec<MlVector>| dense_vector_udt_array(&rows.iter().map(MlVector::to_dense).collect::<Vec<_>>());
+        let hashes_column = |rows: Vec<Vec<MlVector>>| -> ArrayRef {
+            let lengths: Vec<usize> = rows.iter().map(Vec::len).collect();
+            let flat: Vec<Vec<f64>> = rows.into_iter().flatten().map(|v| v.to_dense()).collect();
+            let values = dense_vector_udt_array(&flat);
+            Arc::new(ListArray::new(
+                Arc::new(Field::new("element", values.data_type().clone(), true)),
+                datafusion::arrow::buffer::OffsetBuffer::from_lengths(lengths),
+                values,
+                None,
+            ))
+        };
+        Ok(match &self.kind {
+            VectorFeatureKind::ChiSq(m) => (None, dense(m.transform_column(vectors).map_err(ml_err)?)),
+            VectorFeatureKind::Univariate(m) => (None, dense(m.transform_column(vectors).map_err(ml_err)?)),
+            VectorFeatureKind::Variance(m) => (None, dense(m.transform_column(vectors).map_err(ml_err)?)),
+            VectorFeatureKind::Robust(m) => (
+                None,
+                dense(vectors.iter().map(|v| m.transform(v)).collect::<Result<Vec<_>, _>>().map_err(ml_err)?),
+            ),
+            VectorFeatureKind::Indexer(m) => {
+                let rows = m.transform_column(vectors).map_err(ml_err)?;
+                let kept: Vec<usize> = rows.iter().enumerate().filter(|(_, r)| r.is_some()).map(|(i, _)| i).collect();
+                let all = kept.len() == rows.len();
+                let column = dense(rows.into_iter().flatten().collect());
+                (if all { None } else { Some(kept) }, column)
+            }
+            VectorFeatureKind::MinHash(m) => {
+                if vectors.iter().any(|v| v.to_dense().iter().all(|x| *x == 0.0)) {
+                    // Spark's LSHModel UDF: require(numNonzeros > 0).
+                    return Err(ConnectError::UnsupportedPlan(
+                        "[_JVM_EXCEPTION:org.apache.spark.SparkException] [FAILED_EXECUTE_UDF] User defined function (`LSHModel$$Lambda`: (struct<type:tinyint,size:int,indices:array<int>,values:array<double>>) => array<struct<type:tinyint,size:int,indices:array<int>,values:array<double>>>) failed due to: java.lang.IllegalArgumentException: requirement failed: Must have at least 1 non zero entry. SQLSTATE: 39000".into(),
+                    ));
+                }
+                (None, hashes_column(vectors.iter().map(|v| m.transform(v)).collect()))
+            }
+            VectorFeatureKind::Brp(m) => (
+                None,
+                hashes_column(vectors.iter().map(|v| m.transform(v)).collect::<Result<Vec<_>, _>>().map_err(ml_err)?),
+            ),
+        })
+    }
+
+    fn save(&self, path: &std::path::Path) -> Result<(), ConnectError> {
+        match &self.kind {
+            VectorFeatureKind::ChiSq(m) => m.save(path).map_err(ml_err),
+            VectorFeatureKind::Univariate(m) => m.save(path).map_err(ml_err),
+            VectorFeatureKind::Variance(m) => m.save(path).map_err(ml_err),
+            VectorFeatureKind::Robust(m) => m.save(path).map_err(ml_err),
+            VectorFeatureKind::Indexer(m) => m.save(path).map_err(ml_err),
+            VectorFeatureKind::MinHash(m) => m.save(path).map_err(ml_err),
+            VectorFeatureKind::Brp(m) => m.save(path).map_err(ml_err),
+        }
+    }
+
+    fn load(class: &str, path: &std::path::Path) -> Result<Self, ConnectError> {
+        let (kind, input_col, output_col, num_features) = match class {
+            "org.apache.spark.ml.feature.ChiSqSelectorModel" => {
+                let m = engine_ml::ChiSqSelectorModel::load(path).map_err(ml_err)?;
+                let cols = (m.features_col().to_string(), m.output_col().to_string(), m.input_dimension());
+                (VectorFeatureKind::ChiSq(m), cols.0, cols.1, cols.2)
+            }
+            "org.apache.spark.ml.feature.UnivariateFeatureSelectorModel" => {
+                let m = engine_ml::UnivariateFeatureSelectorModel::load(path).map_err(ml_err)?;
+                let cols = (m.features_col().to_string(), m.output_col().to_string(), m.input_dimension());
+                (VectorFeatureKind::Univariate(m), cols.0, cols.1, cols.2)
+            }
+            "org.apache.spark.ml.feature.VarianceThresholdSelectorModel" => {
+                let m = engine_ml::VarianceThresholdSelectorModel::load(path).map_err(ml_err)?;
+                let cols = (m.features_col().to_string(), m.output_col().to_string(), m.input_dimension());
+                (VectorFeatureKind::Variance(m), cols.0, cols.1, cols.2)
+            }
+            "org.apache.spark.ml.feature.RobustScalerModel" => {
+                let m = engine_ml::RobustScalerModel::load(path).map_err(ml_err)?;
+                let cols = (m.input_col().to_string(), m.output_col().to_string(), m.medians().len());
+                (VectorFeatureKind::Robust(m), cols.0, cols.1, cols.2)
+            }
+            "org.apache.spark.ml.feature.VectorIndexerModel" => {
+                let m = engine_ml::VectorIndexerModel::load(path).map_err(ml_err)?;
+                let cols = (m.input_col().to_string(), m.output_col().to_string(), m.num_features());
+                (VectorFeatureKind::Indexer(m), cols.0, cols.1, cols.2)
+            }
+            "org.apache.spark.ml.feature.MinHashLSHModel" => {
+                let m = engine_ml::MinHashLSHModel::load(path).map_err(ml_err)?;
+                let cols = (m.input_col().to_string(), m.output_col().to_string());
+                (VectorFeatureKind::MinHash(m), cols.0, cols.1, 0)
+            }
+            "org.apache.spark.ml.feature.BucketedRandomProjectionLSHModel" => {
+                let m = engine_ml::BucketedRandomProjectionLSHModel::load(path).map_err(ml_err)?;
+                let cols = (m.input_col().to_string(), m.output_col().to_string());
+                (VectorFeatureKind::Brp(m), cols.0, cols.1, 0)
+            }
+            other => return Err(ml_err(format!("not a vector feature model: {other}"))),
+        };
+        Ok(Self { kind, input_col, output_col, num_features })
+    }
+}
+
+/// VectorUDT storage column keeping sparse vectors sparse (type 0).
+fn ml_vectors_array(rows: &[MlVector]) -> ArrayRef {
+    use datafusion::arrow::array::{Int32Builder, ListBuilder, Float64Builder};
+    let mut types = Vec::with_capacity(rows.len());
+    let mut sizes = Vec::with_capacity(rows.len());
+    let mut indices = ListBuilder::new(Int32Builder::new())
+        .with_field(Arc::new(Field::new("element", ArrowDataType::Int32, false)));
+    let mut values = ListBuilder::new(Float64Builder::new())
+        .with_field(Arc::new(Field::new("element", ArrowDataType::Float64, false)));
+    for row in rows {
+        match row {
+            MlVector::Sparse(sparse) => {
+                types.push(0_i8);
+                sizes.push(Some(sparse.size() as i32));
+                indices.values().append_slice(&sparse.indices().iter().map(|i| *i as i32).collect::<Vec<_>>());
+                indices.append(true);
+                values.values().append_slice(sparse.values());
+                values.append(true);
+            }
+            MlVector::Dense(dense) => {
+                types.push(1_i8);
+                sizes.push(None);
+                indices.append(false);
+                values.values().append_slice(dense);
+                values.append(true);
+            }
+        }
+    }
+    let indices = indices.finish();
+    let values = values.finish();
+    Arc::new(StructArray::from(vec![
+        (Arc::new(Field::new("type", ArrowDataType::Int8, false)), Arc::new(Int8Array::from(types)) as ArrayRef),
+        (Arc::new(Field::new("size", ArrowDataType::Int32, true)), Arc::new(Int32Array::from(sizes)) as ArrayRef),
+        (Arc::new(Field::new("indices", indices.data_type().clone(), true)), Arc::new(indices) as ArrayRef),
+        (Arc::new(Field::new("values", values.data_type().clone(), true)), Arc::new(values) as ArrayRef),
+    ]))
 }
