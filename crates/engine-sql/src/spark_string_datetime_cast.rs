@@ -281,6 +281,29 @@ fn typed_literal(value: i64, target: &DataType) -> Option<ScalarValue> {
     })
 }
 
+/// The name of a typed literal `DATE '2024'` / `TIMESTAMP '...Z'` as Spark
+/// prints it: by its value, TIMESTAMP in the session time zone.
+pub(crate) fn typed_literal_name(type_name: &str, text: &str, zone: &str) -> Option<String> {
+    let (target, value): (DataType, fn(i64, Option<Arc<str>>) -> ScalarValue) = match type_name {
+        "DATE" => (DataType::Date32, |v, _| {
+            ScalarValue::Date32(i32::try_from(v).ok())
+        }),
+        "TIMESTAMP" | "TIMESTAMP_LTZ" => (
+            DataType::Timestamp(TimeUnit::Microsecond, Some(zone.into())),
+            |v, zone| ScalarValue::TimestampMicrosecond(Some(v), zone),
+        ),
+        "TIMESTAMP_NTZ" => (DataType::Timestamp(TimeUnit::Microsecond, None), |v, _| {
+            ScalarValue::TimestampMicrosecond(Some(v), None)
+        }),
+        _ => return None,
+    };
+    let zone = match &target {
+        DataType::Timestamp(_, zone) => zone.clone(),
+        _ => None,
+    };
+    literal_sql(&value(cast_value(text, &target)?, zone))
+}
+
 /// Spark's SQL text of a DATE / TIMESTAMP literal (`TIMESTAMP '2024-01-01
 /// 10:00:00.5'`, in the literal's time zone), as error messages show it.
 pub(crate) fn literal_sql(value: &ScalarValue) -> Option<String> {

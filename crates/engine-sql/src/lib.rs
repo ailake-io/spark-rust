@@ -128,7 +128,7 @@ pub use spark_nondeterministic::{
 };
 mod spark_object_store;
 pub use spark_names::{
-    name_select_items as spark_name_select_items, parse_spark_sql, spark_duplicate_name, spark_expression_name, spark_output_name, spark_output_schema,
+    name_select_items as spark_name_select_items, name_select_items_in_zone as spark_name_select_items_in_zone, parse_spark_sql, spark_duplicate_name, spark_expression_name, spark_output_name, spark_output_schema,
 };
 pub use spark_object_store::{SparkObjectStoreRegistry, is_object_store_path, spark_runtime_env};
 mod spark_clock_rewrite;
@@ -18205,6 +18205,18 @@ fn sort_batches_by_clustering(
 }
 
 impl NativeSession {
+    /// The session time zone (`spark.sql.session.timeZone`).
+    pub fn session_time_zone(&self) -> Option<String> {
+        self.context
+            .state()
+            .config()
+            .options()
+            .execution
+            .time_zone
+            .as_ref()
+            .map(|zone| zone.as_str().to_owned())
+    }
+
     /// Alias given to the join side built from Connect plan `plan_id`.
     pub fn join_side_alias(&self, plan_id: i64) -> Option<String> {
         self.join_side_aliases.lock().ok()?.get(&plan_id).cloned()
@@ -21703,7 +21715,8 @@ impl NativeSession {
         let exists = exists_lambda_rewrite::rewrite_exists_lambda(query);
         let query = exists.as_deref().unwrap_or(query);
         // Spark's output names, from the query as written.
-        let named = spark_names::name_select_items(query);
+        let named =
+            spark_names::name_select_items_in_zone(query, self.session_time_zone().as_deref());
         let query = named.as_deref().unwrap_or(query).to_string();
         let query = like::rewrite_like_quantifiers(&query).unwrap_or(query);
         let query = empty_map_rewrite::rewrite_empty_map_calls(&query).unwrap_or(query);

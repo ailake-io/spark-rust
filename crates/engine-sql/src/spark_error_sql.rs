@@ -77,6 +77,7 @@ pub fn spark_sql_error(message: &str, sql: &str) -> Option<String> {
         cast_error,
         filter_error,
         generator_error,
+        extract_field_error,
         not_error,
         if_error,
         case_error,
@@ -323,7 +324,7 @@ fn is_complex(data_type: &DataType) -> bool {
 }
 
 /// Byte offset of a sqlparser location (1-based line and character column).
-fn offset(sql: &str, location: Location) -> Option<usize> {
+pub(crate) fn offset(sql: &str, location: Location) -> Option<usize> {
     if location.line == 0 || location.column == 0 {
         return None;
     }
@@ -866,6 +867,48 @@ fn generator_error(message: &str, sql: &str, nodes: &Nodes) -> Option<String> {
             spark_name(expr)?,
             spark_name(arg)?,
             place(sql, lateral_view_start(sql, start(sql, expr)?))
+        ))
+    })
+}
+
+/// `extract(EPOCH FROM ts)`, `date_part('decade', d)`: a field Spark does
+/// not extract from that type.
+fn extract_field_error(message: &str, sql: &str, nodes: &Nodes) -> Option<String> {
+    let rest = after(message, "date_part field ")?;
+    let part = rest.split(" is not supported for ").next()?;
+    nodes.exprs.iter().find_map(|expr| {
+        let (written, source, at) = match expr {
+            Expr::Extract {
+                field,
+                expr: source,
+                ..
+            } => {
+                let field = match field {
+                    sqlparser::ast::DateTimeField::Custom(ident) => ident.value.clone(),
+                    other => other.to_string(),
+                };
+                let (written, keyword) = crate::spark_names::extract_field_at(sql, &field)?;
+                (written.to_owned(), source.as_ref(), keyword)
+            }
+            Expr::Function(function)
+                if matches!(function_name(function).as_str(), "date_part" | "datepart") =>
+            {
+                let [field, source] = arguments(function)?.try_into().ok()?;
+                let Expr::Value(value) = field else {
+                    return None;
+                };
+                let Value::SingleQuotedString(written) = &value.value else {
+                    return None;
+                };
+                (written.clone(), source, start(sql, expr)?)
+            }
+            _ => return None,
+        };
+        written.eq_ignore_ascii_case(part).then_some(())?;
+        Some(format!(
+            "[INVALID_EXTRACT_FIELD] Cannot extract `{written}` from \"{}\". SQLSTATE: 42601{}",
+            spark_name(source)?,
+            place(sql, at)
         ))
     })
 }

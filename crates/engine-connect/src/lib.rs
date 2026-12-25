@@ -6623,7 +6623,10 @@ impl ConnectSession {
             .map(|views| views.keys().cloned().collect::<std::collections::HashSet<_>>())
             .unwrap_or_default();
         // Spark's output names from the query as written, before the rewrite.
-        let named = engine_sql::spark_name_select_items(query);
+        let named = engine_sql::spark_name_select_items_in_zone(
+            query,
+            self.sql.session_time_zone().as_deref(),
+        );
         let query = named.as_deref().unwrap_or(query);
         engine_sql::spark_input_file::read_tables_as_files(query, |parts| {
             let (database, name) = match parts {

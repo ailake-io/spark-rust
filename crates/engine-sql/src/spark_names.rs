@@ -81,6 +81,53 @@ pub fn spark_output_schema(
     ))
 }
 
+thread_local! {
+    /// The session time zone while naming (`TIMESTAMP '..'` literals).
+    static SESSION_ZONE: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+    /// The query being named, for text the AST drops (`extract` fields).
+    static QUERY_TEXT: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The `extract` field as written (sqlparser keeps keyword fields only as
+/// enum values).
+fn written_extract_field(field: &str) -> Option<String> {
+    QUERY_TEXT.with(|text| {
+        extract_field_at(text.borrow().as_deref()?, field).map(|(written, _)| written.to_owned())
+    })
+}
+
+/// The first `extract(<field>` in `text` spelling `field` (any case), with
+/// the offset of its `extract` keyword.
+// ponytail: first match wins; one query spelling a field two ways names both alike.
+pub(crate) fn extract_field_at<'a>(text: &'a str, field: &str) -> Option<(&'a str, usize)> {
+    let lower = text.to_ascii_lowercase();
+    lower.match_indices("extract").find_map(|(at, _)| {
+        let word_before = lower[..at]
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+        let rest = text[at + "extract".len()..]
+            .trim_start()
+            .strip_prefix('(')?;
+        let rest = rest.trim_start();
+        let written = &rest[..rest
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(rest.len())];
+        (!word_before && written.eq_ignore_ascii_case(field)).then_some((written, at))
+    })
+}
+
+/// [`name_select_items`] with the session time zone, which Spark uses to
+/// print TIMESTAMP literals.
+pub fn name_select_items_in_zone(sql: &str, zone: Option<&str>) -> Option<String> {
+    SESSION_ZONE.with(|current| *current.borrow_mut() = zone.map(str::to_owned));
+    let named = name_select_items(sql);
+    SESSION_ZONE.with(|current| *current.borrow_mut() = None);
+    named
+}
+
 pub fn name_select_items(sql: &str) -> Option<String> {
     let mut statements = Parser::parse_sql(&crate::spark_dialect::SparkDialect, sql).ok()?;
     if !statements
@@ -89,8 +136,10 @@ pub fn name_select_items(sql: &str) -> Option<String> {
     {
         return None;
     }
+    QUERY_TEXT.with(|text| *text.borrow_mut() = Some(sql.to_owned()));
     let mut namer = Namer { changed: false };
     let _ = statements.visit(&mut namer);
+    QUERY_TEXT.with(|text| *text.borrow_mut() = None);
     namer.changed.then(|| {
         statements
             .iter()
@@ -378,7 +427,10 @@ pub fn spark_expression_name(sql: &str) -> Option<String> {
     if matches!(expr, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) {
         return None;
     }
-    top_level_name(&expr)
+    QUERY_TEXT.with(|text| *text.borrow_mut() = Some(sql.to_owned()));
+    let name = top_level_name(&expr);
+    QUERY_TEXT.with(|text| *text.borrow_mut() = None);
+    name
 }
 
 /// Spark's pretty SQL for `expr`, or `None` when not covered.
@@ -427,6 +479,15 @@ pub(crate) fn spark_name(expr: &Expr) -> Option<String> {
                 Some((date, time)) => format!("{date} {}", micros(time)),
                 None => text.to_owned(),
             };
+            // Spark names DATE/TIMESTAMP literals by their value.
+            let zone = SESSION_ZONE.with(|zone| zone.borrow().clone());
+            if let Some(name) = crate::spark_string_datetime_cast::typed_literal_name(
+                &type_name,
+                &text,
+                zone.as_deref().unwrap_or("UTC"),
+            ) {
+                return Some(name);
+            }
             match (type_name.as_str(), text.parse::<f64>()) {
                 ("DOUBLE", Ok(value)) => java_double(value),
                 ("REAL", Ok(_)) => java_number(text.parse::<f32>().ok()?),
@@ -445,7 +506,8 @@ pub(crate) fn spark_name(expr: &Expr) -> Option<String> {
             // Spark keeps the field as written (sqlparser spells keywords).
             let field = match field {
                 sqlparser::ast::DateTimeField::Custom(ident) => ident.value.clone(),
-                other => other.to_string().to_ascii_lowercase(),
+                other => written_extract_field(&other.to_string())
+                    .unwrap_or_else(|| other.to_string().to_ascii_lowercase()),
             };
             format!("extract({field} FROM {})", spark_name(expr)?)
         }
@@ -454,8 +516,11 @@ pub(crate) fn spark_name(expr: &Expr) -> Option<String> {
             // Spark names lambda parameters namedlambdavariable().
             let params: Vec<Ident> = lambda.params.iter().map(|p| p.name.clone()).collect();
             let mut body = lambda.body.as_ref().clone();
-            let is_param =
-                |ident: &Ident| params.iter().any(|p| p.value.eq_ignore_ascii_case(&ident.value));
+            let is_param = |ident: &Ident| {
+                params
+                    .iter()
+                    .any(|p| p.value.eq_ignore_ascii_case(&ident.value))
+            };
             let _ = sqlparser::ast::visit_expressions_mut(&mut body, |e| {
                 let renamed = match &*e {
                     Expr::Identifier(ident) if is_param(ident) => {
@@ -566,7 +631,11 @@ pub(crate) fn spark_name(expr: &Expr) -> Option<String> {
             };
             if found.patterns.iter().all(literal) {
                 // Spark's `LikeAny`/`LikeAll` (over `lower(x)` for ILIKE).
-                let target = if found.ilike { format!("lower({target})") } else { target };
+                let target = if found.ilike {
+                    format!("lower({target})")
+                } else {
+                    target
+                };
                 let not = if found.negated { "not" } else { "" };
                 let quantifier = if found.all { "all" } else { "any" };
                 format!("{not}like{quantifier}({target})")
@@ -683,7 +752,11 @@ pub(crate) fn spark_name(expr: &Expr) -> Option<String> {
                 .to_ascii_lowercase()
                 .replace('`', "");
             // `exists(array, lambda)`, as `exists_lambda_rewrite` spells it.
-            let name = if name == "array_any_match" { "exists".to_string() } else { name };
+            let name = if name == "array_any_match" {
+                "exists".to_string()
+            } else {
+                name
+            };
             // `-x`/`+x` rewritten by `spark_dialect::rewrite_unary_minus`.
             if let ("spark_negate" | "spark_positive", FunctionArguments::List(list)) =
                 (name.as_str(), &function.args)
@@ -834,9 +907,8 @@ pub(crate) fn spark_name(expr: &Expr) -> Option<String> {
                 let mut args = args;
                 let flag = (args.len() == 3).then(|| args.pop()).flatten();
                 let ignore = match (flag.as_deref(), function.null_treatment) {
-                    (Some("true"), _) | (None, Some(sqlparser::ast::NullTreatment::IgnoreNulls)) => {
-                        " ignore nulls"
-                    }
+                    (Some("true"), _)
+                    | (None, Some(sqlparser::ast::NullTreatment::IgnoreNulls)) => " ignore nulls",
                     (Some("false"), _) | (None, _) => "",
                     _ => return None,
                 };
@@ -992,6 +1064,22 @@ fn datetime_interval_name(
         BinaryOperator::Minus => "-",
         _ => return None,
     };
+    // `DATE '..' + 1`: Spark's `date_add` / `date_sub` (`1 + DATE '..'` too).
+    let integer = |e: &Expr| matches!(e, Expr::Value(v) if matches!(&v.value, Value::Number(n, _) if n.parse::<i64>().is_ok()));
+    match (typed(left).as_deref(), typed(right).as_deref()) {
+        (Some("DATE"), _) if integer(right) => {
+            let function = if symbol == "+" {
+                "date_add"
+            } else {
+                "date_sub"
+            };
+            return Some(format!("{function}({l}, {r})"));
+        }
+        (_, Some("DATE")) if symbol == "+" && integer(left) => {
+            return Some(format!("date_add({r}, {l})"));
+        }
+        _ => {}
+    }
     let (datetime, interval, d, i) = match (left, right) {
         (_, Expr::Interval(i)) if typed(left).is_some() => (typed(left)?, i, l, r),
         (Expr::Interval(i), _) if symbol == "+" && typed(right).is_some() => {
@@ -1253,9 +1341,8 @@ fn function_call(name: &str, mut args: Vec<String>, distinct: bool) -> Option<St
         "dense_rank" => "DENSE_RANK",
         "percent_rank" => "PERCENT_RANK",
         "rlike" | "regexp" | "regexp_like" => {
-            return (args.len() == 2).then(|| {
-                format!("{}({}, {})", name.to_ascii_uppercase(), args[0], args[1])
-            });
+            return (args.len() == 2)
+                .then(|| format!("{}({}, {})", name.to_ascii_uppercase(), args[0], args[1]));
         }
         "if" | "iff" => return (args.len() == 3).then(|| format!("(IF({}))", args.join(", "))),
         // Spark folds these to other expressions with names of their own.
@@ -1334,7 +1421,9 @@ fn window_spec(function: &str, spec: &sqlparser::ast::WindowSpec) -> Option<Stri
             "ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING".into()
         }
         // cume_dist is a RANGE frame in Spark.
-        None if function == "cume_dist" => "RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW".into(),
+        None if function == "cume_dist" => {
+            "RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW".into()
+        }
         None if RANKING.contains(&function) || function == "counter_diff" => {
             "ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW".into()
         }

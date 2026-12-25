@@ -206,3 +206,11 @@ Conferido com probes contra o Spark 4.3.0:
 - Corrigidos valores errados: `date'2024-01-01' = timestamp'2024-01-01 00:00:00'` (antes false), `greatest('1', 2)` (antes aceito).
 - Sondas do agente (75 consultas, ANSI ligado e desligado): 196 → 106 diferenças, sem regressões. Restantes: INTERSECT/EXCEPT, VALUES com tipos mistos, comparação de tipos complexos, `CASE x WHEN` simples, `null IN (1,'a')`.
 
+### 2026-12-24 — nomes e erros de data e hora
+
+- `datediff`, `add_months`, `from_utc_timestamp`/`to_utc_timestamp` com STRING literal: cast do Spark antes do `TypeCoercion` (antes o Arrow dobrava o literal como não nulo).
+- Nomes de literais pelo valor: `DATE'2024'` → `DATE '2024-01-01'`, `TIMESTAMP '...Z'` no fuso da sessão; `DATE '..' ± inteiro` → `date_add`/`date_sub`.
+- `extract(DOW FROM d)` mantém o campo como escrito (sqlparser só guarda o enum).
+- `[INVALID_EXTRACT_FIELD] Cannot extract `X` from "..."` com a posição do Spark para `extract` e `date_part`.
+- Sonda de data e hora q2: 41/10 → 47/4.
+

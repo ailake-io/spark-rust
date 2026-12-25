@@ -6,6 +6,12 @@ use engine_sql::spark_expression_name;
 fn names_match_spark() {
     let cases = [
         ("7 div 2", "(7 div 2)"),
+        ("extract(DOW FROM d)", "extract(DOW FROM d)"),
+        ("extract(Year FROM d)", "extract(Year FROM d)"),
+        ("extract(minute FROM\n  ts)", "extract(minute FROM ts)"),
+        ("DATE'2024' + 1", "date_add(DATE '2024-01-01', 1)"),
+        ("1 + DATE'2024-1-5'", "date_add(DATE '2024-01-05', 1)"),
+        ("DATE'2024' - 1", "date_sub(DATE '2024-01-01', 1)"),
         ("round(2.5)", "round(2.5, 0)"),
         ("bround(2.5)", "bround(2.5, 0)"),
         ("floor(-1.5)", "FLOOR(-1.5)"),
