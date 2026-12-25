@@ -161,9 +161,159 @@ struct Transform {
     rest: String,
     /// `ORDER BY` / `LIMIT` ... after the input clauses: they apply to the output.
     tail: String,
+    /// `ROW FORMAT DELIMITED` of the script's input and output.
+    input: Option<RowFormat>,
+    output: Option<RowFormat>,
 }
 
-fn parse_transform(sql: &str) -> Option<Transform> {
+/// `ROW FORMAT DELIMITED [FIELDS TERMINATED BY f] [NULL DEFINED AS n]`
+/// (collection and map delimiters are read but, as in Spark without Hive, unused).
+#[derive(Default)]
+struct RowFormat {
+    field: Option<String>,
+    null: Option<String>,
+}
+
+impl Transform {
+    /// Spark's field delimiters: tab without any `ROW FORMAT`, else `\u0001`
+    /// for a side that names none.
+    fn delimiters(&self) -> (String, String) {
+        let default = if self.input.is_none() && self.output.is_none() { "\t" } else { "\u{1}" };
+        let side = |format: &Option<RowFormat>| {
+            format.as_ref().and_then(|f| f.field.clone()).unwrap_or_else(|| default.to_owned())
+        };
+        (side(&self.input), side(&self.output))
+    }
+
+    fn nulls(&self) -> (String, String) {
+        let side = |format: &Option<RowFormat>| {
+            format.as_ref().and_then(|f| f.null.clone()).unwrap_or_else(|| "\\N".to_owned())
+        };
+        (side(&self.input), side(&self.output))
+    }
+}
+
+/// `String.split(regex, limit)` of Java (`limit` 0: no limit, trailing
+/// empty strings kept, as Spark's script output reader splits).
+fn java_split(text: &str, pattern: &str, limit: usize) -> Vec<String> {
+    let Ok(regex) = fancy_regex::Regex::new(pattern) else {
+        return vec![text.to_owned()];
+    };
+    let mut parts = Vec::new();
+    let mut last = 0;
+    for found in regex.find_iter(text).flatten() {
+        if limit > 0 && parts.len() + 1 >= limit {
+            break;
+        }
+        // A zero-width match at the start gives no leading empty string.
+        if found.end() == 0 {
+            continue;
+        }
+        parts.push(text[last..found.start()].to_owned());
+        last = found.end();
+    }
+    parts.push(text[last..].to_owned());
+    parts
+}
+
+/// `PARSE_SYNTAX_ERROR` at `token` (end of input without one).
+fn syntax_error_at(_sql: &str, token: Option<&datafusion::sql::sqlparser::tokenizer::TokenWithSpan>) -> ConnectError {
+    let (text, line, column) = token.map_or(("end of input".to_owned(), 1, 1), |t| {
+        (format!("'{}'", t.token), t.span.start.line, t.span.start.column)
+    });
+    error(format!(
+        "[PARSE_SYNTAX_ERROR] Syntax error at or near {text}. SQLSTATE: 42601 (line {line}, pos {})",
+        column.saturating_sub(1)
+    ))
+}
+
+/// The parse error Spark raises for a whole TRANSFORM query.
+fn transform_error(sql: &str, message: &str) -> ConnectError {
+    let sql = sql.trim_end();
+    error(format!(
+        "\n{message}\n== SQL (line 1, position 1) ==\n{sql}\n{}\n",
+        "^".repeat(sql.chars().count())
+    ))
+}
+
+/// The value of a Spark string literal token (escapes applied).
+fn literal_value(sql: &str, token: &datafusion::sql::sqlparser::tokenizer::TokenWithSpan) -> Option<String> {
+    let raw = &sql[offset_of(sql, token.span.start)..offset_of(sql, token.span.end)];
+    let normalized = engine_sql::normalize_spark_literals(raw);
+    let tokens = Tokenizer::new(&GenericDialect {}, &normalized).tokenize().ok()?;
+    tokens.into_iter().find_map(|t| match t {
+        Token::SingleQuotedString(s) | Token::DoubleQuotedString(s) => Some(s),
+        _ => None,
+    })
+}
+
+/// `ROW FORMAT ...` at `i`: the format and the index after it.
+fn parse_row_format(
+    sql: &str,
+    tokens: &[datafusion::sql::sqlparser::tokenizer::TokenWithSpan],
+    mut i: usize,
+) -> Result<(Option<RowFormat>, usize), ConnectError> {
+    let word = |i: usize| match tokens.get(i).map(|t| &t.token) {
+        Some(Token::Word(w)) if w.quote_style.is_none() => w.value.to_ascii_lowercase(),
+        _ => String::new(),
+    };
+    if word(i) != "row" || word(i + 1) != "format" {
+        return Ok((None, i));
+    }
+    if word(i + 2) == "serde" {
+        return Err(transform_error(
+            sql,
+            "[UNSUPPORTED_FEATURE.TRANSFORM_NON_HIVE] The feature is not supported: TRANSFORM with SERDE is only supported in hive mode. SQLSTATE: 0A000",
+        ));
+    }
+    if word(i + 2) != "delimited" {
+        return Err(syntax_error_at(sql, tokens.get(i + 2)));
+    }
+    i += 3;
+    let mut format = RowFormat::default();
+    let mut literal = |at: usize| -> Result<String, ConnectError> {
+        tokens
+            .get(at)
+            .filter(|t| matches!(t.token, Token::SingleQuotedString(_) | Token::DoubleQuotedString(_)))
+            .and_then(|t| literal_value(sql, t))
+            .ok_or_else(|| syntax_error_at(sql, tokens.get(at)))
+    };
+    // Spark's grammar order: FIELDS, COLLECTION ITEMS, MAP KEYS, LINES, NULL.
+    let mut stage = 0;
+    loop {
+        let (step, at) = match (word(i).as_str(), word(i + 1).as_str(), word(i + 2).as_str()) {
+            ("fields", "terminated", "by") if stage < 1 => (1, i + 3),
+            ("collection", "items", "terminated") if stage < 2 && word(i + 3) == "by" => (2, i + 4),
+            ("map", "keys", "terminated") if stage < 3 && word(i + 3) == "by" => (3, i + 4),
+            ("lines", "terminated", "by") if stage < 4 => (4, i + 3),
+            ("null", "defined", "as") if stage < 5 => (5, i + 3),
+            _ => break,
+        };
+        let value = literal(at)?;
+        i = at + 1;
+        stage = step;
+        match step {
+            1 => {
+                format.field = Some(value);
+                if word(i) == "escaped" && word(i + 1) == "by" {
+                    literal(i + 2)?;
+                    i += 3;
+                }
+            }
+            4 if value != "\n" => {
+                return Err(transform_error(
+                    sql,
+                    &format!("[INVALID_SQL_SYNTAX.UNSUPPORTED_ROW_FORMAT_LINES_TERMINATED_BY] Invalid SQL syntax: LINES TERMINATED BY only supports newline '\\n' right now: {value}. SQLSTATE: 42000"),
+                ));
+            }
+            5 => format.null = Some(value),
+            _ => {}
+        }
+    }
+    Ok((Some(format), i))
+}
+
+fn parse_transform(sql: &str) -> Option<Result<Transform, ConnectError>> {
     let tokens: Vec<_> = Tokenizer::new(&GenericDialect {}, sql)
         .tokenize_with_location()
         .ok()?
@@ -187,15 +337,21 @@ fn parse_transform(sql: &str) -> Option<Transform> {
         depth == 0
     })?;
     let exprs = sql[offset_of(sql, tokens[2].span.end)..offset_of(sql, tokens[close].span.start)].to_owned();
-    // Only Spark's default (tab-separated) row format.
-    if word(close + 1) != "using" {
-        return None;
+    let (input, mut i) = match parse_row_format(sql, &tokens, close + 1) {
+        Ok(parsed) => parsed,
+        Err(e) => return Some(Err(e)),
+    };
+    if word(i) == "recordwriter" {
+        i += 2;
     }
-    let script = match &tokens.get(close + 2)?.token {
+    if word(i) != "using" {
+        return input.is_some().then(|| Err(syntax_error_at(sql, tokens.get(i))));
+    }
+    let script = match &tokens.get(i + 1)?.token {
         Token::SingleQuotedString(s) | Token::DoubleQuotedString(s) => s.clone(),
         _ => return None,
     };
-    let mut i = close + 3;
+    i += 2;
     let mut columns = Vec::new();
     if word(i) == "as" {
         i += 1;
@@ -214,7 +370,9 @@ fn parse_transform(sql: &str) -> Option<Transform> {
             range
         } else {
             let start = i;
-            while !matches!(word(i).as_str(), "from" | "where" | "") || matches!(tokens.get(i).map(|t| &t.token), Some(Token::Comma)) {
+            while !matches!(word(i).as_str(), "from" | "where" | "row" | "recordreader" | "")
+                || matches!(tokens.get(i).map(|t| &t.token), Some(Token::Comma))
+            {
                 i += 1;
             }
             (start, i)
@@ -242,8 +400,12 @@ fn parse_transform(sql: &str) -> Option<Transform> {
         }
         flush(&mut part);
     }
-    if word(i) == "row" {
-        return None;
+    let (output, mut i) = match parse_row_format(sql, &tokens, i) {
+        Ok(parsed) => parsed,
+        Err(e) => return Some(Err(e)),
+    };
+    if word(i) == "recordreader" {
+        i += 2;
     }
     let rest_start = tokens.get(i).map_or(sql.len(), |t| offset_of(sql, t.span.start));
     let mut depth = 0;
@@ -258,13 +420,15 @@ fn parse_transform(sql: &str) -> Option<Transform> {
                 || (matches!(word(j).as_str(), "order" | "sort" | "cluster" | "distribute") && word(j + 1) == "by"))
     });
     let tail_start = tail_at.map_or(sql.len(), |j| offset_of(sql, tokens[j].span.start));
-    Some(Transform {
+    Some(Ok(Transform {
         exprs,
         script,
         columns,
         rest: sql[rest_start..tail_start].to_owned(),
         tail: sql[tail_start..].to_owned(),
-    })
+        input,
+        output,
+    }))
 }
 
 impl ConnectSession {
@@ -276,16 +440,29 @@ impl ConnectSession {
         let Some(transform) = parse_transform(query) else {
             return Ok(None);
         };
+        let transform = transform?;
+        let (field_in, field_out) = transform.delimiters();
+        let (null_in, null_out) = transform.nulls();
         if self.restricted {
             return Err(crate::restricted_error("script transformation"));
         }
         let view = format!("__spark_rust_transform_{}", uuid::Uuid::new_v4().simple());
         let input = self.run_sql(&format!("SELECT {} {}", transform.exprs, transform.rest)).await?;
-        let names: Vec<String> = input.arrow_schema().fields().iter().map(|f| f.name().clone()).collect();
         self.sql.register_view(&view, &input, true)?;
-        let casts = names
+        // Complex values go out as JSON (`[1,2]`, `{"k":1}`), as Spark writes them.
+        let casts = input
+            .arrow_schema()
+            .fields()
             .iter()
-            .map(|n| format!("CAST(`{}` AS STRING)", n.replace('`', "``")))
+            .map(|f| {
+                let quoted = format!("`{}`", f.name().replace('`', "``"));
+                match f.data_type() {
+                    DataType::List(_) | DataType::LargeList(_) | DataType::Map(..) | DataType::Struct(_) => {
+                        format!("to_json({quoted})")
+                    }
+                    _ => format!("CAST({quoted} AS STRING)"),
+                }
+            })
             .collect::<Vec<_>>()
             .join(", ");
         let batches = async { self.sql.sql(&format!("SELECT {casts} FROM {view}")).await?.collect().await }.await;
@@ -302,10 +479,10 @@ impl ConnectSession {
                     .iter()
                     .map(|c| {
                         let c = c.as_any().downcast_ref::<StringArray>().expect("cast to Utf8");
-                        if c.is_null(row) { "\\N" } else { c.value(row) }
+                        if c.is_null(row) { null_in.as_str() } else { c.value(row) }
                     })
                     .collect();
-                stdin_text.push_str(&fields.join("\t"));
+                stdin_text.push_str(&fields.join(&field_in));
                 stdin_text.push('\n');
             }
         }
@@ -345,16 +522,14 @@ impl ConnectSession {
         };
         let width = columns.len();
         let mut values: Vec<Vec<Option<String>>> = vec![Vec::new(); width];
+        // Spark splits each line with Java's `String.split` (a regex).
+        let pattern = field_out.clone();
         for line in text.lines() {
-            let fields: Vec<&str> = if transform.columns.is_empty() {
-                line.splitn(2, '\t').collect()
-            } else {
-                line.split('\t').collect()
-            };
+            let fields = java_split(line, &pattern, if transform.columns.is_empty() { 2 } else { 0 });
             for (index, column) in values.iter_mut().enumerate() {
                 // Without `AS`, `value` is the rest of the line, as written.
                 let keep = transform.columns.is_empty() && index == 1;
-                column.push(fields.get(index).filter(|f| keep || **f != "\\N").map(|f| (*f).to_owned()));
+                column.push(fields.get(index).filter(|f| keep || **f != null_out).cloned());
             }
         }
         let schema = Arc::new(Schema::new(
@@ -376,7 +551,8 @@ impl ConnectSession {
             .map(|(name, t)| {
                 let quoted = format!("`{}`", name.replace('`', "``"));
                 match t {
-                    Some(t) => format!("CAST({quoted} AS {t}) AS {quoted}"),
+                    // Spark gives NULL for a value that does not convert.
+                    Some(t) => format!("TRY_CAST({quoted} AS {t}) AS {quoted}"),
                     None => quoted,
                 }
             })
@@ -630,16 +806,28 @@ impl ConnectSession {
 mod tests {
     #[test]
     fn parses_transform() {
-        let t = super::parse_transform("select transform(k, v) using 'cat' as (x int, y) from t where k > 1").unwrap();
+        let t = super::parse_transform(
+            "SELECT TRANSFORM(a) ROW FORMAT DELIMITED FIELDS TERMINATED BY ',' NULL DEFINED AS 'N' USING 'cat' AS (x) ROW FORMAT DELIMITED FIELDS TERMINATED BY '|' FROM t",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(t.delimiters(), (",".to_owned(), "|".to_owned()));
+        assert_eq!(t.nulls(), ("N".to_owned(), "\\N".to_owned()));
+        assert_eq!(t.rest, "FROM t");
+        assert!(super::parse_transform("SELECT TRANSFORM(a) ROW FORMAT SERDE 'x' USING 'cat' FROM t").unwrap().is_err());
+        assert_eq!(super::java_split("1|a", "|", 0), ["1", "|", "a", ""]);
+        assert_eq!(super::java_split("1aa", "a", 0), ["1", "", ""]);
+        assert_eq!(super::java_split("1\u{1}a\u{1}b", "\u{1}", 2), ["1", "a\u{1}b"]);
+        let t = super::parse_transform("select transform(k, v) using 'cat' as (x int, y) from t where k > 1").unwrap().unwrap();
         assert_eq!(t.exprs, "k, v");
         assert_eq!(t.script, "cat");
         assert_eq!(t.columns, vec![("x".to_owned(), Some("int".to_owned())), ("y".to_owned(), None)]);
         assert_eq!(t.rest, "from t where k > 1");
-        let t = super::parse_transform("select transform(k) using 'cat' as (x) from t order by x limit 2").unwrap();
+        let t = super::parse_transform("select transform(k) using 'cat' as (x) from t order by x limit 2").unwrap().unwrap();
         assert_eq!((t.rest.as_str(), t.tail.as_str()), ("from t ", "order by x limit 2"));
-        let t = super::parse_transform("SELECT TRANSFORM(*) USING 'cat' FROM t").unwrap();
+        let t = super::parse_transform("SELECT TRANSFORM(*) USING 'cat' FROM t").unwrap().unwrap();
         assert!(t.columns.is_empty());
-        let t = super::parse_transform("SELECT TRANSFORM(a) USING 'cat' AS p, q FROM t").unwrap();
+        let t = super::parse_transform("SELECT TRANSFORM(a) USING 'cat' AS p, q FROM t").unwrap().unwrap();
         assert_eq!(t.columns.len(), 2);
         assert!(super::parse_transform("select transform(array(1), x -> x)").is_none());
     }

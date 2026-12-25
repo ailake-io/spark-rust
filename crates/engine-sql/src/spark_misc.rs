@@ -692,7 +692,7 @@ pub(crate) struct SqlKeywordsFunction;
 /// `CollationFactory.listCollations()` (ICU4J 78.3) from the official
 /// distribution.
 #[rustfmt::skip]
-const COLLATIONS: [(&str, &str, &str, Option<&str>, Option<&str>, &str, &str, &str, Option<&str>); 1164] = [
+pub(crate) const COLLATIONS: [(&str, &str, &str, Option<&str>, Option<&str>, &str, &str, &str, Option<&str>); 1164] = [
     ("SYSTEM", "BUILTIN", "UTF8_BINARY", None, None, "ACCENT_SENSITIVE", "CASE_SENSITIVE", "NO_PAD", None),
     ("SYSTEM", "BUILTIN", "UTF8_LCASE", None, None, "ACCENT_SENSITIVE", "CASE_INSENSITIVE", "NO_PAD", None),
     ("SYSTEM", "BUILTIN", "UTF8_BINARY_RTRIM", None, None, "ACCENT_SENSITIVE", "CASE_SENSITIVE", "RTRIM", None),
@@ -1877,15 +1877,15 @@ impl datafusion::catalog::TableFunctionImpl for CollationsFunction {
             return plan_err!("collations expects no arguments");
         }
         let schema = Arc::new(ArrowSchema::new(vec![
-            Field::new("catalog", DataType::Utf8, true),
-            Field::new("schema", DataType::Utf8, true),
-            Field::new("name", DataType::Utf8, true),
-            Field::new("language", DataType::Utf8, true),
-            Field::new("country", DataType::Utf8, true),
-            Field::new("accent_sensitivity", DataType::Utf8, true),
-            Field::new("case_sensitivity", DataType::Utf8, true),
-            Field::new("pad_attribute", DataType::Utf8, true),
-            Field::new("icu_version", DataType::Utf8, true),
+            Field::new("CATALOG", DataType::Utf8, true),
+            Field::new("SCHEMA", DataType::Utf8, true),
+            Field::new("NAME", DataType::Utf8, true),
+            Field::new("LANGUAGE", DataType::Utf8, true),
+            Field::new("COUNTRY", DataType::Utf8, true),
+            Field::new("ACCENT_SENSITIVITY", DataType::Utf8, true),
+            Field::new("CASE_SENSITIVITY", DataType::Utf8, true),
+            Field::new("PAD_ATTRIBUTE", DataType::Utf8, true),
+            Field::new("ICU_VERSION", DataType::Utf8, true),
         ]));
         let columns: Vec<Vec<Option<&str>>> = (0..9)
             .map(|index| {

@@ -30,6 +30,68 @@ fn fix(statements: &mut [Statement], names: &[String], alias_projection: bool) -
     visitor.changed
 }
 
+/// Column names the query itself defines (aliases, `AS t(cols)`, CTE
+/// columns), as DataFusion stores them: quoted as written, unquoted lowercase.
+pub(crate) fn defined_names(statements: &[Statement]) -> Vec<String> {
+    use sqlparser::ast::{Query, Select, TableFactor, Visit, Visitor};
+    struct Names(Vec<String>);
+    impl Names {
+        fn push(&mut self, ident: &Ident) {
+            self.0.push(match ident.quote_style {
+                Some(_) => ident.value.clone(),
+                None => ident.value.to_lowercase(),
+            });
+        }
+    }
+    impl Visitor for Names {
+        type Break = ();
+        fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
+            for cte in query.with.iter().flat_map(|with| &with.cte_tables) {
+                for column in &cte.alias.columns {
+                    self.push(&column.name);
+                }
+            }
+            ControlFlow::Continue(())
+        }
+        fn pre_visit_select(&mut self, select: &Select) -> ControlFlow<()> {
+            for item in &select.projection {
+                if let SelectItem::ExprWithAlias { alias, expr } = item {
+                    // `x AS X` only renames a column that resolves already.
+                    let renames_itself = match expr {
+                        Expr::Identifier(ident) => ident.value.eq_ignore_ascii_case(&alias.value),
+                        Expr::CompoundIdentifier(parts) => {
+                            parts.last().is_some_and(|last| last.value.eq_ignore_ascii_case(&alias.value))
+                        }
+                        _ => false,
+                    };
+                    if !renames_itself {
+                        self.push(alias);
+                    }
+                }
+            }
+            ControlFlow::Continue(())
+        }
+        fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
+            let alias = match factor {
+                TableFactor::Derived { alias, .. }
+                | TableFactor::Table { alias, .. }
+                | TableFactor::UNNEST { alias, .. }
+                | TableFactor::Function { alias, .. } => alias.as_ref(),
+                _ => None,
+            };
+            for column in alias.iter().flat_map(|alias| &alias.columns) {
+                self.push(&column.name);
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let mut names = Names(Vec::new());
+    for statement in statements {
+        let _ = statement.visit(&mut names);
+    }
+    names.0
+}
+
 struct CaseFixer<'a> {
     names: &'a [String],
     alias_projection: bool,
@@ -70,14 +132,18 @@ impl VisitorMut for CaseFixer<'_> {
             return ControlFlow::Continue(());
         }
         for item in &mut select.projection {
-            if let SelectItem::UnnamedExpr(Expr::Identifier(ident)) = item {
-                if self.stored(ident).is_some() {
-                    let alias = Ident::with_quote('`', ident.value.clone());
-                    *item = SelectItem::ExprWithAlias {
-                        expr: Expr::Identifier(ident.clone()),
-                        alias,
-                    };
-                }
+            let SelectItem::UnnamedExpr(expr) = item else { continue };
+            let typed = match &*expr {
+                Expr::Identifier(ident) => ident,
+                Expr::CompoundIdentifier(parts) => match parts.last() {
+                    Some(last) => last,
+                    None => continue,
+                },
+                _ => continue,
+            };
+            if self.stored(typed).is_some() {
+                let alias = Ident::with_quote('`', typed.value.clone());
+                *item = SelectItem::ExprWithAlias { expr: expr.clone(), alias };
             }
         }
         ControlFlow::Continue(())
@@ -108,5 +174,7 @@ mod tests {
         assert!(sql.contains("`A` AS `a`"), "{sql}");
         assert!(sql.contains("`B` + 1 AS s"), "{sql}");
         assert!(sql.contains("`deptId` = 1"), "{sql}");
+        let statements = crate::parse_spark_sql("SELECT name FROM (SELECT 1 AS `Name`, 2 AS low) AS t(`X`, y)").unwrap();
+        assert_eq!(super::defined_names(&statements), ["X", "y", "Name", "low"]);
     }
 }

@@ -622,6 +622,7 @@ fn spark_exception_classes(class: Option<&str>, state: Option<&str>) -> &'static
         || base == "ALL_PARTITION_COLUMNS_NOT_ALLOWED"
         || base == "_LEGACY_ERROR_TEMP_1298"
         || base == "_LEGACY_ERROR_TEMP_1299"
+        || base == "_LEGACY_ERROR_TEMP_3102"
     {
         &[
             "org.apache.spark.sql.AnalysisException",
@@ -736,7 +737,9 @@ fn exception_override(class: &str, message: &str) -> Option<&'static [&'static s
             "java.lang.Exception",
             "java.lang.Throwable",
         ]),
-        "UNSUPPORTED_FEATURE.TEMPORARY_VIEW_WITH_SCHEMA_BINDING_MODE" => Some(&[
+        "UNSUPPORTED_FEATURE.TEMPORARY_VIEW_WITH_SCHEMA_BINDING_MODE"
+        | "UNSUPPORTED_FEATURE.TRANSFORM_NON_HIVE"
+        | "INVALID_SQL_SYNTAX.UNSUPPORTED_ROW_FORMAT_LINES_TERMINATED_BY" => Some(&[
             "org.apache.spark.sql.catalyst.parser.ParseException",
             "org.apache.spark.sql.AnalysisException",
             "java.lang.Exception",
@@ -745,7 +748,8 @@ fn exception_override(class: &str, message: &str) -> Option<&'static [&'static s
         "UNSUPPORTED_FEATURE.TABLE_OPERATION"
         | "UNSUPPORTED_FEATURE.TIME_TRAVEL"
         | "MISSING_CATALOG_ABILITY.PROCEDURES"
-        | "NOT_SUPPORTED_COMMAND_WITHOUT_HIVE_SUPPORT" => Some(ANALYSIS),
+        | "NOT_SUPPORTED_COMMAND_WITHOUT_HIVE_SUPPORT"
+        | "UNSUPPORTED_TIME_TYPE" => Some(ANALYSIS),
         "INVALID_PARAMETER_VALUE.START"
         | "INVALID_PARAMETER_VALUE.REGEX_GROUP_INDEX"
         | "INVALID_PARAMETER_VALUE.PATTERN"
@@ -4268,6 +4272,8 @@ fn with_error_position(
             Some(between_text(message, "routine `", "`"))
         } else if message.starts_with("[WRONG_NUM_ARGS.") && message.ends_with("SQLSTATE: 42605") {
             Some(between_text(message, "The `", "` requires"))
+        } else if message.starts_with("[NOT_A_SCALAR_FUNCTION]") && message.ends_with("SQLSTATE: 42887") {
+            Some(between_text(message, "] `", "` appears"))
         } else {
             None
         };

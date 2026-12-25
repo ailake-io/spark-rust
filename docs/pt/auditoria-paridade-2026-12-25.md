@@ -25,26 +25,26 @@ Fechados nesta rodada (sonda igual ao Spark, salvo a nota):
 - `CREATE VIEW ... WITH SCHEMA BINDING|COMPENSATION|[TYPE] EVOLUTION` (modo no DESCRIBE e no SHOW CREATE TABLE; view temporária recusada como no Spark).
 - `CREATE TABLE ... CLUSTER BY (cols)` (`clusteringColumns`, `# Clustering Information`, `PARTITIONED BY (cluster_by(...))`).
 - `ANALYZE TABLE ... COMPUTE STATISTICS [NOSCAN | FOR COLUMNS | FOR ALL COLUMNS]`: estatísticas de coluna no `DESCRIBE EXTENDED t col` iguais; `Statistics` no DESCRIBE da tabela (bytes dependem do escritor). Uma escrita apaga as estatísticas, como no Spark.
-- `SELECT TRANSFORM(...) USING 'script' [AS ...]` (formato de linha padrão; `ROW FORMAT` ainda não).
+- `SELECT TRANSFORM(...) USING 'script' [AS ...]`.
 - UDF/UDTF SQL: `CREATE [OR REPLACE] [TEMPORARY] FUNCTION f(params [DEFAULT ...]) RETURNS tipo | TABLE(...) RETURN ...`, chamada posicional/nomeada com nome de saída do Spark (`f(5, 4)`, `spark_catalog.default.f(1.5)`), `WRONG_NUM_ARGS`, `UNRECOGNIZED_PARAMETER_NAME`, `ROUTINE_ALREADY_EXISTS`, `NON_FOLDABLE_ARGUMENT` em `range(param)`, `DESCRIBE FUNCTION [EXTENDED]`, `SHOW USER FUNCTIONS`. Nota: corpo com chamada recursiva dá `CYCLIC_FUNCTION_REFERENCE` após 16 níveis.
 - SQL scripting: `BEGIN ... END` com `DECLARE` local (sombra a variável de sessão e some no fim), `SET`, `IF/ELSEIF/ELSE`, `CASE` simples e de busca, `WHILE`, `REPEAT ... UNTIL`, `LOOP`, `FOR [r AS] query`, rótulos com `LEAVE`/`ITERATE`, `DECLARE EXIT HANDLER FOR SQLEXCEPTION | NOT FOUND | SQLSTATE '...' | CONDIÇÃO`; resultado = última consulta executada; erros `CONTINUE_EXCEPTION_HANDLER`, `INVALID_VARIABLE_DECLARATION.ONLY_AT_BEGINNING`, `INVALID_LABEL_USAGE.DOES_NOT_EXIST`, `INVALID_BOOLEAN_STATEMENT`, `SIGNAL` e `SET VAR` como erro de sintaxe (como o 4.3); posições dos erros relativas ao script. Nota: um erro de sintaxe num comando interno aparece quando ele roda (o Spark recusa o script antes de rodar); contexto `== SQL ==` de linha longa sem a janela `...`.
+- `COLLATE` / collations: `expr COLLATE c`, `collate(expr, c)`, `CAST(x AS STRING COLLATE c)` e colunas `STRING COLLATE c` em `CREATE TABLE` (DESCRIBE, SHOW CREATE TABLE, filtros); comparação, `IN`, `BETWEEN`, `LIKE/ILIKE`, `ORDER BY`, `GROUP BY`/`DISTINCT`, `min/max`, `count(DISTINCT)` e funções de texto (`contains`, `startswith`, `instr`, `locate`, `replace`, `split`, `substring_index`, `translate`, `array_contains`...) sob UTF8_LCASE, UNICODE, locais ICU com `_CI/_AI/_RTRIM`; nomes de saída do Spark (`'A' collate UTF8_LCASE`); `typeof`/`collation()`; `COLLATION_INVALID_NAME` com as sugestões do Spark e `COLLATION_MISMATCH.EXPLICIT/IMPLICIT`; `collations()` com colunas em maiúsculas. Notas: a chave UNICODE/locale é aproximada (minúscula + sem acento + desempate por caixa), não a ordenação ICU completa; `collate()` sobre não-string não dá `DATATYPE_MISMATCH`; a colação de coluna é resolvida pelo nome da coluna nas tabelas citadas.
+- `TRANSFORM ... ROW FORMAT DELIMITED` na entrada e na saída: `FIELDS TERMINATED BY` (saída dividida como `String.split` do Java, regex), `NULL DEFINED AS`, `LINES TERMINATED BY '\n'`, padrão `\u0001` no lado sem formato, valores complexos em JSON (`[1,2]`, `{"k":1}`), saída tipada com NULL quando não converte; `ROW FORMAT SERDE` dá `UNSUPPORTED_FEATURE.TRANSFORM_NON_HIVE` e outro `LINES` dá `INVALID_SQL_SYNTAX.UNSUPPORTED_ROW_FORMAT_LINES_TERMINATED_BY`.
+- Nomes com caixa definidos na própria consulta (``SELECT name FROM (SELECT 1 AS `Name`)``, ``AS t(`X`)``) e colunas de `collations()` resolvem sem caixa; coluna qualificada (`t.NAME`) sai com o nome digitado. Nota: campo de struct (`s.b` para o campo `B`) ainda exige a caixa exata.
+- `SET -v`: as 345 confs públicas do Spark 4.3.0 (chave, valor atual, descrição, versão), com o valor definido na sessão; `SET k=v` de confs sem efeito no motor (`spark.sql.shuffle.partitions`, `autoBroadcastJoinThreshold`, ...) agora é lido de volta por `SET k`/`conf.get`.
 
 Ainda abertos:
 
 | Caso | spark-rust hoje |
 | --- | --- |
-| `COLLATE` / collations (`utf8_lcase`, `unicode_ci`, `collation()`) | nó AST não suportado |
-| `TRANSFORM ... ROW FORMAT DELIMITED` | erro de sintaxe |
-| `SET -v` e `SET` sem argumento | `SET -v` não existe; `SET` lista só 4 chaves (`conf.getAll` idem) |
+| `SET` sem argumento e `conf.getAll` | o Spark lista as confs da JVM (`spark.app.id`, `spark.driver.*`, ...) e as definidas; nós listamos 4 chaves do motor. Depende do ambiente. |
 
 ## SQL: o Spark recusa e o spark-rust aceita, ou classe de erro diferente
 
-Fechados: `UPDATE`/`DELETE`/`MERGE`/`INSERT ... REPLACE WHERE` (`UNSUPPORTED_FEATURE.TABLE_OPERATION`, com a classe Java de cada um), `VERSION|TIMESTAMP AS OF` (`UNSUPPORTED_FEATURE.TIME_TRAVEL`), `CALL` (`UNRESOLVED_ROUTINE`), `SHOW PROCEDURES` (`MISSING_CATALOG_ABILITY.PROCEDURES`), `STORED AS`/`ROW FORMAT` (`NOT_SUPPORTED_COMMAND_WITHOUT_HIVE_SUPPORT`, sem o plano que o Spark anexa), coluna `GENERATED ALWAYS AS` em parquet, `= ANY (subquery)`, `UNION BY NAME`, `TABLESAMPLE` sobre função de tabela (`PARSE_SYNTAX_ERROR` na mesma posição).
+Fechados: `writeTo` em tabela de arquivo do catálogo de sessão (V1): `replace`/`createOrReplace` dão `REPLACE TABLE AS SELECT` não suportado e `append`/`overwrite`/`overwritePartitions` dão `Cannot write into v1 table`, como o 4.3; `dropDuplicatesWithinWatermark` em batch (`_LEGACY_ERROR_TEMP_3102`) e `TIME` desligado como `AnalysisException`; `UPDATE`/`DELETE`/`MERGE`/`INSERT ... REPLACE WHERE` (`UNSUPPORTED_FEATURE.TABLE_OPERATION`, com a classe Java de cada um), `VERSION|TIMESTAMP AS OF` (`UNSUPPORTED_FEATURE.TIME_TRAVEL`), `CALL` (`UNRESOLVED_ROUTINE`), `SHOW PROCEDURES` (`MISSING_CATALOG_ABILITY.PROCEDURES`), `STORED AS`/`ROW FORMAT` (`NOT_SUPPORTED_COMMAND_WITHOUT_HIVE_SUPPORT`, sem o plano que o Spark anexa), coluna `GENERATED ALWAYS AS` em parquet, `= ANY (subquery)`, `UNION BY NAME`, `TABLESAMPLE` sobre função de tabela (`PARSE_SYNTAX_ERROR` na mesma posição).
 
 Ainda abertos:
 
-- `writeTo(t).createOrReplace()` em tabela do catálogo de sessão: Spark recusa (`REPLACE TABLE AS SELECT`); nós gravamos.
-- Tipo de exceção: `dropDuplicatesWithinWatermark` em batch e `TIME` desligado saem como `SparkException`/`SparkRuntimeException` em vez de `AnalysisException` (mesmo texto).
 - `reflect`/`java_method`/`try_reflect` com classes Java (`Math.abs`, `String.valueOf`): sem JVM falham (ou `try_reflect` dá NULL).
 - Erros de análise: o Spark anexa o plano lógico (`'Project ...`) ao texto; nós não.
 

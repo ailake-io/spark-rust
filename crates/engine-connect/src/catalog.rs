@@ -1539,7 +1539,10 @@ pub(crate) fn show_create_table(
             format!(
                 "{} {}{}{}",
                 quote_if_needed(field.name()),
-                spark_sql_type(field.data_type(), simple),
+                match crate::field_collation(field) {
+                    Some(collation) => format!("STRING COLLATE {collation}"),
+                    None => spark_sql_type(field.data_type(), simple),
+                },
                 if field.is_nullable() { "" } else { " NOT NULL" },
                 crate::field_comment(field)
                     .map(|comment| format!(" COMMENT '{}'", escape_single_quoted(&comment)))

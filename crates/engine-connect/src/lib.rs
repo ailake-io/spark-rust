@@ -2389,35 +2389,41 @@ impl ConnectSession {
                 quote_name_parts(&write.table_name)
             ))
         };
+        // Spark's session catalog serves file-format tables as V1: writeTo
+        // can only create them. Delta/Iceberg are V2.
+        let is_v2 = |provider: &str| matches!(provider.to_ascii_lowercase().as_str(), "delta" | "iceberg");
+        let v1_write = || {
+            ConnectError::UnsupportedPlan(format!(
+                "[_JVM_EXCEPTION:org.apache.spark.sql.AnalysisException] Cannot write into v1 table: `spark_catalog`.`{database}`.`{name}`."
+            ))
+        };
+        let new_provider = write.provider.as_deref().filter(|p| !p.trim().is_empty()).unwrap_or("parquet");
+        let replaces_v1 = match existing.as_ref() {
+            Some(table) => !is_v2(&table.provider) || !is_v2(new_provider),
+            None => !is_v2(new_provider),
+        };
         let save_mode = match mode {
             Mode::Append | Mode::OverwritePartitions => {
-                if existing.is_none() {
+                let Some(table) = existing.as_ref() else {
                     return Err(not_found());
+                };
+                if !is_v2(&table.provider) {
+                    return Err(v1_write());
                 }
                 return Err(match mode {
                     Mode::Append => unsupported("append in batch mode"),
                     _ => unsupported("dynamic overwrite in batch mode"),
                 });
             }
+            Mode::Replace | Mode::CreateOrReplace if replaces_v1 => {
+                return Err(unsupported("REPLACE TABLE AS SELECT"));
+            }
             Mode::Overwrite => {
                 let Some(table) = existing.as_ref() else {
                     return Err(not_found());
                 };
-                // Spark's session catalog serves file-format tables as V1,
-                // which reject writeTo(..).overwrite; Delta/Iceberg are V2.
-                if !matches!(
-                    table.provider.to_ascii_lowercase().as_str(),
-                    "delta" | "iceberg"
-                ) {
-                    return Err(
-                        if write.overwrite_condition.is_none()
-                            || is_literal_true(write.overwrite_condition.as_ref())
-                        {
-                            unsupported("truncate in batch mode")
-                        } else {
-                            unsupported("overwrite by filter in batch mode")
-                        },
-                    );
+                if !is_v2(&table.provider) {
+                    return Err(v1_write());
                 }
                 // Plain overwrite / truncate(lit(true)): full rewrite via
                 // the legacy writer. A non-trivial condition is handled
@@ -4134,6 +4140,7 @@ impl ConnectSession {
             return Ok(self.sql.read_batches(Arc::new(Schema::empty()), vec![Vec::new()])?);
         }
         self.sql.set_sql_functions(self.sql_functions());
+        self.sql.set_table_collations(self.table_collations());
         if let Some(result) = Box::pin(self.run_sql_command(query)).await? {
             return Ok(result);
         }
@@ -4400,6 +4407,7 @@ impl ConnectSession {
             // SET / SET k / SET k=v / RESET [k]: Spark answers (key, value) rows.
             let mut rows: Vec<(String, String)> = Vec::new();
             match statement {
+                SetSql::Verbose => return self.set_verbose(),
                 SetSql::List => {
                     for key in [
                         "spark.sql.ansi.enabled",
@@ -4810,6 +4818,20 @@ impl ConnectSession {
                     })
                     .or_else(|| field_comment(field))
                 };
+                // A collated column shows its collation (kept in the catalog schema).
+                let type_of = |field: &Field| -> Result<String, ConnectError> {
+                    let collation = catalog_schema.as_ref().and_then(|schema| {
+                        schema
+                            .fields()
+                            .iter()
+                            .find(|f| f.name().eq_ignore_ascii_case(field.name()))
+                            .and_then(|f| field_collation(f).map(str::to_owned))
+                    });
+                    match collation {
+                        Some(collation) => Ok(format!("string collate {collation}")),
+                        None => spark_simple_string(field.data_type()),
+                    }
+                };
                 if let Some(column) = column {
                     let field = schema
                         .fields()
@@ -4822,7 +4844,7 @@ impl ConnectSession {
                         })?;
                     let mut info = vec![
                         ("col_name".to_owned(), field.name().clone()),
-                        ("data_type".to_owned(), spark_simple_string(field.data_type())?),
+                        ("data_type".to_owned(), type_of(field)?),
                         (
                             "comment".to_owned(),
                             comment_of(field).unwrap_or_else(|| "NULL".into()),
@@ -4871,7 +4893,7 @@ impl ConnectSession {
                 let describe = |rows: &mut Vec<_>, field: &Field| -> Result<(), ConnectError> {
                     rows.push((
                         field.name().clone(),
-                        spark_simple_string(field.data_type())?,
+                        type_of(field)?,
                         comment_of(field),
                     ));
                     Ok(())
@@ -6260,6 +6282,73 @@ impl ConnectSession {
     }
 
     /// Registra as tabelas do catálogo compartilhado nesta sessão quando ele muda.
+    /// `SET -v`: Spark 4.3.0's public SQL configs (key, current value,
+    /// meaning, version), from its own listing.
+    fn set_verbose(&self) -> Result<NativeQuery, ConnectError> {
+        use datafusion::arrow::array::StringArray;
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        let table: Vec<[String; 4]> = serde_json::from_str(include_str!("spark_set_v.json"))
+            .map_err(|error| ConnectError::UnsupportedPlan(error.to_string()))?;
+        // A value still at the engine's default shows Spark's default text
+        // (`10MB`, `<value of ...>`), as Spark lists unset configs.
+        let fresh = NativeSession::new();
+        let warehouse = self
+            .catalog
+            .lock()
+            .ok()
+            .map(|catalog| format!("file:{}", catalog.database_location("default").display()));
+        let port = std::env::var("SPARK_RUST_CONNECT_ADDR")
+            .ok()
+            .and_then(|addr| addr.rsplit_once(':').map(|(_, port)| port.to_owned()));
+        let mut columns: [Vec<String>; 4] = Default::default();
+        for [key, default, meaning, since] in table {
+            let value = match key.as_str() {
+                "spark.sql.warehouse.dir" => warehouse.clone().unwrap_or(default),
+                "spark.connect.grpc.binding.port" => port.clone().unwrap_or(default),
+                _ => match self.sql.get_spark_config(&key) {
+                    Some(value) if Some(&value) != fresh.get_spark_config(&key).as_ref() => value,
+                    _ if default.is_empty() => fresh.get_spark_config(&key).unwrap_or(default),
+                    _ => default,
+                },
+            };
+            for (column, text) in columns.iter_mut().zip([key, value, meaning, since]) {
+                column.push(text);
+            }
+        }
+        let schema = Arc::new(Schema::new(
+            ["key", "value", "meaning", "Since version"]
+                .map(|name| Field::new(name, DataType::Utf8, false))
+                .to_vec(),
+        ));
+        let arrays = columns.into_iter().map(|c| Arc::new(StringArray::from(c)) as _).collect();
+        let batch = RecordBatch::try_new(Arc::clone(&schema), arrays)
+            .map_err(|error| ConnectError::UnsupportedPlan(error.to_string()))?;
+        Ok(self.sql.read_batches(schema, vec![vec![batch]])?)
+    }
+
+    /// Collated columns of the current database's catalog tables.
+    fn table_collations(&self) -> HashMap<String, Vec<(String, String)>> {
+        let Ok(database) = self.current_database() else {
+            return HashMap::new();
+        };
+        let Ok(catalog) = self.catalog.lock() else {
+            return HashMap::new();
+        };
+        catalog
+            .tables()
+            .filter(|table| table.database.eq_ignore_ascii_case(&database) && table.schema_ddl.to_ascii_lowercase().contains(" collate "))
+            .filter_map(|table| {
+                let schema = parse_spark_schema(&table.schema_ddl).ok()?;
+                let columns: Vec<(String, String)> = schema
+                    .fields()
+                    .iter()
+                    .filter_map(|field| Some((field.name().clone(), field_collation(field)?.to_owned())))
+                    .collect();
+                (!columns.is_empty()).then(|| (table.name.clone(), columns))
+            })
+            .collect()
+    }
+
     async fn sync_catalog_tables(&self) -> Result<(), ConnectError> {
         let poisoned = || ConnectError::UnsupportedPlan("catalog lock is poisoned".into());
         let (first_sync, version, tables) = {
@@ -7407,11 +7496,21 @@ impl ConnectSession {
             })
             .await?;
         }
-        if !create.column_comments.is_empty() {
+        // Declared collations (`s STRING COLLATE c`): the written schema lost them.
+        let collated: Vec<&(String, String)> = create
+            .columns
+            .iter()
+            .filter(|(_, data_type)| data_type.to_ascii_lowercase().contains(" collate "))
+            .collect();
+        if !create.column_comments.is_empty() || !collated.is_empty() {
             let mut table = self
                 .resolve_table_only(&create.name, "CREATE TABLE")
                 .await?;
             let schema = parse_spark_schema(&table.schema_ddl)?;
+            let declared = collated
+                .iter()
+                .map(|(name, data_type)| parse_spark_ddl_field_type(name.clone(), data_type))
+                .collect::<Result<Vec<_>, _>>()?;
             let fields = schema
                 .fields()
                 .iter()
@@ -7421,7 +7520,17 @@ impl ConnectSession {
                         .iter()
                         .find(|(name, _)| name.eq_ignore_ascii_case(field.name()))
                         .map(|(_, comment)| comment.as_str());
-                    Arc::new(with_field_comment(field.as_ref().clone(), comment))
+                    let mut field = field.as_ref().clone();
+                    if let Some(collation) = declared
+                        .iter()
+                        .find(|d| d.name().eq_ignore_ascii_case(field.name()))
+                        .and_then(field_collation)
+                    {
+                        let mut metadata = field.metadata().clone();
+                        metadata.insert(COLLATION_METADATA_KEY.to_owned(), collation.to_owned());
+                        field = field.with_metadata(metadata);
+                    }
+                    Arc::new(with_field_comment(field, comment))
                 })
                 .collect::<datafusion::arrow::datatypes::Fields>();
             table.schema_ddl = schema_fields_to_ddl(&fields)?;
@@ -14226,7 +14335,7 @@ impl ConnectSession {
                 Some(proto::relation::RelType::Deduplicate(deduplicate)) => {
                     if deduplicate.within_watermark.unwrap_or(false) {
                         return Err(ConnectError::UnsupportedPlan(
-                            "dropDuplicatesWithinWatermark is not supported with batch DataFrames/DataSets;"
+                            "[_LEGACY_ERROR_TEMP_3102] dropDuplicatesWithinWatermark is not supported with batch DataFrames/DataSets;"
                                 .into(),
                         ));
                     }
@@ -18719,7 +18828,15 @@ fn parse_managed_create_table(sql: &str) -> Option<Result<ManagedCreateTable, St
     let mut columns: Vec<(String, String)> = create
         .columns
         .iter()
-        .map(|column| (column.name.value.clone(), column.data_type.to_string()))
+        .map(|column| {
+            let mut data_type = column.data_type.to_string();
+            for option in &column.options {
+                if let datafusion::sql::sqlparser::ast::ColumnOption::Collation(name) = &option.option {
+                    data_type.push_str(&format!(" COLLATE {name}"));
+                }
+            }
+            (column.name.value.clone(), data_type)
+        })
         .collect();
     let mut partition_by = Vec::new();
     for part in partition_clause.iter().flat_map(|clause| clause.split(',')) {
@@ -18841,6 +18958,8 @@ struct TempViewSql {
 
 enum SetSql {
     List,
+    /// `SET -v`: every public SQL config with its meaning and version.
+    Verbose,
     Get(String),
     Set(String, String),
     Reset(Vec<String>),
@@ -18865,11 +18984,14 @@ fn parse_set_sql(sql: &str) -> Option<SetSql> {
     }
     // `SET TIME ZONE`, `SET VARIABLE`, `SET CATALOG` are other statements.
     let first = rest.split_whitespace().next().unwrap_or("");
-    if ["TIME", "VAR", "VARIABLE", "CATALOG", "-v"]
+    if ["TIME", "VAR", "VARIABLE", "CATALOG"]
         .iter()
         .any(|word| first.eq_ignore_ascii_case(word))
     {
         return None;
+    }
+    if rest == "-v" {
+        return Some(SetSql::Verbose);
     }
     if rest.is_empty() {
         return Some(SetSql::List);
@@ -19596,6 +19718,9 @@ fn schema_fields_to_ddl(
                 quote_ddl_identifier(field.name()),
                 arrow_type_to_spark_ddl(field.data_type())?
             );
+            if let Some(collation) = field_collation(field) {
+                definition.push_str(&format!(" COLLATE {collation}"));
+            }
             if !field.is_nullable() {
                 definition.push_str(" NOT NULL");
             }
@@ -19827,7 +19952,28 @@ fn parse_spark_ddl_field_type(name: String, type_text: &str) -> Result<Field, Co
     } else {
         type_text[..type_text.len() - " NOT NULL".len()].trim()
     };
+    // `STRING COLLATE name`: the collation rides on the field.
+    let lower = type_text.to_ascii_lowercase();
+    if let Some(at) = lower.find(" collate ") {
+        let collation = type_text[at + " collate ".len()..].trim().trim_matches('`');
+        let canonical = engine_sql::canonical_collation(collation)
+            .ok_or_else(|| ConnectError::UnsupportedPlan(engine_sql::invalid_collation_name(collation)))?;
+        let field = Field::new(name, parse_spark_ddl_type(&type_text[..at])?, nullable);
+        if canonical == "UTF8_BINARY" {
+            return Ok(field);
+        }
+        let mut metadata = field.metadata().clone();
+        metadata.insert(COLLATION_METADATA_KEY.to_owned(), canonical.to_owned());
+        return Ok(field.with_metadata(metadata));
+    }
     Ok(Field::new(name, parse_spark_ddl_type(type_text)?, nullable))
+}
+
+/// Field metadata naming a string column's (non-binary) collation.
+pub(crate) const COLLATION_METADATA_KEY: &str = "__spark_rust.collation";
+
+pub(crate) fn field_collation(field: &Field) -> Option<&str> {
+    field.metadata().get(COLLATION_METADATA_KEY).map(String::as_str)
 }
 
 fn parse_ddl_identifier_and_rest(input: &str) -> Result<(String, &str), ConnectError> {

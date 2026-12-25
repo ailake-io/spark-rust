@@ -100,17 +100,17 @@ fn literal_true() -> proto::Expression {
 }
 
 #[tokio::test]
-async fn create_replace_and_create_or_replace_are_ctas_and_rtas() {
+async fn create_works_and_replace_is_refused_on_v1_session_tables() {
     let dir = TempDir::new();
     let session = ConnectSession::with_catalog(dir.0.join("wh"), None).unwrap();
+    let rtas = "[UNSUPPORTED_FEATURE.TABLE_OPERATION] The feature is not supported: Table `spark_catalog`.`default`.`t` does not support REPLACE TABLE AS SELECT.";
 
+    // Spark 4.3: the session catalog's file tables are V1, without RTAS,
+    // whether or not the table exists.
     let missing = run(&session, write_to("t", "SELECT 1 AS a", Mode::Replace))
         .await
         .unwrap_err();
-    assert!(
-        missing.contains("[TABLE_OR_VIEW_NOT_FOUND] The table or view `t` cannot be found."),
-        "{missing}"
-    );
+    assert!(missing.contains(rtas), "{missing}");
 
     run(
         &session,
@@ -132,31 +132,13 @@ async fn create_replace_and_create_or_replace_are_ctas_and_rtas() {
         "{duplicate}"
     );
 
-    run(&session, write_to("t", "SELECT 'x' AS b", Mode::Replace))
-        .await
-        .unwrap();
-    assert_eq!(rows(&session, "SELECT * FROM t").await, ["| b |", "| x |"]);
-
-    run(
-        &session,
-        write_to("t", "SELECT CAST(3 AS INT) AS c", Mode::CreateOrReplace),
-    )
-    .await
-    .unwrap();
-    run(
-        &session,
-        write_to("u", "SELECT CAST(4 AS INT) AS c", Mode::CreateOrReplace),
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        rows(
-            &session,
-            "SELECT * FROM t UNION ALL SELECT * FROM u ORDER BY c"
-        )
-        .await,
-        ["| c |", "| 3 |", "| 4 |"]
-    );
+    for mode in [Mode::Replace, Mode::CreateOrReplace] {
+        let refused = run(&session, write_to("t", "SELECT 'x' AS b", mode))
+            .await
+            .unwrap_err();
+        assert!(refused.contains(rtas), "{refused}");
+    }
+    assert_eq!(rows(&session, "SELECT * FROM t").await, ["| a |", "| 1 |"]);
 }
 
 #[tokio::test]
@@ -204,40 +186,19 @@ async fn append_and_overwrites_are_unsupported_on_v1_session_tables() {
     )
     .await
     .unwrap();
-    let prefix = "[UNSUPPORTED_FEATURE.TABLE_OPERATION] The feature is not supported: Table `spark_catalog`.`default`.`t` does not support";
-    let append = run(
-        &session,
-        write_to("t", "SELECT CAST(2 AS INT) AS a", Mode::Append),
-    )
-    .await
-    .unwrap_err();
-    assert!(
-        append.contains(&format!("{prefix} append in batch mode.")),
-        "{append}"
-    );
-    let dynamic = run(
-        &session,
-        write_to("t", "SELECT CAST(2 AS INT) AS a", Mode::OverwritePartitions),
-    )
-    .await
-    .unwrap_err();
-    assert!(
-        dynamic.contains(&format!("{prefix} dynamic overwrite in batch mode.")),
-        "{dynamic}"
-    );
+    let v1 = "Cannot write into v1 table: `spark_catalog`.`default`.`t`.";
     let mut truncate = write_to("t", "SELECT CAST(2 AS INT) AS a", Mode::Overwrite);
     truncate.overwrite_condition = Some(literal_true());
-    let truncate = run(&session, truncate).await.unwrap_err();
-    assert!(
-        truncate.contains(&format!("{prefix} truncate in batch mode.")),
-        "{truncate}"
-    );
     let mut filter = write_to("t", "SELECT CAST(2 AS INT) AS a", Mode::Overwrite);
     filter.overwrite_condition = Some(column("a"));
-    let filter = run(&session, filter).await.unwrap_err();
-    assert!(
-        filter.contains(&format!("{prefix} overwrite by filter in batch mode.")),
-        "{filter}"
-    );
+    for write in [
+        write_to("t", "SELECT CAST(2 AS INT) AS a", Mode::Append),
+        write_to("t", "SELECT CAST(2 AS INT) AS a", Mode::OverwritePartitions),
+        truncate,
+        filter,
+    ] {
+        let refused = run(&session, write).await.unwrap_err();
+        assert!(refused.contains(v1), "{refused}");
+    }
     assert_eq!(rows(&session, "SELECT * FROM t").await, ["| a |", "| 1 |"]);
 }

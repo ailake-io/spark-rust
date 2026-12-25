@@ -212,7 +212,8 @@ impl VisitorMut for Namer {
                     continue;
                 }
             }
-            let Some(name) = top_level_name(expr) else {
+            let marked = crate::spark_collation::mark_implicit_casts(expr);
+            let Some(name) = top_level_name(marked.as_ref().unwrap_or(expr)) else {
                 continue;
             };
             // Spark allows duplicate output names; DataFusion does not. A
@@ -450,6 +451,30 @@ pub(crate) fn spark_name(expr: &Expr) -> Option<String> {
             _ => parts.last()?.value.clone(),
         },
         Expr::Nested(inner) => spark_name(inner)?,
+        // `collate(a, UTF8_LCASE)`, the name as written.
+        Expr::Collate { expr, collation } => format!(
+            "collate({}, {})",
+            spark_name(expr)?,
+            collation.0.last()?.to_string().trim_matches('`')
+        ),
+        Expr::Function(function)
+            if function.name.to_string().trim_matches('`') == crate::spark_collation::IMPLICIT =>
+        {
+            let FunctionArguments::List(list) = &function.args else { return None };
+            let texts: Vec<String> = list
+                .args
+                .iter()
+                .filter_map(|a| match a {
+                    FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Value(v))) => match &v.value {
+                        Value::SingleQuotedString(s) => Some(s.clone()),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .collect();
+            let [value, collation] = texts.as_slice() else { return None };
+            format!("'{value}' collate {collation}")
+        }
         Expr::Value(value) => literal(&value.value)?,
         Expr::TypedString(typed) => {
             let text = match &typed.value.value {
@@ -1459,6 +1484,10 @@ fn frame_bound(bound: &WindowFrameBound) -> Option<String> {
 /// bare `DECIMAL` → `DECIMAL(10,0)`).
 fn spark_cast_type_name(data_type: &sqlparser::ast::DataType) -> String {
     use sqlparser::ast::{DataType, ExactNumberInfo};
+    if let Some(name) = crate::spark_collation::collated_cast(data_type) {
+        let shown = crate::spark_collation::canonical(&name).map_or(name, str::to_owned);
+        return format!("STRING COLLATE {shown}");
+    }
     match data_type {
         DataType::Int(_) | DataType::Integer(_) => "INT".into(),
         DataType::Decimal(info) | DataType::Numeric(info) | DataType::Dec(info) => match info {

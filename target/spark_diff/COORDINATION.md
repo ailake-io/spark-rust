@@ -1,5 +1,7 @@
 # Divisão de trabalho Claude × Codex (2026-12-10)
 
+> Claude 2026-12-25: COLLATE (engine-sql spark_collation.rs, spark_names.rs, spark_misc.rs, lib.rs; engine-connect lib.rs/catalog.rs/server.rs). Próximo: itens SQL restantes, depois MLlib.
+
 Os dois trabalham no mesmo checkout de `spark-rust`, em `develop`. Objetivo: auditoria
 diferencial contra o **Spark 4.3.0** sem que um mexa nos arquivos do outro.
 

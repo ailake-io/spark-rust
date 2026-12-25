@@ -126,6 +126,30 @@ mod spark_generator_aliases;
 mod spark_sort_by;
 mod spark_sql_functions;
 pub use spark_sql_functions::{SqlFunction, expand_sql_functions};
+pub use spark_collation::{canonical as canonical_collation, invalid_name as invalid_collation_name};
+
+/// Spark configs accepted with no engine effect, read back as set.
+const RETAINED_SPARK_CONFIGS: &[&str] = &[
+    "spark.sql.shuffle.partitions",
+    "spark.default.parallelism",
+    "spark.sql.adaptive.enabled",
+    "spark.sql.adaptive.coalescePartitions.enabled",
+    "spark.sql.adaptive.skewJoin.enabled",
+    "spark.sql.autoBroadcastJoinThreshold",
+    "spark.sql.files.maxPartitionBytes",
+    "spark.sql.adaptive.advisoryPartitionSizeInBytes",
+    "spark.sql.session.localRelationCacheThreshold",
+    "spark.sql.session.localRelationSizeLimit",
+    "spark.sql.session.localRelationChunkSizeRows",
+    "spark.sql.session.localRelationChunkSizeBytes",
+    "spark.sql.session.localRelationBatchOfChunksSizeBytes",
+    "spark.sql.execution.pandas.convertToArrowArraySafely",
+    "spark.sql.execution.pandas.inferPandasDictAsMap",
+    "spark.sql.pyspark.inferNestedDictAsStruct.enabled",
+    "spark.sql.pyspark.legacy.inferArrayTypeFromFirstElement.enabled",
+    "spark.sql.pyspark.legacy.inferMapTypeFromFirstPair.enabled",
+    "spark.sql.execution.arrow.useLargeVarTypes",
+];
 
 /// `sql` with its string literals at their final values (Spark's escapes
 /// applied), as every later parse of the engine reads them.
@@ -152,6 +176,7 @@ pub use spark_names::{
 };
 pub use spark_object_store::{SparkObjectStoreRegistry, is_object_store_path, spark_runtime_env};
 mod spark_clock_rewrite;
+mod spark_collation;
 mod spark_collation_rewrite;
 mod spark_complex_string;
 mod spark_constants;
@@ -11614,6 +11639,11 @@ pub fn user_error_message(error: &DataFusionError) -> String {
         );
     }
     if let Some(name) = between(&text, "Invalid function '", "'") {
+        if ["range", "collations", "sql_keywords", "python_worker_logs"].contains(&name.to_ascii_lowercase().as_str()) {
+            return format!(
+                "[NOT_A_SCALAR_FUNCTION] `{name}` appears as a scalar expression here, but the function was defined as a table function. Please update the query to move the function call into the FROM clause, or redefine `{name}` as a scalar function instead. SQLSTATE: 42887"
+            );
+        }
         return format!(
             "[UNRESOLVED_ROUTINE] Cannot resolve routine `{name}` on search path [`system`.`builtin`, `system`.`session`, `spark_catalog`.`default`]. SQLSTATE: 42883"
         );
@@ -18120,6 +18150,10 @@ pub struct NativeSession {
     escaped_string_literals: Arc<AtomicBool>,
     /// The session's SQL functions (`CREATE FUNCTION ... RETURN`).
     sql_functions: Arc<std::sync::RwLock<Vec<SqlFunction>>>,
+    /// Collated string columns per catalog table (lowercase bare name).
+    table_collations: Arc<std::sync::RwLock<std::collections::HashMap<String, Vec<(String, &'static str)>>>>,
+    /// Values set for configs in `RETAINED_SPARK_CONFIGS`.
+    retained_configs: Arc<std::sync::RwLock<std::collections::HashMap<String, String>>>,
     pivot_max_values: Arc<AtomicUsize>,
     /// `spark.sql.parquet.compression.codec` (Spark default snappy).
     parquet_compression_codec: Arc<std::sync::RwLock<String>>,
@@ -18967,9 +19001,15 @@ impl NativeSession {
         ));
         context.register_udf(ScalarUDF::new_from_impl(spark_misc::MonotonicId::new()));
         context.deregister_udf("collation");
+        // Spark's `range` is only a table function (NOT_A_SCALAR_FUNCTION).
+        context.deregister_udf("range");
         context.register_udf(ScalarUDF::new_from_impl(
             spark_misc::CollationFunction::new(),
         ));
+        for name in [spark_collation::KEY, spark_collation::FOLD] {
+            context.register_udf(ScalarUDF::new_from_impl(spark_collation::CollationFunction::new(name)));
+        }
+        context.register_udf(ScalarUDF::new_from_impl(spark_collation::CollationSubstringIndex::new()));
         for name in ["chr", "char"] {
             context.register_udf(ScalarUDF::new_from_impl(spark_misc::SparkChr::new(name)));
         }
@@ -19575,6 +19615,8 @@ impl NativeSession {
             time_type_enabled,
             escaped_string_literals: Default::default(),
             sql_functions: Default::default(),
+            table_collations: Default::default(),
+            retained_configs: Default::default(),
             pivot_max_values,
             parquet_compression_codec: Arc::new(std::sync::RwLock::new("snappy".into())),
             transpose_max_values,
@@ -19737,6 +19779,9 @@ impl NativeSession {
 
     /// Lê valores das configurações Spark com efeito implementado no executor.
     pub fn get_spark_config(&self, key: &str) -> Option<String> {
+        if let Some(value) = self.retained_configs.read().ok().and_then(|r| r.get(key).cloned()) {
+            return Some(value);
+        }
         let state_ref = self.context.state_ref();
         let state = state_ref.read();
         match key {
@@ -19864,6 +19909,17 @@ impl NativeSession {
 
     /// Atualiza configurações Spark que o executor nativo implementa.
     pub fn set_spark_config(&self, key: &str, value: &str) -> Result<()> {
+        self.set_spark_config_value(key, value)?;
+        // Knobs with no engine effect read back as set (`SET k=v`; `SET k`).
+        if RETAINED_SPARK_CONFIGS.contains(&key) {
+            if let Ok(mut retained) = self.retained_configs.write() {
+                retained.insert(key.to_owned(), value.trim().to_owned());
+            }
+        }
+        Ok(())
+    }
+
+    fn set_spark_config_value(&self, key: &str, value: &str) -> Result<()> {
         if key.eq_ignore_ascii_case("spark.sql.avro.datetimeRebaseModeInRead") {
             let mode = AvroDatetimeRebaseMode::parse(value)?;
             self.context.deregister_udf("from_avro");
@@ -21522,6 +21578,24 @@ impl NativeSession {
         self.context.table(table).await.map(NativeQuery)
     }
 
+    /// Sets the collated columns of the catalog tables (`table` to
+    /// `(column, collation)`); unknown collation names are skipped.
+    pub fn set_table_collations(&self, tables: std::collections::HashMap<String, Vec<(String, String)>>) {
+        let tables = tables
+            .into_iter()
+            .map(|(table, columns)| {
+                let columns = columns
+                    .into_iter()
+                    .filter_map(|(column, name)| Some((column.to_ascii_lowercase(), spark_collation::canonical(&name)?)))
+                    .collect();
+                (table.to_ascii_lowercase(), columns)
+            })
+            .collect();
+        if let Ok(mut current) = self.table_collations.write() {
+            *current = tables;
+        }
+    }
+
     /// Sets the SQL functions calls expand to.
     pub fn set_sql_functions(&self, functions: Vec<SqlFunction>) {
         if let Ok(mut current) = self.sql_functions.write() {
@@ -21737,6 +21811,9 @@ impl NativeSession {
         // the comment `--x`.
         let unary = spark_dialect::rewrite_unary_minus(query);
         let query = unary.as_deref().unwrap_or(query);
+        // `CAST(x AS STRING COLLATE c)`, which sqlparser does not read.
+        let collated_casts = spark_collation::mark_collated_casts(query);
+        let query = collated_casts.as_deref().unwrap_or(query);
         // SQL function calls expand on text whose literals are final.
         let functions = self.sql_functions.read().map(|f| f.clone()).unwrap_or_default();
         if !functions.is_empty() {
@@ -21803,9 +21880,29 @@ impl NativeSession {
         let exists = exists_lambda_rewrite::rewrite_exists_lambda(query);
         let query = exists.as_deref().unwrap_or(query);
         // Spark's output names, from the query as written.
-        let named =
-            spark_names::name_select_items_in_zone(query, self.session_time_zone().as_deref());
-        let query = named.as_deref().unwrap_or(query).to_string();
+        // Collated columns of the tables the query names.
+        // ponytail: by column name; a same-named column of another table in
+        // the query takes the collation too (resolve per relation if needed).
+        let columns: std::collections::HashMap<String, &'static str> = match self.table_collations.read() {
+            Ok(tables) if !tables.is_empty() => {
+                let lower = query.to_ascii_lowercase();
+                let words: std::collections::HashSet<&str> =
+                    lower.split(|c: char| !(c.is_alphanumeric() || c == '_')).collect();
+                tables
+                    .iter()
+                    .filter(|(table, _)| words.contains(table.as_str()))
+                    .flat_map(|(_, columns)| columns.iter().cloned())
+                    .collect()
+            }
+            _ => std::collections::HashMap::new(),
+        };
+        let zone = self.session_time_zone();
+        let rewritten = spark_collation::with_columns(columns, || {
+            let named = spark_names::name_select_items_in_zone(query, zone.as_deref());
+            let query = named.as_deref().unwrap_or(query).to_string();
+            spark_collation::rewrite_collations(&query).map(|rewritten| rewritten.unwrap_or(query))
+        });
+        let query = rewritten.map_err(DataFusionError::Plan)?;
         let query = like::rewrite_like_quantifiers(&query).unwrap_or(query);
         let query = empty_map_rewrite::rewrite_empty_map_calls(&query).unwrap_or(query);
         let query = spark_ast_rewrite::rewrite_spark_ast(&query).unwrap_or(query);
@@ -21874,8 +21971,20 @@ impl NativeSession {
                     names.extend(provider.schema().fields().iter().map(|f| f.name().clone()));
                 }
             }
+            // `collations()` names its columns in upper case.
+            if query.to_ascii_lowercase().contains("collations") {
+                names.extend(
+                    ["CATALOG", "SCHEMA", "NAME", "LANGUAGE", "COUNTRY", "ACCENT_SENSITIVITY", "CASE_SENSITIVITY", "PAD_ATTRIBUTE", "ICU_VERSION"]
+                        .map(str::to_owned),
+                );
+            }
+            // Names the query defines (`SELECT 1 AS \`Name\``) resolve the same way.
+            let parsed = query.contains(['`', '"']).then(|| parse_spark_sql(&query)).flatten();
+            if let Some(statements) = &parsed {
+                names.extend(case_idents::defined_names(statements));
+            }
             let mixed = names.iter().any(|name| *name != name.to_lowercase());
-            match parse_spark_sql(&query).filter(|_| mixed) {
+            match parsed.or_else(|| mixed.then(|| parse_spark_sql(&query)).flatten()).filter(|_| mixed) {
                 Some(mut statements) => {
                     if case_idents::fix_identifier_case(&mut statements, &names) {
                         statements
