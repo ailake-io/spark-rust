@@ -765,6 +765,7 @@ fn exception_override(class: &str, message: &str) -> Option<&'static [&'static s
                     | "PARTITION_BY_NOT_ALLOWED_WITH_INSERT_INTO"
                     | "PARTITIONS_NOT_FOUND"
                     | "SCHEMA_NOT_EMPTY"
+                    | "UNSUPPORTED_DATA_TYPE_FOR_DATASOURCE"
             )
         ) =>
         {
@@ -1297,6 +1298,12 @@ pub(crate) fn arrow_type_to_connect(data_type: &ArrowDataType) -> proto::DataTyp
             contains_null: field.is_nullable(),
             type_variation_reference: 0,
         })),
+        data_type if engine_sql::geo_type_info(data_type).is_some() => {
+            match engine_sql::geo_type_info(data_type).unwrap_or_default() {
+                (true, srid) => Kind::Geography(data_type::Geography { srid, type_variation_reference: 0 }),
+                (false, srid) => Kind::Geometry(data_type::Geometry { srid, type_variation_reference: 0 }),
+            }
+        }
         data_type if engine_sql::is_variant_type(data_type) => Kind::Variant(data_type::Variant {
             type_variation_reference: 0,
         }),

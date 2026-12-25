@@ -72,8 +72,20 @@ async fn srid_defaults_and_setsrid_match_spark() {
             format!("SELECT st_srid(st_setsrid(ST_GeogFromWKB({POINT}), 4326))"),
             "4326",
         ),
-        ("SELECT st_srid(CAST(NULL AS BINARY))".to_string(), ""),
-        (format!("SELECT hex(st_asbinary(CAST(NULL AS BINARY)))"), ""),
+        ("SELECT st_srid(st_geomfromwkb(NULL))".to_string(), ""),
+        ("SELECT hex(st_asbinary(st_geomfromwkb(NULL)))".to_string(), ""),
+        (format!("SELECT typeof(st_geomfromwkb({POINT}))"), "geometry(0)"),
+        (format!("SELECT typeof(st_geogfromwkb({POINT}))"), "geography(4326)"),
+        (format!("SELECT typeof(st_setsrid(st_geomfromwkb({POINT}), 4326))"), "geometry(4326)"),
+        (format!("SELECT typeof(st_geomfromwkb({POINT}, 3857))"), "geometry(3857)"),
+        (
+            format!("SELECT typeof(array(st_geomfromwkb({POINT}), st_geomfromwkb({POINT}, 4326)))"),
+            "array<geometry(any)>",
+        ),
+        (
+            format!("SELECT st_srid(array(st_geomfromwkb({POINT}), st_geomfromwkb({POINT}, 4326))[1])"),
+            "4326",
+        ),
     ];
     for (sql, expected) in cases {
         assert_eq!(value(&sql).await, expected, "{sql}");

@@ -57,8 +57,17 @@ impl ScalarUDFImpl for SparkArrayFunction {
         ))
     }
 
-    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+    fn invoke_with_args(&self, mut args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         let declared = args.return_field.data_type().clone();
+        // GEOMETRY(0) and GEOMETRY(4326) differ only in field metadata, so
+        // DataFusion drops the cast to GEOMETRY(ANY): retag them here.
+        if let DataType::List(element) = &declared {
+            if crate::spark_geo::geo_type_info(element.data_type()).is_some() {
+                for arg in &mut args.args {
+                    *arg = crate::spark_nullability::conform(arg.clone(), element.data_type())?;
+                }
+            }
+        }
         crate::spark_nullability::conform(self.inner.invoke_with_args(args)?, &declared)
     }
 

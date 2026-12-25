@@ -296,6 +296,8 @@ fn restore_bround_scale_literal(expression: &mut Expr, changed: &mut bool) {
         "stack" => &[0],
         "uniform" => &[2],
         "current_time" | "localtime" => &[0],
+        // The SRID fixes the GEOMETRY(srid) result type.
+        "st_geomfromwkb" | "st_geogfromwkb" | "st_setsrid" => &[1],
         _ => return,
     };
     let FunctionArguments::List(arguments) = &mut function.args else {

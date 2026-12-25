@@ -156,11 +156,8 @@ pub(super) async fn execute(
     session: &ConnectSession,
     plan: &proto::MapPartitions,
 ) -> Result<NativeQuery, ConnectError> {
-    if plan.is_barrier.unwrap_or(false) {
-        return Err(ConnectError::UnsupportedPlan(
-            "MapPartitions barrier execution is not supported by the local Rust scheduler".into(),
-        ));
-    }
+    // Barrier mode: every partition's worker already starts together
+    // (`run_workers_concurrently`), which is what a barrier stage needs.
     if plan.profile_id.is_some() {
         return Err(ConnectError::UnsupportedPlan(
             "MapPartitions ResourceProfile is not supported by the local Rust scheduler".into(),

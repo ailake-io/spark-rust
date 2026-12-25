@@ -203,7 +203,16 @@ impl VisitorMut for Namer {
                 continue;
             }
             if matches!(expr, Expr::CompoundIdentifier(_)) {
-                used.insert(expr.to_string().to_ascii_lowercase());
+                // Spark names `t.col` and `s.field` by the last part as
+                // typed; DataFusion names a struct field `s[field]`.
+                let Some(name) = spark_name(expr) else { continue };
+                let alias = if used.insert(name.to_ascii_lowercase()) {
+                    Ident::with_quote('`', name)
+                } else {
+                    duplicate_alias(&name, &mut used)
+                };
+                *item = SelectItem::ExprWithAlias { expr: expr.clone(), alias };
+                self.changed = true;
                 continue;
             }
             if let Expr::Function(function) = expr {
@@ -1316,6 +1325,8 @@ fn function_call(name: &str, mut args: Vec<String>, distinct: bool) -> Option<St
         ("locate" | "position", 2) => args.push("1".into()),
         ("substr" | "substring", 2) => args.push("2147483647".into()),
         ("regexp_instr", 2) => args.push("0".into()),
+        ("st_geomfromwkb", 1) => args.push("0".into()),
+        ("st_asbinary", 1) => args.push("NDR".into()),
         ("str_to_map", 1) => args.extend([",".into(), ":".into()]),
         ("str_to_map", 2) => args.push(":".into()),
         ("sentences", 1) => args.extend([String::new(), String::new()]),

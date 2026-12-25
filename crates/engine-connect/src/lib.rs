@@ -9985,6 +9985,37 @@ impl ConnectSession {
             ConnectError::UnsupportedPlan("WriteOperation has no input relation".into())
         })?;
         let query = self.plan_relation(input).await?;
+        // Only Parquet stores GEOMETRY/GEOGRAPHY.
+        if format != "parquet" && format != "delta" {
+            let geo = query.schema().fields().iter().find(|field| {
+                // Text takes STRING columns only: the first other one fails.
+                if format == "text" {
+                    !matches!(
+                        field.data_type(),
+                        ArrowDataType::Utf8 | ArrowDataType::LargeUtf8 | ArrowDataType::Utf8View
+                    )
+                } else {
+                    engine_sql::geo_type_info(field.data_type()).is_some()
+                }
+            });
+            let geo = geo.filter(|_| {
+                format != "text"
+                    || query.schema().fields().iter().any(|field| {
+                        engine_sql::geo_type_info(field.data_type()).is_some()
+                    })
+            });
+            if let Some(field) = geo {
+                let name = match format.as_str() {
+                    "text" => "Text".to_owned(),
+                    other => other.to_ascii_uppercase(),
+                };
+                return Err(ConnectError::UnsupportedPlan(format!(
+                    "[UNSUPPORTED_DATA_TYPE_FOR_DATASOURCE] The {name} datasource doesn't support the column `{}` of the type \"{}\". SQLSTATE: 0A000",
+                    field.name(),
+                    spark_simple_string(field.data_type()).unwrap_or_default().to_ascii_uppercase()
+                )));
+            }
+        }
         if format == "xml" {
             if remote {
                 return Err(ConnectError::UnsupportedPlan(
@@ -19819,6 +19850,9 @@ fn arrow_type_to_spark_ddl(data_type: &ArrowDataType) -> Result<String, ConnectE
         DataType::FixedSizeList(field, _) => {
             format!("array<{}>", arrow_type_to_spark_ddl(field.data_type())?)
         }
+        data_type if engine_sql::geo_type_info(data_type).is_some() => {
+            engine_sql::geo_type_name(data_type).unwrap_or_default()
+        }
         DataType::Struct(fields) => format!("struct<{}>", schema_fields_to_ddl(fields)?),
         DataType::Map(entries, _) => match entries.data_type() {
             DataType::Struct(fields) if fields.len() == 2 => format!(
@@ -20094,6 +20128,9 @@ fn parse_spark_ddl_type(type_text: &str) -> Result<ArrowDataType, ConnectError> 
     }
     if lower == "decimal" || lower == "numeric" {
         return Ok(ArrowDataType::Decimal128(10, 0));
+    }
+    if let Some(geo) = engine_sql::parse_geo_type_name(&lower) {
+        return Ok(geo);
     }
     // Bare struct field list form sent by Connect clients for UDTF
     // return types: `a: int, b: string` (no `struct<...>` wrapper).
@@ -20857,7 +20894,9 @@ fn connect_data_type(data_type: &proto::DataType) -> Result<ArrowDataType, Conne
             }
         }
         Some(Kind::Variant(_)) => Ok(engine_sql::variant_type()),
-        Some(Kind::Geometry(_) | Kind::Geography(_)) | None => Err(ConnectError::UnsupportedPlan(
+        Some(Kind::Geometry(geometry)) => Ok(engine_sql::geo_type(false, geometry.srid)),
+        Some(Kind::Geography(geography)) => Ok(engine_sql::geo_type(true, geography.srid)),
+        None => Err(ConnectError::UnsupportedPlan(
             "this Spark Connect data type has no native Arrow mapping yet".into(),
         )),
     }
@@ -23385,6 +23424,9 @@ fn spark_type_name_for_tree(data_type: &ArrowDataType) -> Result<String, Connect
         | DataType::ListView(_)
         | DataType::FixedSizeList(_, _) => "array".into(),
         DataType::Map(_, _) => "map".into(),
+        data_type if engine_sql::geo_type_info(data_type).is_some() => {
+            engine_sql::geo_type_name(data_type).unwrap_or_default()
+        }
         DataType::Struct(_) => "struct".into(),
         DataType::Time32(_) | DataType::Time64(_) => "time(6)".into(),
         other => arrow_type_to_spark_ddl(other)?,
@@ -23416,6 +23458,9 @@ fn spark_literal_names(expression: Expr) -> Result<Expr, datafusion::error::Data
 fn spark_simple_string(data_type: &ArrowDataType) -> Result<String, ConnectError> {
     use ArrowDataType as DataType;
     Ok(match data_type {
+        data_type if engine_sql::geo_type_info(data_type).is_some() => {
+            engine_sql::geo_type_name(data_type).unwrap_or_default()
+        }
         DataType::Struct(fields) => catalog_string(fields)?,
         DataType::List(field)
         | DataType::LargeList(field)

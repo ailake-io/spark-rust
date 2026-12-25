@@ -30,7 +30,7 @@ Fechados nesta rodada (sonda igual ao Spark, salvo a nota):
 - SQL scripting: `BEGIN ... END` com `DECLARE` local (sombra a variável de sessão e some no fim), `SET`, `IF/ELSEIF/ELSE`, `CASE` simples e de busca, `WHILE`, `REPEAT ... UNTIL`, `LOOP`, `FOR [r AS] query`, rótulos com `LEAVE`/`ITERATE`, `DECLARE EXIT HANDLER FOR SQLEXCEPTION | NOT FOUND | SQLSTATE '...' | CONDIÇÃO`; resultado = última consulta executada; erros `CONTINUE_EXCEPTION_HANDLER`, `INVALID_VARIABLE_DECLARATION.ONLY_AT_BEGINNING`, `INVALID_LABEL_USAGE.DOES_NOT_EXIST`, `INVALID_BOOLEAN_STATEMENT`, `SIGNAL` e `SET VAR` como erro de sintaxe (como o 4.3); posições dos erros relativas ao script. Nota: um erro de sintaxe num comando interno aparece quando ele roda (o Spark recusa o script antes de rodar); contexto `== SQL ==` de linha longa sem a janela `...`.
 - `COLLATE` / collations: `expr COLLATE c`, `collate(expr, c)`, `CAST(x AS STRING COLLATE c)` e colunas `STRING COLLATE c` em `CREATE TABLE` (DESCRIBE, SHOW CREATE TABLE, filtros); comparação, `IN`, `BETWEEN`, `LIKE/ILIKE`, `ORDER BY`, `GROUP BY`/`DISTINCT`, `min/max`, `count(DISTINCT)` e funções de texto (`contains`, `startswith`, `instr`, `locate`, `replace`, `split`, `substring_index`, `translate`, `array_contains`...) sob UTF8_LCASE, UNICODE, locais ICU com `_CI/_AI/_RTRIM`; nomes de saída do Spark (`'A' collate UTF8_LCASE`); `typeof`/`collation()`; `COLLATION_INVALID_NAME` com as sugestões do Spark e `COLLATION_MISMATCH.EXPLICIT/IMPLICIT`; `collations()` com colunas em maiúsculas. Notas: a chave UNICODE/locale é aproximada (minúscula + sem acento + desempate por caixa), não a ordenação ICU completa; `collate()` sobre não-string não dá `DATATYPE_MISMATCH`; a colação de coluna é resolvida pelo nome da coluna nas tabelas citadas.
 - `TRANSFORM ... ROW FORMAT DELIMITED` na entrada e na saída: `FIELDS TERMINATED BY` (saída dividida como `String.split` do Java, regex), `NULL DEFINED AS`, `LINES TERMINATED BY '\n'`, padrão `\u0001` no lado sem formato, valores complexos em JSON (`[1,2]`, `{"k":1}`), saída tipada com NULL quando não converte; `ROW FORMAT SERDE` dá `UNSUPPORTED_FEATURE.TRANSFORM_NON_HIVE` e outro `LINES` dá `INVALID_SQL_SYNTAX.UNSUPPORTED_ROW_FORMAT_LINES_TERMINATED_BY`.
-- Nomes com caixa definidos na própria consulta (``SELECT name FROM (SELECT 1 AS `Name`)``, ``AS t(`X`)``) e colunas de `collations()` resolvem sem caixa; coluna qualificada (`t.NAME`) sai com o nome digitado. Nota: campo de struct (`s.b` para o campo `B`) ainda exige a caixa exata.
+- Nomes com caixa definidos na própria consulta (``SELECT name FROM (SELECT 1 AS `Name`)``, ``AS t(`X`)``) e colunas de `collations()` resolvem sem caixa; coluna qualificada (`t.NAME`) sai com o nome digitado. Campo de struct resolve sem caixa (`s.b` acha `B`; `FIELD_NOT_FOUND`/`AMBIGUOUS_REFERENCE_TO_FIELDS` com posição, como no Spark).
 - `SET -v`: as 345 confs públicas do Spark 4.3.0 (chave, valor atual, descrição, versão), com o valor definido na sessão; `SET k=v` de confs sem efeito no motor (`spark.sql.shuffle.partitions`, `autoBroadcastJoinThreshold`, ...) agora é lido de volta por `SET k`/`conf.get`.
 
 Ainda abertos:
@@ -50,10 +50,10 @@ Ainda abertos:
 
 ## DataFrame / Connect
 
-- `mapInPandas(..., barrier=True)` (e `mapInArrow`): recusado ("barrier execution is not supported by the local Rust scheduler").
+- Corrigido: `mapInPandas`/`mapInArrow` com `barrier=True` (os workers das partições já sobem juntos).
 - Corrigidos: `groupBy().cogroup().applyInPandas` e `mapInPandas` com pandas 3 (colunas `str` em pyarrow: lote montado por `combine_chunks`); `spark.sql("... {d}", d=df)`.
-- Tipo `GEOMETRY`: `st_geomfromwkb` devolve BINARY; Spark devolve `GeometryType(0)`.
-- Escrita Avro (`format("avro").save`) e tabela `iceberg` por `writeTo`: recusadas pelo escritor nativo.
+- Corrigido: tipos `GEOMETRY(srid)`/`GEOGRAPHY(srid)` (struct `srid`/`wkb` com metadado, como o PySpark lê): `st_*`, `typeof`, schema Connect, DDL `GEOMETRY(4326)`, `CAST`, `geometry(any)` em UNION/array, erros de `=`/ORDER/CAST, parquet e tabelas; JSON/CSV/ORC/XML/text recusam como no Spark.
+- Escrita Avro e `writeTo(...).using("iceberg")`: o Spark 4.3.0 sem pacote externo também falha (`AVRO_DATA_SOURCE_NOT_ENABLED`, `DATA_SOURCE_NOT_FOUND`); não é divergência.
 - `explain` (todos os modos): texto do plano do DataFusion, não do Catalyst.
 
 Igual ao Spark nesta rodada: describe/summary, stat (`corr`, `cov`, `crosstab`, `freqItems`, `approxQuantile`, `sampleBy`), na, pivot, cube/rollup, janelas, `repartitionByRange`, `randomSplit`, set ops, `withColumns*`, `withMetadata`, `colRegex`, cache/persist, `tail`/`offset`, catálogo, UDF/pandas UDF/UDTF Python, `applyInPandas`/`applyInArrow`/`mapInArrow`, `lateralJoin`, `tvf`, bucketBy/insertInto, text/xml/orc, argumentos de `sql()` nomeados e posicionais, VARIANT, intervalos, CHAR/VARCHAR.
@@ -64,9 +64,9 @@ Rodada de 2026-12-25 (commits 1f2fcf0 e 8f2ccb2): 54 de 63 casos iguais ao Spark
 
 Corrigido nesta rodada: GLR, Isotonic, AFT, árvores (`trees`), OneVsRest (`aggregate` com tipo comparado estruturalmente), fetch de relação ML (Word2Vec, ALS, PIC, PrefixSpan, FPGrowth, `Correlation`, `ChiSquareTest`, `KolmogorovSmirnovTest` com p-valor da commons-math), atributos de summary (`r2`, `areaUnderROC`, `areaUnderPR`), `Summarizer` (`aggregate_metrics`; `numNonzeros` falha como no Spark 4.3), `Imputer`, `RFormula`, `TargetEncoder`, `FPGrowth`, helpers `______ML_CONNECT_HELPER______` (StopWords, `handleOverwrite`, `countVectorizerModelFromVocabulary`), `PipelineModel.load`, colunas vetor/matriz devolvidas como `DenseVector`/`DenseMatrix` (schema com VectorUDT/MatrixUDT).
 
-Em andamento: `ChiSqSelector`, `UnivariateFeatureSelector`, `VarianceThresholdSelector`, `RobustScaler`, `VectorIndexer`, `BucketedRandomProjectionLSH`, `MinHashLSH`, `SQLTransformer`, `Interaction`, `FeatureHasher`.
+Depois (commits 5e88443 a 4876b1c): `ChiSqSelector`, `UnivariateFeatureSelector`, `VarianceThresholdSelector`, `RobustScaler`, `VectorIndexer`, `BucketedRandomProjectionLSH`, `MinHashLSH`, `SQLTransformer`, `Interaction`, `FeatureHasher`, `StringIndexer` multi-coluna, `fromLabels`, save/load de `FPGrowthModel` e regras como no Spark, relações de summary (`roc`, `pr`, `predictions`, by-threshold, `residuals`, `cluster`), `evaluate`, estatísticas da regressão linear (`pValues`, `tValues`, erros-padrão). Sonda de 65 casos: 63 iguais (resto: último bit de float).
 
-Ainda aberto: save de `FPGrowthModel`; relações de summary (`roc`, `pr`); `stringIndexerModelFromLabels`.
+Ainda aberto: `objectiveHistory`/`totalIterations` e coeficientes com `maxIter` baixo (o Spark usa LBFGS do Breeze com padronização); `clusterSizes`/`numIter` do KMeans com seed (inicialização k-means|| depende das partições do Spark).
 
 ## Streaming
 

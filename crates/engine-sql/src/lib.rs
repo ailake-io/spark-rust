@@ -9868,6 +9868,7 @@ pub use datafusion::functions_aggregate::expr_fn as aggregate_functions;
 pub use datafusion::functions_window::expr_fn as window_functions;
 pub use datafusion::prelude::{col, lit};
 pub use spark_variant::{is_variant_type, variant_type};
+pub use spark_geo::{geo_type, geo_type_info, geo_type_name, parse_geo_type_name};
 
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct CountIfFunction {
@@ -12579,7 +12580,85 @@ struct SparkMapFunction {
 #[derive(Debug)]
 struct SparkMapPlanner;
 
+/// Planner result that fails while the plan is built: DataFusion skips a
+/// planner's `Err`, so struct field errors travel inside the expression.
+fn field_error(message: String) -> datafusion::logical_expr::planner::PlannerResult<Vec<Expr>> {
+    datafusion::logical_expr::planner::PlannerResult::Planned(
+        ScalarUDF::new_from_impl(PlanningError {
+            message,
+            signature: Signature::nullary(Volatility::Immutable),
+        })
+        .call(vec![]),
+    )
+}
+
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct PlanningError {
+    message: String,
+    signature: Signature,
+}
+
+impl ScalarUDFImpl for PlanningError {
+    fn name(&self) -> &str {
+        "spark_planning_error"
+    }
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+    fn return_type(&self, _: &[datafusion::arrow::datatypes::DataType]) -> Result<datafusion::arrow::datatypes::DataType> {
+        Err(DataFusionError::Plan(self.message.clone()))
+    }
+    fn invoke_with_args(&self, _: datafusion::logical_expr::ScalarFunctionArgs) -> Result<datafusion::logical_expr::ColumnarValue> {
+        Err(DataFusionError::Plan(self.message.clone()))
+    }
+}
+
 impl datafusion::logical_expr::planner::ExprPlanner for SparkMapPlanner {
+    /// `s.b` on a struct field named `B`: Spark resolves struct fields
+    /// without case (spark.sql.caseSensitive=false) when the match is unique.
+    fn plan_compound_identifier(
+        &self,
+        field: &datafusion::arrow::datatypes::Field,
+        qualifier: Option<&datafusion::common::TableReference>,
+        nested_names: &[String],
+    ) -> Result<datafusion::logical_expr::planner::PlannerResult<Vec<Expr>>> {
+        use datafusion::arrow::datatypes::DataType;
+        let mut expr = Expr::Column(datafusion::common::Column::from((qualifier, field)));
+        let mut current = Some(field.data_type().clone());
+        for name in nested_names {
+            let mut resolved = name.clone();
+            current = match current.take() {
+                Some(DataType::Struct(fields)) => {
+                    let matches: Vec<_> =
+                        fields.iter().filter(|f| f.name().eq_ignore_ascii_case(name)).collect();
+                    match matches.as_slice() {
+                        [only] => {
+                            resolved = only.name().clone();
+                            Some(only.data_type().clone())
+                        }
+                        [] => {
+                            let names: Vec<String> =
+                                fields.iter().map(|f| format!("`{}`", f.name())).collect();
+                            return Ok(field_error(format!(
+                                "[FIELD_NOT_FOUND] No such struct field `{name}` in {}. SQLSTATE: 42704",
+                                names.join(", ")
+                            )));
+                        }
+                        many => {
+                            return Ok(field_error(format!(
+                                "[AMBIGUOUS_REFERENCE_TO_FIELDS] Ambiguous reference to the field `{name}`. It appears {} times in the schema. SQLSTATE: 42000",
+                                many.len()
+                            )));
+                        }
+                    }
+                }
+                _ => None,
+            };
+            expr = datafusion::functions::core::get_field().call(vec![expr, lit(resolved)]);
+        }
+        Ok(datafusion::logical_expr::planner::PlannerResult::Planned(expr))
+    }
+
     fn plan_make_map(
         &self,
         args: Vec<Expr>,
@@ -16786,6 +16865,9 @@ pub(crate) fn spark_ddl_type_name(data_type: &datafusion::arrow::datatypes::Data
             }
         },
         data_type if spark_variant::is_variant_type(data_type) => "variant".to_string(),
+        data_type if spark_geo::geo_type_info(data_type).is_some() => {
+            spark_geo::geo_type_name(data_type).unwrap_or_default()
+        }
         DataType::Struct(fields) => {
             let fields = fields
                 .iter()
@@ -18495,6 +18577,7 @@ impl NativeSession {
                 .with_default_features()
                 .with_spark_features()
                 .with_spark_map_planner()
+                .with_type_planner(Arc::new(spark_geo::SparkGeoTypePlanner))
                 // Regras base do DataFusion, com a promoção DECIMAL/DOUBLE do
                 // Spark antes do `TypeCoercion`.
                 .with_analyzer_rules(vec![

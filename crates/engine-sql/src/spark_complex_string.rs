@@ -80,7 +80,11 @@ impl AnalyzerRule for SparkComplexStringRule {
                         DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
                     ) || !inner
                         .get_type(&schema)
-                        .is_ok_and(|t| is_complex(&t) || is_binary(&t) || t.is_floating())
+                        .is_ok_and(|t| {
+                            (is_complex(&t) && crate::spark_geo::geo_type_info(&t).is_none())
+                                || is_binary(&t)
+                                || t.is_floating()
+                        })
                     {
                         return Ok(Transformed::no(expr));
                     }

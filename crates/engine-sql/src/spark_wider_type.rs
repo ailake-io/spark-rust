@@ -70,6 +70,13 @@ fn tightest(a: &DataType, b: &DataType, ansi: bool) -> Option<DataType> {
     if a == b {
         return Some(a.clone());
     }
+    // GEOMETRY(0) with GEOMETRY(4326) is GEOMETRY(ANY).
+    if let (Some((x, _)), Some((y, _))) = (
+        crate::spark_geo::geo_type_info(a),
+        crate::spark_geo::geo_type_info(b),
+    ) {
+        return (x == y).then(|| crate::spark_geo::geo_type(x, -1));
+    }
     match (a, b) {
         (DataType::Null, other) | (other, DataType::Null) => Some(other.clone()),
         // One Spark type: keep the view (scans read views) or large form.
@@ -290,9 +297,11 @@ fn all_nullable(data_type: &DataType) -> DataType {
     }
 }
 
+/// A MAP, or a GEOMETRY/GEOGRAPHY: types Spark cannot order or compare.
 pub(crate) fn contains_map(data_type: &DataType) -> bool {
     match data_type {
         DataType::Map(..) => true,
+        _ if crate::spark_geo::geo_type_info(data_type).is_some() => true,
         DataType::List(field) | DataType::LargeList(field) | DataType::FixedSizeList(field, _) => {
             contains_map(field.data_type())
         }

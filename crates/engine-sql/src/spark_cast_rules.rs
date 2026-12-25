@@ -332,6 +332,17 @@ fn rewrite_cast(
         Expr::Cast(Cast { expr, .. }) => expr.as_ref(),
         other => other,
     };
+    if crate::spark_geo::geo_type_info(&source).is_some()
+        && crate::spark_geo::geo_type_info(&target).is_none()
+    {
+        return plan_err!(
+            "[DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION] Cannot resolve \"CAST({} AS {})\" due to data type mismatch: cannot cast \"{}\" to \"{}\". SQLSTATE: 42K09",
+            crate::spark_overflow::spark_text(&inner),
+            crate::spark_error_sql::type_sql(&target),
+            crate::spark_error_sql::type_sql(&source),
+            crate::spark_error_sql::type_sql(&target)
+        );
+    }
     if matches!(literal, Expr::Literal(value, _) if !value.is_null())
         && complex(&target)
         && !complex(&source)

@@ -11,10 +11,11 @@
 use std::sync::Arc;
 
 use datafusion::arrow::array::{
-    Array, ArrayRef, AsArray, BinaryBuilder, Int32Builder, StringArray,
+    Array, ArrayRef, AsArray, BinaryBuilder, Int32Array, Int32Builder, StringArray, StructArray,
 };
+use datafusion::arrow::buffer::NullBuffer;
 use datafusion::arrow::compute::cast;
-use datafusion::arrow::datatypes::DataType;
+use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Fields, Int32Type};
 use datafusion::common::{Result, ScalarValue, exec_err, plan_err};
 use datafusion::logical_expr::{
     ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
@@ -318,120 +319,223 @@ impl SparkGeoFunction {
         }
     }
 
-    fn from_wkb(&self, bytes: &[u8], srid_arg: Option<i32>) -> Result<Vec<u8>> {
-        let geometry = parse(bytes)?;
-        let srid = match srid_arg {
-            Some(value) => value as u32,
-            None => geometry.srid.unwrap_or_else(|| self.default_srid()),
-        };
-        Ok(encode(&geometry, geometry.little_endian, Some(srid)))
+    fn geography(&self) -> bool {
+        self.kind == GeoKind::GeogFromWkb
     }
 
-    fn encode_as_binary(&self, bytes: &[u8], format: Option<&str>) -> Result<Vec<u8>> {
-        let geometry = parse(bytes)?;
-        let little_endian = match format {
-            None => geometry.little_endian,
-            Some(format) if format.eq_ignore_ascii_case("NDR") => true,
-            Some(format) if format.eq_ignore_ascii_case("XDR") => false,
-            Some(format) => {
-                return exec_err!("unsupported WKB byte order '{format}', expected NDR or XDR");
+    fn invoke(&self, args: &[ColumnarValue], number_rows: usize, return_type: &DataType) -> Result<ColumnarValue> {
+        let scalar = args.iter().all(|a| matches!(a, ColumnarValue::Scalar(_)));
+        let first = args[0].to_array(number_rows)?;
+        let int_arg = |i: usize| -> Result<Option<Int32Array>> {
+            match args.get(i) {
+                Some(arg) => Ok(Some(cast(&arg.to_array(number_rows)?, &DataType::Int32)?.as_primitive::<Int32Type>().clone())),
+                None => Ok(None),
             }
         };
-        Ok(encode(&geometry, little_endian, None))
-    }
-
-    fn with_srid_value(&self, bytes: &[u8], srid: i32) -> Result<Vec<u8>> {
-        let geometry = parse(bytes)?;
-        Ok(encode(&geometry, geometry.little_endian, Some(srid as u32)))
-    }
-
-    fn invoke(&self, args: &[ColumnarValue], number_rows: usize) -> Result<ColumnarValue> {
-        let binary = cast(&args[0].to_array(number_rows)?, &DataType::Binary)?;
-        let binary = binary.as_binary::<i32>();
-        let srids = if matches!(self.kind, GeoKind::GeomFromWkb | GeoKind::GeogFromWkb) {
-            if args.len() == 2 {
-                let array = cast(&args[1].to_array(number_rows)?, &DataType::Int32)?;
-                Some(
-                    array
-                        .as_primitive::<datafusion::arrow::datatypes::Int32Type>()
-                        .clone(),
-                )
-            } else {
-                None
-            }
-        } else if self.kind == GeoKind::SetSrid {
-            let array = cast(&args[1].to_array(number_rows)?, &DataType::Int32)?;
-            Some(
-                array
-                    .as_primitive::<datafusion::arrow::datatypes::Int32Type>()
-                    .clone(),
-            )
-        } else {
-            None
-        };
-        let formats: Option<StringArray> = if self.kind == GeoKind::AsBinary && args.len() == 2 {
-            let array = cast(&args[1].to_array(number_rows)?, &DataType::Utf8)?;
-            Some(array.as_string::<i32>().clone())
-        } else {
-            None
-        };
-        let scalar = matches!(args[0], ColumnarValue::Scalar(_));
-        match self.kind {
-            GeoKind::Srid => {
-                let mut builder = Int32Builder::new();
+        let array: ArrayRef = match self.kind {
+            GeoKind::GeomFromWkb | GeoKind::GeogFromWkb => {
+                let binary = cast(&first, &DataType::Binary)?;
+                let binary = binary.as_binary::<i32>();
+                let srids = int_arg(1)?;
+                let default = if self.geography() { 4326 } else { 0 };
+                let (mut srid_out, mut wkb_out, mut nulls) = (Vec::new(), BinaryBuilder::new(), Vec::new());
                 for row in 0..binary.len() {
-                    if binary.is_null(row) {
-                        builder.append_null();
-                    } else {
-                        let srid = parse(binary.value(row))?.srid.unwrap_or(0);
-                        builder.append_value(srid as i32);
-                    }
-                }
-                let array: ArrayRef = Arc::new(builder.finish());
-                if scalar {
-                    ScalarValue::try_from_array(&array, 0).map(ColumnarValue::Scalar)
-                } else {
-                    Ok(ColumnarValue::Array(array))
-                }
-            }
-            _ => {
-                let mut builder = BinaryBuilder::new();
-                for row in 0..binary.len() {
-                    let null_second = match (&srids, &formats) {
-                        (Some(values), _) => values.is_null(row),
-                        (None, Some(values)) => values.is_null(row),
-                        _ => false,
-                    };
-                    if binary.is_null(row) || null_second {
-                        builder.append_null();
+                    let srid = srids.as_ref().map(|s| (!s.is_null(row)).then(|| s.value(row)));
+                    if binary.is_null(row) || srid == Some(None) {
+                        srid_out.push(0);
+                        wkb_out.append_value([]);
+                        nulls.push(false);
                         continue;
                     }
-                    let bytes = binary.value(row);
-                    let output = match self.kind {
-                        GeoKind::GeomFromWkb | GeoKind::GeogFromWkb => {
-                            let srid_arg = srids.as_ref().map(|values| values.value(row));
-                            self.from_wkb(bytes, srid_arg)?
-                        }
-                        GeoKind::AsBinary => {
-                            let format = formats.as_ref().map(|values| values.value(row));
-                            self.encode_as_binary(bytes, format)?
-                        }
-                        GeoKind::SetSrid => {
-                            let srid = srids.as_ref().unwrap().value(row);
-                            self.with_srid_value(bytes, srid)?
-                        }
-                        GeoKind::Srid => unreachable!(),
-                    };
-                    builder.append_value(output);
+                    let geometry = parse(binary.value(row))?;
+                    srid_out.push(srid.flatten().unwrap_or(default));
+                    wkb_out.append_value(encode(&geometry, geometry.little_endian, None));
+                    nulls.push(true);
                 }
-                let array: ArrayRef = Arc::new(builder.finish());
-                if scalar {
-                    ScalarValue::try_from_array(&array, 0).map(ColumnarValue::Scalar)
-                } else {
-                    Ok(ColumnarValue::Array(array))
+                geo_array(return_type, srid_out, wkb_out.finish(), nulls)?
+            }
+            GeoKind::AsBinary | GeoKind::Srid | GeoKind::SetSrid => {
+                let Some((geography, srids, wkbs, valid)) = geo_parts(&first) else {
+                    return exec_err!("{} expects a GEOMETRY or GEOGRAPHY argument", self.name());
+                };
+                match self.kind {
+                    GeoKind::Srid => {
+                        let mut builder = Int32Builder::new();
+                        for row in 0..wkbs.len() {
+                            if valid(row) { builder.append_value(srids.value(row)) } else { builder.append_null() }
+                        }
+                        Arc::new(builder.finish())
+                    }
+                    GeoKind::AsBinary => {
+                        let formats: Option<StringArray> = match args.get(1) {
+                            Some(arg) => Some(cast(&arg.to_array(number_rows)?, &DataType::Utf8)?.as_string::<i32>().clone()),
+                            None => None,
+                        };
+                        let mut builder = BinaryBuilder::new();
+                        for row in 0..wkbs.len() {
+                            if !valid(row) || formats.as_ref().is_some_and(|f| f.is_null(row)) {
+                                builder.append_null();
+                                continue;
+                            }
+                            let geometry = parse(wkbs.value(row))?;
+                            let little_endian = match formats.as_ref().map(|f| f.value(row)) {
+                                None => true,
+                                Some(format) if format.eq_ignore_ascii_case("NDR") => true,
+                                Some(format) if format.eq_ignore_ascii_case("XDR") => false,
+                                Some(format) => {
+                                    return exec_err!("unsupported WKB byte order '{format}', expected NDR or XDR");
+                                }
+                            };
+                            builder.append_value(encode(&geometry, little_endian, None));
+                        }
+                        Arc::new(builder.finish())
+                    }
+                    _ => {
+                        let new_srids = int_arg(1)?.expect("st_setsrid has two arguments");
+                        let (mut srid_out, mut wkb_out, mut nulls) = (Vec::new(), BinaryBuilder::new(), Vec::new());
+                        for row in 0..wkbs.len() {
+                            if !valid(row) || new_srids.is_null(row) {
+                                srid_out.push(0);
+                                wkb_out.append_value([]);
+                                nulls.push(false);
+                                continue;
+                            }
+                            let srid = new_srids.value(row);
+                            if geography && srid != 4326 {
+                                return Err(datafusion::common::DataFusionError::Execution(format!(
+                                    "[ST_INVALID_SRID_VALUE] Invalid or unsupported SRID (spatial reference identifier) value: {srid}. SQLSTATE: 22023"
+                                )));
+                            }
+                            srid_out.push(srid);
+                            wkb_out.append_value(wkbs.value(row));
+                            nulls.push(true);
+                        }
+                        geo_array(return_type, srid_out, wkb_out.finish(), nulls)?
+                    }
                 }
             }
+        };
+        if scalar {
+            ScalarValue::try_from_array(&array, 0).map(ColumnarValue::Scalar)
+        } else {
+            Ok(ColumnarValue::Array(array))
         }
+    }
+}
+
+/// Spark's GEOMETRY/GEOGRAPHY in Arrow, as PySpark reads it:
+/// `struct<srid int32, wkb binary>` with `{"geometry"|"geography": "true",
+/// "srid": "<type srid, -1 for ANY>"}` on the `wkb` field.
+pub fn geo_type(geography: bool, srid: i32) -> DataType {
+    let marker = if geography { "geography" } else { "geometry" };
+    let metadata = std::collections::HashMap::from([
+        (marker.to_string(), "true".to_string()),
+        ("srid".to_string(), srid.to_string()),
+    ]);
+    DataType::Struct(Fields::from(vec![
+        Field::new("srid", DataType::Int32, false),
+        Field::new("wkb", DataType::Binary, false).with_metadata(metadata),
+    ]))
+}
+
+/// `(geography, type srid)` of a GEOMETRY/GEOGRAPHY type; srid -1 = ANY.
+pub fn geo_type_info(data_type: &DataType) -> Option<(bool, i32)> {
+    let DataType::Struct(fields) = data_type else { return None };
+    if fields.len() != 2 || fields[0].name() != "srid" || fields[1].name() != "wkb" {
+        return None;
+    }
+    let metadata = fields[1].metadata();
+    let geography = if metadata.get("geometry").map(String::as_str) == Some("true") {
+        false
+    } else if metadata.get("geography").map(String::as_str) == Some("true") {
+        true
+    } else {
+        return None;
+    };
+    Some((geography, metadata.get("srid")?.parse().ok()?))
+}
+
+/// `geometry(4326)`, `GEOGRAPHY(ANY)`, bare `geometry` (SRID 0; 4326 for
+/// geography), as Spark's DDL writes them.
+pub fn parse_geo_type_name(text: &str) -> Option<DataType> {
+    let text = text.trim().to_ascii_lowercase();
+    let (geography, rest) = if let Some(rest) = text.strip_prefix("geography") {
+        (true, rest)
+    } else {
+        (false, text.strip_prefix("geometry")?)
+    };
+    let rest = rest.trim();
+    let srid = if rest.is_empty() {
+        if geography { 4326 } else { 0 }
+    } else {
+        let inner = rest.strip_prefix('(')?.strip_suffix(')')?.trim();
+        if inner == "any" { -1 } else { inner.parse().ok()? }
+    };
+    Some(geo_type(geography, srid))
+}
+
+/// SQL `GEOMETRY(4326)` / `GEOGRAPHY(ANY)` types.
+#[derive(Debug)]
+pub(crate) struct SparkGeoTypePlanner;
+
+impl datafusion::logical_expr::planner::TypePlanner for SparkGeoTypePlanner {
+    fn plan_type_field(&self, sql_type: &sqlparser::ast::DataType) -> Result<Option<FieldRef>> {
+        let sqlparser::ast::DataType::Custom(name, modifiers) = sql_type else {
+            return Ok(None);
+        };
+        let [sqlparser::ast::ObjectNamePart::Identifier(id)] = name.0.as_slice() else {
+            return Ok(None);
+        };
+        let text = match modifiers.as_slice() {
+            [] => id.value.clone(),
+            [srid] => format!("{}({srid})", id.value),
+            _ => return Ok(None),
+        };
+        Ok(parse_geo_type_name(&text).map(|data_type| Arc::new(Field::new("", data_type, true))))
+    }
+}
+
+/// Spark's type name: `geometry(0)`, `geography(4326)`, `geometry(any)`.
+pub fn geo_type_name(data_type: &DataType) -> Option<String> {
+    let (geography, srid) = geo_type_info(data_type)?;
+    let kind = if geography { "geography" } else { "geometry" };
+    Some(if srid < 0 { format!("{kind}(any)") } else { format!("{kind}({srid})") })
+}
+
+type GeoParts<'a> = (bool, Int32Array, datafusion::arrow::array::BinaryArray, Box<dyn Fn(usize) -> bool + 'a>);
+
+fn geo_parts(array: &ArrayRef) -> Option<GeoParts<'_>> {
+    let (geography, _) = geo_type_info(array.data_type())?;
+    let structs = array.as_struct();
+    let srids = structs.column(0).as_primitive::<Int32Type>().clone();
+    let wkbs = cast(structs.column(1), &DataType::Binary).ok()?.as_binary::<i32>().clone();
+    Some((geography, srids, wkbs, Box::new(move |row| structs.is_valid(row))))
+}
+
+fn geo_array(
+    return_type: &DataType,
+    srids: Vec<i32>,
+    wkbs: datafusion::arrow::array::BinaryArray,
+    valid: Vec<bool>,
+) -> Result<ArrayRef> {
+    let DataType::Struct(fields) = return_type.clone() else {
+        return exec_err!("geo function must return a GEOMETRY or GEOGRAPHY struct");
+    };
+    Ok(Arc::new(StructArray::try_new(
+        fields,
+        vec![Arc::new(Int32Array::from(srids)), Arc::new(wkbs)],
+        Some(NullBuffer::from(valid)),
+    )?))
+}
+
+/// Literal Int32 value of argument `i`, if it is one.
+fn literal_srid(args: &datafusion::logical_expr::ReturnFieldArgs, i: usize) -> Option<Option<i32>> {
+    match args.scalar_arguments.get(i)? {
+        Some(value) => Some(match value.cast_to(&DataType::Int32).ok()? {
+            ScalarValue::Int32(v) => v,
+            _ => None,
+        }),
+        None => None,
     }
 }
 
@@ -459,11 +563,20 @@ impl ScalarUDFImpl for SparkGeoFunction {
         if !expected {
             return plan_err!("{} expects a wrong number of arguments", self.name());
         }
-        let mut coerced = vec![DataType::Binary];
+        let mut coerced = match self.kind {
+            GeoKind::GeomFromWkb | GeoKind::GeogFromWkb => vec![DataType::Binary],
+            _ => {
+                // A non-geo input fails in return_field_from_args, with
+                // Spark's message (coercion errors get DataFusion's suffix).
+                vec![if arg_types[0] == DataType::Null { geo_type(false, 0) } else { arg_types[0].clone() }]
+            }
+        };
         match self.kind {
             GeoKind::GeomFromWkb | GeoKind::GeogFromWkb | GeoKind::SetSrid => {
-                if arg_types.len() == 2 {
-                    coerced.push(DataType::Int32);
+                // An integer SRID stays as is (a cast would hide the literal
+                // that fixes the result type's SRID); invoke casts it.
+                if let Some(srid) = arg_types.get(1) {
+                    coerced.push(if srid.is_integer() { srid.clone() } else { DataType::Int32 });
                 }
             }
             GeoKind::AsBinary => {
@@ -481,11 +594,53 @@ impl ScalarUDFImpl for SparkGeoFunction {
         // functions (see COORDINATION.md, 2026-12-11 variant note).
         Ok(match self.kind {
             GeoKind::Srid => DataType::Int32,
-            _ => DataType::Binary,
+            GeoKind::AsBinary => DataType::Binary,
+            GeoKind::GeogFromWkb => geo_type(true, 4326),
+            _ => geo_type(false, 0),
         })
     }
 
+    fn return_field_from_args(&self, args: datafusion::logical_expr::ReturnFieldArgs) -> Result<FieldRef> {
+        let input = args.arg_fields[0].data_type();
+        if !matches!(self.kind, GeoKind::GeomFromWkb | GeoKind::GeogFromWkb)
+            && geo_type_info(input).is_none()
+        {
+            // Names are placeholders: the SQL error rewriter puts the
+            // call's and argument's SQL text in.
+            let rest = if args.arg_fields.len() > 1 { ", _" } else { "" };
+            return plan_err!(
+                "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"{}(_{rest})\" due to data type mismatch: The first parameter requires the (\"GEOGRAPHY\" or \"GEOMETRY\") type, however \"_\" has the type \"{}\". SQLSTATE: 42K09",
+                self.name(),
+                crate::spark_error_sql::type_sql(input)
+            );
+        }
+        let data_type = match self.kind {
+            GeoKind::Srid => DataType::Int32,
+            GeoKind::AsBinary => DataType::Binary,
+            GeoKind::GeomFromWkb | GeoKind::GeogFromWkb => {
+                let default = if self.geography() { 4326 } else { 0 };
+                let srid = match literal_srid(&args, 1) {
+                    Some(Some(srid)) => srid,
+                    Some(None) => default,
+                    None if args.arg_fields.len() > 1 => -1,
+                    None => default,
+                };
+                geo_type(self.geography(), srid)
+            }
+            GeoKind::SetSrid => {
+                let geography = geo_type_info(args.arg_fields[0].data_type()).is_some_and(|(g, _)| g);
+                let srid = match literal_srid(&args, 1) {
+                    Some(Some(srid)) => srid,
+                    _ => -1,
+                };
+                geo_type(geography, srid)
+            }
+        };
+        let nullable = args.arg_fields.iter().any(|field| field.is_nullable());
+        Ok(Arc::new(Field::new(self.name(), data_type, nullable)))
+    }
+
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        self.invoke(&args.args, args.number_rows)
+        self.invoke(&args.args, args.number_rows, args.return_field.data_type())
     }
 }

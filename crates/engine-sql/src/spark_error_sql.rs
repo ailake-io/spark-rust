@@ -80,6 +80,7 @@ pub fn spark_sql_error(message: &str, sql: &str) -> Option<String> {
         filter_error,
         generator_error,
         extract_field_error,
+        struct_field_error,
         coalesce_types_error,
         not_error,
         if_error,
@@ -284,6 +285,9 @@ pub fn type_sql(data_type: &DataType) -> String {
             ),
             other => other.to_string(),
         },
+        data_type if crate::spark_geo::geo_type_info(data_type).is_some() => {
+            crate::spark_geo::geo_type_name(data_type).unwrap_or_default().to_uppercase()
+        }
         DataType::Struct(fields) => format!(
             "STRUCT<{}>",
             fields
@@ -921,6 +925,23 @@ fn number_format_error(message: &str, sql: &str, nodes: &Nodes) -> Option<String
 }
 
 fn cast_error(message: &str, sql: &str, nodes: &Nodes) -> Option<String> {
+    // Refused at planning (a GEOMETRY source): name and place the cast.
+    if let Some(at) = message.find("[DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION] Cannot resolve \"CAST(") {
+        let message = message[at..].lines().next()?;
+        if message.contains("; line ") {
+            return None;
+        }
+        let mut casts = nodes.exprs.iter().filter(|expr| matches!(expr, Expr::Cast { .. }));
+        let (Some(expr), None) = (casts.next(), casts.next()) else {
+            return None;
+        };
+        let named = between(message, "Cannot resolve \"", "\" due")?;
+        return Some(format!(
+            "{}{};",
+            message.replacen(named, &spark_name(expr)?, 1),
+            place(sql, start(sql, expr)?)
+        ));
+    }
     let rest = after(message, "Unsupported CAST from ")?;
     let (source, target) = rest.lines().next()?.split_once(" to ")?;
     let (source, target) = (arrow_type(source)?, arrow_type(target)?);
@@ -1056,6 +1077,32 @@ fn extract_field_error(message: &str, sql: &str, nodes: &Nodes) -> Option<String
             place(sql, at)
         ))
     })
+}
+
+/// Struct field errors from the field planner: Spark places them at the
+/// compound identifier (`s.z`) that names the field.
+fn struct_field_error(message: &str, sql: &str, _nodes: &Nodes) -> Option<String> {
+    let name = after(message, "[FIELD_NOT_FOUND] No such struct field `")
+        .or_else(|| after(message, "[AMBIGUOUS_REFERENCE_TO_FIELDS] Ambiguous reference to the field `"))?
+        .split('`')
+        .next()?;
+    if message.contains("; line ") {
+        return None;
+    }
+    let statements = crate::spark_names::parse_spark_sql(sql)?;
+    let mut found = None;
+    let _ = sqlparser::ast::visit_expressions(&statements, |expr| {
+        if let Expr::CompoundIdentifier(parts) = expr {
+            if parts.iter().skip(1).any(|part| part.value == name) {
+                found = parts.first().and_then(|first| offset(sql, first.span.start));
+                return ControlFlow::Break(());
+            }
+        }
+        ControlFlow::Continue(())
+    });
+    let at = found?;
+    let start = message.find('[').unwrap_or(0);
+    Some(format!("{}{}", message[start..].trim_end(), place(sql, at)))
 }
 
 /// `coalesce(d, array(1))`: inputs without a common type.
