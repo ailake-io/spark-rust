@@ -350,20 +350,29 @@ pub fn expand_sql_functions(
     let Some(mut statements) = crate::spark_names::parse_spark_sql(sql) else {
         return Ok(None);
     };
-    let mut any = false;
-    // Bodies may call other SQL functions.
-    for _ in 0..16 {
+    // Bodies may call other SQL functions; each round expands one level.
+    const MAX_DEPTH: usize = 16;
+    const MAX_EXPANDED_BYTES: usize = 4 * 1024 * 1024;
+    for depth in 0..=MAX_DEPTH {
         let mut expand = Expand { functions, zone, changed: false, error: None };
         let _ = VisitMut::visit(&mut statements, &mut expand);
         if let Some(error) = expand.error {
             return Err(error);
         }
         if !expand.changed {
-            break;
+            return Ok((depth > 0).then(|| statements.iter().map(ToString::to_string).collect::<Vec<_>>().join("; ")));
         }
-        any = true;
+        // Arguments are copied into each use: bound the text, not just the depth.
+        let size: usize = statements.iter().map(|s| s.to_string().len()).sum();
+        if size > MAX_EXPANDED_BYTES {
+            return Err(format!(
+                "[SQL_FUNCTION_EXPANSION_TOO_LARGE] SQL function calls expand to more than {MAX_EXPANDED_BYTES} bytes."
+            ));
+        }
     }
-    Ok(any.then(|| statements.iter().map(ToString::to_string).collect::<Vec<_>>().join("; ")))
+    Err(format!(
+        "[CYCLIC_FUNCTION_REFERENCE] Cyclic function reference detected: SQL function calls nest deeper than {MAX_DEPTH}. SQLSTATE: 42887"
+    ))
 }
 
 #[cfg(test)]
@@ -406,8 +415,11 @@ mod tests {
         assert!(out.contains("AS `g(5, 4)`"), "{out}");
         assert!(!out.contains(" f("), "{out}");
         let out = expand_sql_functions("SELECT * FROM t(3) x", &functions(), None).unwrap().unwrap();
-        assert!(out.contains("AS `x`(`i`)"), "{out}");
+        assert!(out.contains("AS `x` (`i`)"), "{out}");
         assert!(expand_sql_functions("SELECT f(1, 2)", &functions(), None).unwrap_err().contains("requires 1 parameters but the actual number is 2"));
         assert!(expand_sql_functions("SELECT h(1)", &functions(), None).unwrap().is_none());
+        let mut cyclic = functions();
+        cyclic[0].body = "f(x)".into();
+        assert!(expand_sql_functions("SELECT f(1)", &cyclic, None).unwrap_err().contains("CYCLIC_FUNCTION_REFERENCE"));
     }
 }

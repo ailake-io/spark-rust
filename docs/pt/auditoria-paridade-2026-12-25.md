@@ -26,13 +26,13 @@ Fechados nesta rodada (sonda igual ao Spark, salvo a nota):
 - `CREATE TABLE ... CLUSTER BY (cols)` (`clusteringColumns`, `# Clustering Information`, `PARTITIONED BY (cluster_by(...))`).
 - `ANALYZE TABLE ... COMPUTE STATISTICS [NOSCAN | FOR COLUMNS | FOR ALL COLUMNS]`: estatísticas de coluna no `DESCRIBE EXTENDED t col` iguais; `Statistics` no DESCRIBE da tabela (bytes dependem do escritor). Uma escrita apaga as estatísticas, como no Spark.
 - `SELECT TRANSFORM(...) USING 'script' [AS ...]` (formato de linha padrão; `ROW FORMAT` ainda não).
+- UDF/UDTF SQL: `CREATE [OR REPLACE] [TEMPORARY] FUNCTION f(params [DEFAULT ...]) RETURNS tipo | TABLE(...) RETURN ...`, chamada posicional/nomeada com nome de saída do Spark (`f(5, 4)`, `spark_catalog.default.f(1.5)`), `WRONG_NUM_ARGS`, `UNRECOGNIZED_PARAMETER_NAME`, `ROUTINE_ALREADY_EXISTS`, `NON_FOLDABLE_ARGUMENT` em `range(param)`, `DESCRIBE FUNCTION [EXTENDED]`, `SHOW USER FUNCTIONS`. Nota: corpo com chamada recursiva dá `CYCLIC_FUNCTION_REFERENCE` após 16 níveis.
+- SQL scripting: `BEGIN ... END` com `DECLARE` local (sombra a variável de sessão e some no fim), `SET`, `IF/ELSEIF/ELSE`, `CASE` simples e de busca, `WHILE`, `REPEAT ... UNTIL`, `LOOP`, `FOR [r AS] query`, rótulos com `LEAVE`/`ITERATE`, `DECLARE EXIT HANDLER FOR SQLEXCEPTION | NOT FOUND | SQLSTATE '...' | CONDIÇÃO`; resultado = última consulta executada; erros `CONTINUE_EXCEPTION_HANDLER`, `INVALID_VARIABLE_DECLARATION.ONLY_AT_BEGINNING`, `INVALID_LABEL_USAGE.DOES_NOT_EXIST`, `INVALID_BOOLEAN_STATEMENT`, `SIGNAL` e `SET VAR` como erro de sintaxe (como o 4.3); posições dos erros relativas ao script. Nota: um erro de sintaxe num comando interno aparece quando ele roda (o Spark recusa o script antes de rodar); contexto `== SQL ==` de linha longa sem a janela `...`.
 
 Ainda abertos:
 
 | Caso | spark-rust hoje |
 | --- | --- |
-| SQL scripting (`BEGIN ... DECLARE ... WHILE ... END`) | erro de sintaxe |
-| `CREATE [TEMPORARY] FUNCTION f(x INT) RETURNS INT RETURN ...` (UDF SQL escalar) e `RETURNS TABLE(...)` (UDTF SQL) | erro de sintaxe |
 | `COLLATE` / collations (`utf8_lcase`, `unicode_ci`, `collation()`) | nó AST não suportado |
 | `TRANSFORM ... ROW FORMAT DELIMITED` | erro de sintaxe |
 | `SET -v` e `SET` sem argumento | `SET -v` não existe; `SET` lista só 4 chaves (`conf.getAll` idem) |

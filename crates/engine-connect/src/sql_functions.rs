@@ -218,7 +218,7 @@ fn to_function(name: &str, display: &str, definition: &Value) -> Option<engine_s
             Some((
                 p.get(0)?.as_str()?.to_owned(),
                 p.get(1)?.as_str()?.to_owned(),
-                p.get(2).and_then(Value::as_str).map(str::to_owned),
+                p.get(2).and_then(Value::as_str).map(engine_sql::normalize_spark_literals),
             ))
         })
         .collect::<Option<Vec<_>>>()?;
@@ -233,7 +233,9 @@ fn to_function(name: &str, display: &str, definition: &Value) -> Option<engine_s
             .iter()
             .filter_map(|c| Some(c.get(0)?.as_str()?.to_owned()))
             .collect(),
-        body: definition.get("body")?.as_str()?.to_owned(),
+        // Body and defaults are kept as written (DESCRIBE shows them) and
+        // expanded with their literals final, as the query around them.
+        body: engine_sql::normalize_spark_literals(definition.get("body")?.as_str()?),
     })
 }
 

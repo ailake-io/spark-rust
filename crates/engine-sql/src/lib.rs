@@ -126,6 +126,12 @@ mod spark_generator_aliases;
 mod spark_sort_by;
 mod spark_sql_functions;
 pub use spark_sql_functions::{SqlFunction, expand_sql_functions};
+
+/// `sql` with its string literals at their final values (Spark's escapes
+/// applied), as every later parse of the engine reads them.
+pub fn normalize_spark_literals(sql: &str) -> String {
+    spark_string_literals::normalize_string_literals(sql).unwrap_or_else(|| sql.to_owned())
+}
 mod spark_rejected_syntax;
 pub use spark_rejected_syntax::spark_rejected_syntax;
 mod spark_variant_colon;
@@ -18112,6 +18118,8 @@ pub struct NativeSession {
     timestamp_type_ntz: Arc<AtomicBool>,
     time_type_enabled: Arc<AtomicBool>,
     escaped_string_literals: Arc<AtomicBool>,
+    /// The session's SQL functions (`CREATE FUNCTION ... RETURN`).
+    sql_functions: Arc<std::sync::RwLock<Vec<SqlFunction>>>,
     pivot_max_values: Arc<AtomicUsize>,
     /// `spark.sql.parquet.compression.codec` (Spark default snappy).
     parquet_compression_codec: Arc<std::sync::RwLock<String>>,
@@ -19566,6 +19574,7 @@ impl NativeSession {
             timestamp_type_ntz,
             time_type_enabled,
             escaped_string_literals: Default::default(),
+            sql_functions: Default::default(),
             pivot_max_values,
             parquet_compression_codec: Arc::new(std::sync::RwLock::new("snappy".into())),
             transpose_max_values,
@@ -21513,6 +21522,13 @@ impl NativeSession {
         self.context.table(table).await.map(NativeQuery)
     }
 
+    /// Sets the SQL functions calls expand to.
+    pub fn set_sql_functions(&self, functions: Vec<SqlFunction>) {
+        if let Ok(mut current) = self.sql_functions.write() {
+            *current = functions;
+        }
+    }
+
     pub async fn sql(&self, query: &str) -> Result<NativeQuery> {
         let verbatim = self
             .escaped_string_literals
@@ -21721,6 +21737,19 @@ impl NativeSession {
         // the comment `--x`.
         let unary = spark_dialect::rewrite_unary_minus(query);
         let query = unary.as_deref().unwrap_or(query);
+        // SQL function calls expand on text whose literals are final.
+        let functions = self.sql_functions.read().map(|f| f.clone()).unwrap_or_default();
+        if !functions.is_empty() {
+            let expanded = spark_sql_functions::expand_sql_functions(
+                query,
+                &functions,
+                self.session_time_zone().as_deref(),
+            )
+            .map_err(DataFusionError::Plan)?;
+            if let Some(expanded) = expanded {
+                return Box::pin(self.sql_normalized(&expanded)).await;
+            }
+        }
         // Mantém DDL, DML e comandos de sessão habilitados como no uso normal
         // do Spark SQL. O parser/executor DataFusion ainda limita quais
         // comandos Spark específicos estão implementados nativamente.

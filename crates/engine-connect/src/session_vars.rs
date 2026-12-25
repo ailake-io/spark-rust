@@ -127,6 +127,28 @@ impl ConnectSession {
         }
     }
 
+    /// Removes `name`, returning its value.
+    pub(crate) fn take_variable(&self, name: &str) -> Option<ScalarValue> {
+        let mut variables = self.session_variables.lock().ok()?;
+        let index = variables.iter().position(|(n, _)| n == name)?;
+        Some(variables.remove(index).1)
+    }
+
+    /// Sets `name` to `value`, or removes it for `None`.
+    pub(crate) fn restore_variable(&self, name: &str, value: Option<ScalarValue>) {
+        match value {
+            Some(value) => self.set_variable(name, value),
+            None => {
+                self.take_variable(name);
+            }
+        }
+    }
+
+    /// The first value of `select`'s single row.
+    pub(crate) async fn select_row_value(&self, select: &str) -> Result<Option<ScalarValue>, ConnectError> {
+        Ok(self.select_row(select).await?.and_then(|row| row.into_iter().next()))
+    }
+
     /// `query` with its session variable references replaced by values.
     // ponytail: a bare name is taken as the variable even where a column of
     // the same name exists (Spark prefers the column); resolve against the

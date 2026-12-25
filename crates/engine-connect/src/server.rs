@@ -3732,7 +3732,9 @@ fn parse_error_text(message: &str, sql: &str) -> Option<String> {
                 rest.trim_matches(|c: char| c.is_whitespace() || c == ';')
                     .is_empty()
             });
-            if last {
+            // A script's SET VAR keeps Spark's hint wherever it stands.
+            let script = sql.trim_start().get(..5).is_some_and(|w| w.eq_ignore_ascii_case("begin"));
+            if last || script {
                 message.to_owned()
             } else {
                 message.replacen(&format!(": extra input '{token}'"), "", 1)

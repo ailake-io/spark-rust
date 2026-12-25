@@ -21,6 +21,7 @@ mod sql_params;
 mod session_vars;
 mod sql_commands;
 mod sql_functions;
+mod sql_script;
 mod table_stats;
 mod ml_command;
 mod local_relation_cache;
@@ -4120,6 +4121,9 @@ impl ConnectSession {
         if self.restricted && !restricted_sql_ok(query) {
             return Err(restricted_error("this SQL statement"));
         }
+        if let Some(result) = Box::pin(self.run_sql_script(query)).await? {
+            return Ok(result);
+        }
         let rewritten = engine_sql::rewrite_identifier_clauses(query);
         let query = rewritten.as_deref().unwrap_or(query);
         if let Some(result) = Box::pin(self.run_session_variable_statement(query)).await? {
@@ -4129,14 +4133,7 @@ impl ConnectSession {
             self.create_sql_function(create)?;
             return Ok(self.sql.read_batches(Arc::new(Schema::empty()), vec![Vec::new()])?);
         }
-        let functions = self.sql_functions();
-        let expanded = if functions.is_empty() {
-            None
-        } else {
-            engine_sql::expand_sql_functions(query, &functions, self.sql.session_time_zone().as_deref())
-                .map_err(ConnectError::UnsupportedPlan)?
-        };
-        let query = expanded.as_deref().unwrap_or(query);
+        self.sql.set_sql_functions(self.sql_functions());
         if let Some(result) = Box::pin(self.run_sql_command(query)).await? {
             return Ok(result);
         }
