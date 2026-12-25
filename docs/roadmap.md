@@ -517,64 +517,31 @@ the full Java `Pattern` dialect still needs differential testing.
    coalescência, `collect` em ordem de partição e fatiamento `parallelize` com
    limites Spark `floor(i * N / P)` (comparados com Spark 4.3.0 em
    [rdd-collect-order-2026-12-22.md](pt/rdd-collect-order-2026-12-22.md)),
-   ações, cache/unpersist e `getStorageLevel` local
-   (`None`/`MEMORY_ONLY`), `localCheckpoint` como snapshot em memória do processo, `isCheckpointed` e
-   `getCheckpointFile` para estado local, ações `countApprox`,
-   `sumApprox` e `meanApprox` locais com `BoundedDouble`, timeout e intervalos
-   Poisson/t/normal aproximados em Rust, `reduceByKeyLocally`, agregações em
-   árvore, estatísticas, histogramas para primitivos inteiros e ponto flutuante
-   (`histogram` e `histogram_by_buckets`) e `countApproxDistinct` com
-   resumo HyperLogLog Rust (estimador e hash ainda pendentes de comparação com
-   HyperLogLogPlus do Spark), escrita local de texto e
-   `NativeSession::read_rdd` transforma partições RDD em DataFrame com encoder
-   Arrow explícito; `read_rdd_inferred` infere escalares e tuplas primitivas.
-   `sampleRatio` e inferência de objetos Python ainda faltam. `pipe(command)`
-   tem um processo por partição, env opcional e verificação de
-   código de saída configurável, usando linhas UTF-8 em stdin/stdout;
-   RDDs também têm IDs e nomes locais; `toDebugString` apresenta o ID, nome e
-   contagem de partições, mas ainda não mostra a cadeia completa de dependências;
-   faltam codecs/URIs Hadoop, scheduler distribuído
-   e shuffle Rust. `cleanShuffleDependencies` tem um no-op local documentado:
-   este executor não grava arquivos de shuffle, enquanto as closures da linhagem
-   precisam continuar disponíveis para recalcular partições. O inventário
-   separado da API PySpark `RDD` lista 106 métodos: 39 operações locais ainda
-   não tiveram semântica Spark verificada, 15 têm auditoria parcial pendente,
-   45 têm testes focados de subconjuntos e 7 dependem de runtime ausente ou ainda
-   não têm suporte nativo. Portanto, RDD local ainda
-   não fechou paridade completa com `pyspark.RDD`.
-   As ações `take_ordered_by` e `top_by` aceitam seletores de chave Rust,
-   ordenando registros sem exigir que o registro inteiro implemente `Ord`; o
-   heap local mantém apenas os `k` melhores candidatos. A variante segue a
-   semântica de chave ascendente/descendente da [API PySpark RDD 4.3.0](https://spark.apache.org/docs/4.3.0/api/python/reference/api/pyspark.RDD.html).
-   `saveAsSequenceFile` grava SequenceFile V6 sem compressão para Writable
+   ações, cache/unpersist e níveis locais `MEMORY_ONLY`/`DISK_ONLY`,
+   `localCheckpoint` lazy, `isCheckpointed` e checkpoints locais, ações
+   `countApprox`/`sumApprox`/`meanApprox`, `countApproxDistinct` com HLL Spark,
+   estatísticas, histogramas, `toDebugString` com linhagem, escrita local de
+   texto, SequenceFile/Pickle para subconjuntos tipados e `read_rdd` com encoder
+   Arrow explícito. O inventário atual lista 106 métodos: 102 com subconjuntos
+   locais testados e quatro APIs Hadoop genéricas sem runtime/suporte. Isso não
+   certifica paridade geral: retries, speculation, shuffle spill, scheduler e
+   execução distribuída continuam ausentes ou sem equivalência. Há um gap de
+   layout PySpark confirmado em `subtractByKey`; `None` e NaN não têm hash
+   portátil estável no CPython usado pelo Spark. `sampleRatio` e inferência de
+   objetos Python ainda faltam. `pipe(command)` usa um processo local por
+   partição; codecs/URIs Hadoop e `cleanShuffleDependencies` permanecem fora do
+   executor Rust local.
+   `saveAsSequenceFile` grava SequenceFile V6 sem compressão para `HadoopWritable`
    suportados no filesystem local; codecs Hadoop e outros filesystems seguem
-   pendentes. `coalesce_with_shuffle` também expõe a opção `shuffle` de RDD:
-   sem shuffle agrupa partições adjacentes; com shuffle redistribui em round-robin
-   e mantém a contagem solicitada, inclusive acima da contagem original. A
-   ordenação determinística local não reproduz a ordem dependente do scheduler
+   pendentes. `coalesce_with_shuffle` agrupa ou redistribui partições localmente.
+   A ordenação determinística local não reproduz a ordem dependente do scheduler
    Spark.
-   `count_approx` e `mean_approx` agora deixam de iniciar partições ainda
-   enfileiradas quando o prazo expira; uma partição que já começou não pode ser
-   interrompida com segurança no executor local. Estimativas parciais e
-   intervalos de confiança continuam pendentes de comparação diferencial.
    Auditoria de fonte de `sample`/`sampleByKey`/`sampleByKeyExact` contra Spark
    4.3.0 confirmou a estrutura de RNG, gap sampling, caminho Commons Math e as
-   passagens com waitlist do algoritmo exact; `sample` também foi ajustado para
-   aceitar a tolerância `1e-6` documentada nos samplers Spark. `sampleByKeyExact`
-   agora segue a validação Spark de frações não negativas e aceita frações acima
-   de um; sem reposição limita a seleção a todos os elementos disponíveis na
-   chave, e com reposição produz `ceil(contagem * fração)` cópias por chave.
-   Sem reposição, `sampleByKeyExact` usa um valor de `XORShiftRandom` por linha,
-   com seed `seed + partition`, e seleciona as menores prioridades dentro de
-   cada chave, reproduzindo o resultado pelo replay das prioridades locais. Com
-   reposição, `sampleByKeyExact` agora conta por chave, calcula PoissonBounds,
-   agrega aceitações e waitlists por partição, encontra o threshold por chave e
-   repete o fluxo para materializar as cópias. Uniformes usam XORShift separado;
-   distribuições Poisson do Commons Math são cacheadas por média e reseedadas
-   com a seed da partição, conforme `RandomDataGenerator` do Spark. O estado
-   local limita linhas, waitlist e cópias de saída a 5 milhões. As três APIs
-   seguem parciais até comparação runtime diferencial e execução distribuída.
-   Referências oficiais: [PairRDDFunctions.scala](https://github.com/apache/spark/blob/v4.3.0/core/src/main/scala/org/apache/spark/rdd/PairRDDFunctions.scala)
+   passagens com waitlist do algoritmo exact; os relatórios datados registram
+   os casos diferenciais concluídos. Execução distribuída, retries/speculation e
+   callbacks Python gerais continuam fora do executor local. Referências
+   oficiais: [PairRDDFunctions.scala](https://github.com/apache/spark/blob/v4.3.0/core/src/main/scala/org/apache/spark/rdd/PairRDDFunctions.scala)
    e [StratifiedSamplingUtils.scala](https://github.com/apache/spark/blob/v4.3.0/core/src/main/scala/org/apache/spark/util/random/StratifiedSamplingUtils.scala).
    `saveAsPickleFile` grava SequenceFile V6 com lotes de valores Pickle protocol
    3 e serialização de objetos Java compatível, tudo implementado em Rust; exige

@@ -4301,6 +4301,7 @@ where
     /// A API Rust tipada aceita um RDD adicional por chamada.
     pub fn group_with<W>(&self, other: &Rdd<(K, W)>) -> Rdd<(K, (Vec<V>, Vec<W>))>
     where
+        K: RddSparkValueKey,
         W: Clone + Send + Sync + 'static,
     {
         self.cogroup(other)
@@ -4312,6 +4313,7 @@ where
     /// tipo de valor `W`.
     pub fn group_with_many<W>(&self, others: &[Rdd<(K, W)>]) -> Rdd<(K, (Vec<V>, Vec<Vec<W>>))>
     where
+        K: RddSparkValueKey,
         W: Clone + Send + Sync + 'static,
     {
         let left = self.clone();
@@ -4319,20 +4321,29 @@ where
         let output_partitions = others
             .iter()
             .map(Rdd::num_partitions)
-            .fold(self.partition_count, usize::max);
+            .try_fold(self.partition_count, usize::checked_add)
+            .filter(|count| *count <= i32::MAX as usize)
+            .expect("the default groupWith partition count fits Spark's i32 limit");
+        let partitioner: Arc<dyn RddPartitioner<K>> = Arc::new(PySparkHashPartitioner {
+            partitions: output_partitions,
+        });
+        let mut metadata = RddMetadata::derived_from(
+            std::iter::once((Arc::clone(&left.metadata), left.partition_count))
+                .chain(
+                    others
+                        .iter()
+                        .map(|other| (Arc::clone(&other.metadata), other.partition_count)),
+                )
+                .collect(),
+        );
+        Arc::get_mut(&mut metadata)
+            .expect("new groupWith metadata has no aliases")
+            .partitioner = Some(Arc::new(TypedRddPartitioner(Arc::clone(&partitioner))));
         let other_count = others.len();
         Rdd {
             partition_count: output_partitions,
             cache_clear: None,
-            metadata: RddMetadata::derived_from(
-                std::iter::once((Arc::clone(&left.metadata), left.partition_count))
-                    .chain(
-                        others
-                            .iter()
-                            .map(|other| (Arc::clone(&other.metadata), other.partition_count)),
-                    )
-                    .collect(),
-            ),
+            metadata,
             compute: Arc::new(move |requested| {
                 let mut positions = HashMap::<K, usize>::new();
                 let mut grouped = Vec::<(K, (Vec<V>, Vec<Vec<W>>))>::new();
@@ -4372,10 +4383,13 @@ where
                         }
                     }
                 }
-                Ok(grouped
-                    .into_iter()
-                    .filter(|(key, _)| partition_index(key, output_partitions) == requested)
-                    .collect())
+                let mut output = Vec::new();
+                for (key, values) in grouped {
+                    if partitioner.try_get_partition(&key)? == requested {
+                        output.push((key, values));
+                    }
+                }
+                Ok(output)
             }),
         }
     }
@@ -4384,10 +4398,16 @@ where
     /// em apenas um dos lados.
     pub fn cogroup<W>(&self, other: &Rdd<(K, W)>) -> Rdd<(K, (Vec<V>, Vec<W>))>
     where
+        K: RddSparkValueKey,
         W: Clone + Send + Sync + 'static,
     {
-        self.cogroup_with_partitions(other, self.partition_count.max(other.partition_count))
-            .expect("an RDD always has at least one partition")
+        let partitions = self
+            .partition_count
+            .checked_add(other.partition_count)
+            .filter(|count| *count <= i32::MAX as usize)
+            .expect("the default cogroup partition count fits Spark's i32 limit");
+        self.cogroup_with_partitions(other, partitions)
+            .expect("the default cogroup partition count is valid")
     }
 
     /// `cogroup` com número explícito de partições de saída.
@@ -4397,6 +4417,7 @@ where
         output_partitions: usize,
     ) -> Result<Rdd<(K, (Vec<V>, Vec<W>))>, RddError>
     where
+        K: RddSparkValueKey,
         W: Clone + Send + Sync + 'static,
     {
         if output_partitions == 0 {
@@ -4404,13 +4425,20 @@ where
         }
         let left = self.clone();
         let right = other.clone();
+        let partitioner: Arc<dyn RddPartitioner<K>> = Arc::new(PySparkHashPartitioner {
+            partitions: output_partitions,
+        });
+        let mut metadata = RddMetadata::derived_from(vec![
+            (Arc::clone(&left.metadata), left.partition_count),
+            (Arc::clone(&right.metadata), right.partition_count),
+        ]);
+        Arc::get_mut(&mut metadata)
+            .expect("new cogroup metadata has no aliases")
+            .partitioner = Some(Arc::new(TypedRddPartitioner(Arc::clone(&partitioner))));
         Ok(Rdd {
             partition_count: output_partitions,
             cache_clear: None,
-            metadata: RddMetadata::derived_from(vec![
-                (Arc::clone(&left.metadata), left.partition_count),
-                (Arc::clone(&right.metadata), right.partition_count),
-            ]),
+            metadata,
             compute: Arc::new(move |requested| {
                 let mut positions = std::collections::HashMap::<K, usize>::new();
                 let mut grouped = Vec::<(K, (Vec<V>, Vec<W>))>::new();
@@ -4442,10 +4470,13 @@ where
                         grouped[index].1.1.push(value);
                     }
                 }
-                Ok(grouped
-                    .into_iter()
-                    .filter(|(key, _)| partition_index(key, output_partitions) == requested)
-                    .collect())
+                let mut output = Vec::new();
+                for (key, values) in grouped {
+                    if partitioner.try_get_partition(&key)? == requested {
+                        output.push((key, values));
+                    }
+                }
+                Ok(output)
             }),
         })
     }
@@ -4520,10 +4551,16 @@ where
     /// dos valores correspondentes, como em `RDD.join`.
     pub fn join<W>(&self, other: &Rdd<(K, W)>) -> Rdd<(K, (V, W))>
     where
+        K: RddSparkValueKey,
         W: Clone + Send + Sync + 'static,
     {
-        self.join_with_partitions(other, self.partition_count.max(other.partition_count))
-            .expect("an RDD always has at least one partition")
+        let partitions = self
+            .partition_count
+            .checked_add(other.partition_count)
+            .filter(|count| *count <= i32::MAX as usize)
+            .expect("the default join partition count fits Spark's i32 limit");
+        self.join_with_partitions(other, partitions)
+            .expect("the default join partition count is valid")
     }
 
     /// Junção interna com número explícito de partições de saída.
@@ -4533,19 +4570,29 @@ where
         partitions: usize,
     ) -> Result<Rdd<(K, (V, W))>, RddError>
     where
+        K: RddSparkValueKey,
         W: Clone + Send + Sync + 'static,
     {
         Ok(self
             .left_outer_join_with_partitions(other, partitions)?
-            .flat_map(|(key, (left, right))| right.map(|right| (key, (left, right)))))
+            .flat_map_with_preserves_partitioning(
+                |(key, (left, right))| right.map(|right| (key, (left, right))),
+                true,
+            ))
     }
 
     pub fn left_outer_join<W>(&self, other: &Rdd<(K, W)>) -> Rdd<(K, (V, Option<W>))>
     where
+        K: RddSparkValueKey,
         W: Clone + Send + Sync + 'static,
     {
-        self.left_outer_join_with_partitions(other, self.partition_count.max(other.partition_count))
-            .expect("an RDD always has at least one partition")
+        let partitions = self
+            .partition_count
+            .checked_add(other.partition_count)
+            .filter(|count| *count <= i32::MAX as usize)
+            .expect("the default leftOuterJoin partition count fits Spark's i32 limit");
+        self.left_outer_join_with_partitions(other, partitions)
+            .expect("the default leftOuterJoin partition count is valid")
     }
 
     /// Junção externa esquerda com número explícito de partições de saída.
@@ -4555,6 +4602,7 @@ where
         partition_count: usize,
     ) -> Result<Rdd<(K, (V, Option<W>))>, RddError>
     where
+        K: RddSparkValueKey,
         W: Clone + Send + Sync + 'static,
     {
         if partition_count == 0 {
@@ -4562,13 +4610,20 @@ where
         }
         let left = self.clone();
         let right = other.clone();
+        let partitioner: Arc<dyn RddPartitioner<K>> = Arc::new(PySparkHashPartitioner {
+            partitions: partition_count,
+        });
+        let mut metadata = RddMetadata::derived_from(vec![
+            (Arc::clone(&left.metadata), left.partition_count),
+            (Arc::clone(&right.metadata), right.partition_count),
+        ]);
+        Arc::get_mut(&mut metadata)
+            .expect("new leftOuterJoin metadata has no aliases")
+            .partitioner = Some(Arc::new(TypedRddPartitioner(Arc::clone(&partitioner))));
         Ok(Rdd {
             partition_count,
             cache_clear: None,
-            metadata: RddMetadata::derived_from(vec![
-                (Arc::clone(&left.metadata), left.partition_count),
-                (Arc::clone(&right.metadata), right.partition_count),
-            ]),
+            metadata,
             compute: Arc::new(move |requested| {
                 let mut right_by_key = std::collections::HashMap::<K, Vec<W>>::new();
                 for partition in 0..right.partition_count {
@@ -4581,14 +4636,14 @@ where
                     for (key, value) in left.compute_partition(partition)? {
                         if let Some(matches) = right_by_key.get(&key) {
                             for right_value in matches {
-                                if partition_index(&key, partition_count) == requested {
+                                if partitioner.try_get_partition(&key)? == requested {
                                     output.push((
                                         key.clone(),
                                         (value.clone(), Some(right_value.clone())),
                                     ));
                                 }
                             }
-                        } else if partition_index(&key, partition_count) == requested {
+                        } else if partitioner.try_get_partition(&key)? == requested {
                             output.push((key, (value, None)));
                         }
                     }
@@ -4600,6 +4655,7 @@ where
 
     pub fn right_outer_join<W>(&self, other: &Rdd<(K, W)>) -> Rdd<(K, (Option<V>, W))>
     where
+        K: RddSparkValueKey,
         W: Clone + Send + Sync + 'static,
     {
         let partition_count = self
@@ -4617,16 +4673,18 @@ where
         partitions: usize,
     ) -> Result<Rdd<(K, (Option<V>, W))>, RddError>
     where
+        K: RddSparkValueKey,
         W: Clone + Send + Sync + 'static,
     {
         if partitions == 0 {
             let mut output = zero_partition_rdd();
             let partitioner: Arc<dyn RddPartitioner<K>> =
-                Arc::new(HashPartitioner { partitions: 0 });
+                Arc::new(PySparkHashPartitioner { partitions: 0 });
             output.metadata = RddMetadata::derived_with_partitioner(self, partitioner);
             return Ok(output);
         }
-        let partitioner: Arc<dyn RddPartitioner<K>> = Arc::new(HashPartitioner::new(partitions)?);
+        let partitioner: Arc<dyn RddPartitioner<K>> =
+            Arc::new(PySparkHashPartitioner { partitions });
         let joined = other.left_outer_join_with_partitions(self, partitions)?;
         let mut output = joined.map(|(key, (right, left))| (key, (left, right)));
         output.metadata = RddMetadata::derived_with_partitioner(&joined, partitioner);
@@ -4635,6 +4693,7 @@ where
 
     pub fn full_outer_join<W>(&self, other: &Rdd<(K, W)>) -> Rdd<(K, (Option<V>, Option<W>))>
     where
+        K: RddSparkValueKey,
         W: Clone + Send + Sync + 'static,
     {
         let partition_count = self
@@ -4652,6 +4711,7 @@ where
         partition_count: usize,
     ) -> Result<Rdd<(K, (Option<V>, Option<W>))>, RddError>
     where
+        K: RddSparkValueKey,
         W: Clone + Send + Sync + 'static,
     {
         if partition_count == 0 {
@@ -4662,19 +4722,28 @@ where
                 compute: Arc::new(|requested| Err(RddError::PartitionOutOfBounds(requested))),
             });
         }
-        HashPartitioner::new(partition_count)?;
+        if partition_count > i32::MAX as usize {
+            return Err(RddError::InvalidPartitionCount);
+        }
         let left = self.clone();
         let right = other.clone();
+        let partitioner: Arc<dyn RddPartitioner<K>> = Arc::new(PySparkHashPartitioner {
+            partitions: partition_count,
+        });
+        let mut metadata = RddMetadata::derived_from(vec![
+            (Arc::clone(&left.metadata), left.partition_count),
+            (Arc::clone(&right.metadata), right.partition_count),
+        ]);
+        Arc::get_mut(&mut metadata)
+            .expect("new fullOuterJoin metadata has no aliases")
+            .partitioner = Some(Arc::new(TypedRddPartitioner(Arc::clone(&partitioner))));
         let materialized = Arc::new(Mutex::<
             Option<Result<Vec<Vec<(K, (Option<V>, Option<W>))>>, RddError>>,
         >::new(None));
         Ok(Rdd {
             partition_count,
             cache_clear: None,
-            metadata: RddMetadata::derived_from(vec![
-                (Arc::clone(&left.metadata), left.partition_count),
-                (Arc::clone(&right.metadata), right.partition_count),
-            ]),
+            metadata,
             compute: Arc::new(move |requested| {
                 let mut cache = materialized.lock().map_err(|_| RddError::CachePoisoned)?;
                 if cache.is_none() {
@@ -4695,7 +4764,7 @@ where
                         let mut output = vec![Vec::new(); partition_count];
                         for partition in 0..left.partition_count {
                             for (key, value) in left.compute_partition(partition)? {
-                                let target = partition_index(&key, partition_count);
+                                let target = partitioner.try_get_partition(&key)?;
                                 if let Some(matches) = right_positions.get(&key) {
                                     for index in matches {
                                         matched_right[*index] = true;
@@ -4715,7 +4784,7 @@ where
 
                         for (index, (key, value)) in right_rows.into_iter().enumerate() {
                             if !matched_right[index] {
-                                let target = partition_index(&key, partition_count);
+                                let target = partitioner.try_get_partition(&key)?;
                                 output[target].push((key, (None, Some(value))));
                             }
                         }
@@ -4750,15 +4819,18 @@ where
     {
         Ok(self
             .cogroup_with_partitioner(other, partitioner)?
-            .flat_map(|(key, (left, right))| {
-                let mut output = Vec::new();
-                for left_value in left {
-                    for right_value in &right {
-                        output.push((key.clone(), (left_value.clone(), right_value.clone())));
+            .flat_map_with_preserves_partitioning(
+                |(key, (left, right))| {
+                    let mut output = Vec::new();
+                    for left_value in left {
+                        for right_value in &right {
+                            output.push((key.clone(), (left_value.clone(), right_value.clone())));
+                        }
                     }
-                }
-                output
-            }))
+                    output
+                },
+                true,
+            ))
     }
 
     /// Junção externa esquerda usando um particionador customizado Rust.
@@ -4773,22 +4845,25 @@ where
     {
         Ok(self
             .cogroup_with_partitioner(other, partitioner)?
-            .flat_map(|(key, (left, right))| {
-                let mut output = Vec::new();
-                if right.is_empty() {
-                    output.extend(left.into_iter().map(|value| (key.clone(), (value, None))));
-                } else {
-                    for left_value in left {
-                        for right_value in &right {
-                            output.push((
-                                key.clone(),
-                                (left_value.clone(), Some(right_value.clone())),
-                            ));
+            .flat_map_with_preserves_partitioning(
+                |(key, (left, right))| {
+                    let mut output = Vec::new();
+                    if right.is_empty() {
+                        output.extend(left.into_iter().map(|value| (key.clone(), (value, None))));
+                    } else {
+                        for left_value in left {
+                            for right_value in &right {
+                                output.push((
+                                    key.clone(),
+                                    (left_value.clone(), Some(right_value.clone())),
+                                ));
+                            }
                         }
                     }
-                }
-                output
-            }))
+                    output
+                },
+                true,
+            ))
     }
 
     /// Junção externa direita usando um particionador customizado Rust.
@@ -4803,22 +4878,25 @@ where
     {
         Ok(self
             .cogroup_with_partitioner(other, partitioner)?
-            .flat_map(|(key, (left, right))| {
-                let mut output = Vec::new();
-                if left.is_empty() {
-                    output.extend(right.into_iter().map(|value| (key.clone(), (None, value))));
-                } else {
-                    for left_value in &left {
-                        for right_value in &right {
-                            output.push((
-                                key.clone(),
-                                (Some(left_value.clone()), right_value.clone()),
-                            ));
+            .flat_map_with_preserves_partitioning(
+                |(key, (left, right))| {
+                    let mut output = Vec::new();
+                    if left.is_empty() {
+                        output.extend(right.into_iter().map(|value| (key.clone(), (None, value))));
+                    } else {
+                        for left_value in &left {
+                            for right_value in &right {
+                                output.push((
+                                    key.clone(),
+                                    (Some(left_value.clone()), right_value.clone()),
+                                ));
+                            }
                         }
                     }
-                }
-                output
-            }))
+                    output
+                },
+                true,
+            ))
     }
 
     /// Junção externa completa usando um particionador customizado Rust.
@@ -4833,31 +4911,34 @@ where
     {
         Ok(self
             .cogroup_with_partitioner(other, partitioner)?
-            .flat_map(|(key, (left, right))| {
-                let mut output = Vec::new();
-                if left.is_empty() {
-                    output.extend(
-                        right
-                            .into_iter()
-                            .map(|value| (key.clone(), (None, Some(value)))),
-                    );
-                } else if right.is_empty() {
-                    output.extend(
-                        left.into_iter()
-                            .map(|value| (key.clone(), (Some(value), None))),
-                    );
-                } else {
-                    for left_value in &left {
-                        for right_value in &right {
-                            output.push((
-                                key.clone(),
-                                (Some(left_value.clone()), Some(right_value.clone())),
-                            ));
+            .flat_map_with_preserves_partitioning(
+                |(key, (left, right))| {
+                    let mut output = Vec::new();
+                    if left.is_empty() {
+                        output.extend(
+                            right
+                                .into_iter()
+                                .map(|value| (key.clone(), (None, Some(value)))),
+                        );
+                    } else if right.is_empty() {
+                        output.extend(
+                            left.into_iter()
+                                .map(|value| (key.clone(), (Some(value), None))),
+                        );
+                    } else {
+                        for left_value in &left {
+                            for right_value in &right {
+                                output.push((
+                                    key.clone(),
+                                    (Some(left_value.clone()), Some(right_value.clone())),
+                                ));
+                            }
                         }
                     }
-                }
-                output
-            }))
+                    output
+                },
+                true,
+            ))
     }
 }
 
@@ -7422,7 +7503,7 @@ mod tests {
             Rdd::parallelize(vec![("a", 10), ("c", 30), ("a", 20)], 3).expect("right pair RDD");
 
         let cogrouped = left.cogroup(&right);
-        assert_eq!(cogrouped.num_partitions(), 4);
+        assert_eq!(cogrouped.num_partitions(), 7);
         let groups = cogrouped
             .collect()
             .expect("cogroup should include keys from both RDDs")
@@ -7442,6 +7523,7 @@ mod tests {
             .join(&right)
             .collect()
             .expect("join should form the Cartesian product for duplicate keys");
+        assert_eq!(left.join(&right).num_partitions(), 7);
         assert_eq!(joined.len(), 4);
         assert!(joined.iter().all(|(key, _)| *key == "a"));
         let mut pairs = joined.into_iter().map(|(_, pair)| pair).collect::<Vec<_>>();
@@ -7470,6 +7552,7 @@ mod tests {
             .left_outer_join(&right)
             .collect()
             .expect("leftOuterJoin should keep unmatched left rows");
+        assert_eq!(left.left_outer_join(&right).num_partitions(), 6);
         assert_eq!(joined.len(), 5);
         let mut matched = joined
             .iter()
@@ -7499,6 +7582,7 @@ mod tests {
             .left_outer_join(&empty_right)
             .collect()
             .expect("leftOuterJoin with empty right input");
+        assert_eq!(left.left_outer_join(&empty_right).num_partitions(), 7);
         assert_eq!(all_left.len(), 3);
         assert!(
             all_left

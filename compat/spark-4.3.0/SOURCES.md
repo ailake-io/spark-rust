@@ -148,20 +148,16 @@ paridade completa de diagnósticos continuam pendentes.
 
 [`pyspark_rdd_api.csv`](pyspark_rdd_api.csv) lista os 106 métodos documentados
 em `pyspark.RDD` no Spark 4.3.0 e compara seus nomes com a API atual de
-`engine-rdd`. O estado `local_rust_operation_spark_semantics_unverified` confirma
-somente que existe um método Rust correspondente; compatibilidade de assinatura,
-erros e comportamento ainda exige auditoria diferencial. Métodos `partial` têm
-limitações descritas na própria linha. Os ausentes foram separados entre lacunas
-de API nativa e recursos de scheduler, checkpoint, Hadoop ou worker Python. No
-inventário atual, 49 operações locais têm semântica Spark sem verificar, 20 têm
-auditoria parcial pendente, 30 têm testes focados que cobrem apenas subconjuntos,
-1 comportamento local foi testado e 7 dependem de suporte ausente. Os testes recentes para `groupByKey`, `reduceByKey`
-e `aggregateByKey` cobrem chaves repetidas em múltiplas partições, acumulador com
-tipo distinto, entradas vazias e produto cartesiano de chaves duplicadas;
-`portable_hash` e shuffle distribuído permanecem pendentes. `reduce`, `fold` e
-`aggregate` cobrem partições vazias, entrada vazia, acumuladores mutáveis com
-cópias independentes de `zeroValue` e tipo distinto; agendamento distribuído
-ainda não está validado.
+`engine-rdd`. O catálogo atual tem 106 métodos: 102 estão classificados como
+subconjuntos locais testados e quatro APIs Hadoop genéricas não têm runtime ou
+suporte nativo. Esse rótulo não certifica assinatura, todos os overloads,
+fronteiras de tipos/erros nem execução distribuída. As diferenças comprovadas e
+os limites por método estão descritos nas linhas do CSV. Até agora foram
+validados em Spark 4.3.0 os hashes portáteis de agregações por chave,
+`partitionBy`, `cogroup`, `groupWith` e joins; `subtractByKey` ainda diverge no
+layout de chaves PySpark. `reduce`, `fold` e `aggregate` cobrem partições vazias,
+entrada vazia e cópias independentes de `zeroValue`; retries, spill e scheduler
+distribuído continuam fora do motor RDD local.
 `checkpoint()` agora usa um diretório configurável
 via `set_checkpoint_dir`, materializa um formato interno Rust e corta a linhagem;
 serialização intercambiável com Spark e materialização lazy ainda faltam.
@@ -199,11 +195,12 @@ Fonte: <https://spark.apache.org/docs/4.3.0/api/python/reference/api/pyspark.RDD
 em 11 classes, incluindo `DataFrame`, `GroupedData`, `DataFrameReader/Writer`,
 `DataStreamReader/Writer`, `TableArg` e operações cogrouped. Os links apontam
 para as referências oficiais Spark 4.3.0; `rust_evidence` identifica o caminho
-Rust observado sem afirmar paridade. Há 30 entradas com handler Connect ainda
-sem comportamento verificado, 41 com auditoria parcial pendente e 71 com testes
-de subconjuntos parciais; 16 sem suporte nativo, 29 pendentes do motor de
-streaming e 9 que aguardam auditoria de cobertura. Outras entradas dependem de
-worker Python/runtime externo ou representam apenas API cliente. `DataFrame.agg` now has subset coverage for global aggregates, NULL/empty inputs
+Rust observado sem afirmar paridade. O CSV atual tem 198 entradas classificadas
+como subconjunto nativo testado e 14 classificadas como API cliente, API nativa
+parcial, execução Python/externa ou SQL local. Essa classificação não equivale a
+cobertura total: métodos de streaming, conectores, serialização do frontend,
+limites locais, schemas, erros e execução em múltiplos workers ainda precisam ser
+verificados por método e por argumento. `DataFrame.agg` now has subset coverage for global aggregates, NULL/empty inputs
 and result types; `GroupedData.agg` covers sum/count/avg across NULL and ordinary
 keys plus empty input schema; shortcut `count/sum/avg/min/max` methods have
 subset tests for aliases/types, NULL groups and empty input; `crossJoin` tests Cartesian multiplicity and schema for non-empty and empty results; `limit` tests bounds and negative-input errors; and
@@ -262,7 +259,7 @@ Fonte: <https://spark.apache.org/docs/4.3.0/api/python/reference/pyspark.sql/dat
 
 ## MLlib e GraphX
 
-[`spark_ml_graph_api.csv`](spark_ml_graph_api.csv) cataloga 143 recursos de
+[`spark_ml_graph_api.csv`](spark_ml_graph_api.csv) cataloga 163 recursos de
 pipelines, transformers, classificação, regressão, clustering, recomendação,
 features, estatística, `spark.mllib` e GraphX, com fonte oficial por linha. As
 APIs clássicas `spark.ml`/`spark.mllib` usam Scala/JVM no Spark, mas muitos
@@ -283,9 +280,10 @@ mas não os respectivos Estimator/Model DataFrame, parâmetros completos,
 persistência ou integração Arrow. O MaxAbsScaler mantém a esparsidade e usa
 escala unitária em features zero. Normalizer aplica Lp normalização, preservando vetores esparsos e retornando vetor zero inalterado. ElementwiseProduct aplica o produto Hadamard local e preserva índices esparsos inclusive em produtos zero/NaN. O MinMaxScaler local ajusta e aplica mínimos/máximos por feature em `MlVector`,
 mas não é o Estimator/Model DataFrame Spark nem implementa seus parâmetros,
-persistência ou integração Arrow. O inventário tem 143 recursos: 91 linhas
-`partial_native_rust` e 52 linhas `missing_native_rust`, incluindo as entradas
-Estimator/Model de MaxAbsScaler, MinMaxScaler e StandardScaler como núcleos locais parciais.
+persistência ou integração Arrow. O catálogo atual tem 163 linhas e todas usam `partial_native_rust`. Esse status
+é amplo: há implementações locais e vários caminhos Connect verificados, mas não
+certifica cada parâmetro, classe, frontend, persistência ou execução distribuída.
+As notas específicas de cada linha devem prevalecer sobre descrições históricas.
 O Binarizer local usa comparação estrita com o threshold e trata zeros implícitos
 em vetores esparsos; a integração DataFrame e os parâmetros multi-coluna ainda
 faltam. Tokenizer, NGram, CountVectorizer, HashingTF, FeatureHasher, IDF,
@@ -301,10 +299,11 @@ usa função gama implementada em Rust; diferenças de arredondamento de p-valor
 em relação ao Apache Commons Math, APIs DataFrame, metadados e persistência
 Spark continuam fora do escopo atual.
 
-O CSV de ML foi reconstruído a partir das referências Spark 4.3.0 e das evidências
-do workspace depois de uma gravação interrompida. A contagem e a unicidade das
-143 linhas foram verificadas; as notas de cada linha ainda precisam de revisão
-contra uma cópia anterior, que não estava disponível.
+O CSV de ML/Graph foi reconciliado com o workspace e contém 163 entradas. O
+status único `partial_native_rust` não significa que todas falhem nem que todas
+tenham evidência equivalente; cada nota registra o escopo comprovado e o gap
+restante. A paridade integral ainda depende de revisar classe, parâmetros,
+metadata, persistência e runtime distribuído.
 
 Fontes: <https://spark.apache.org/docs/4.3.0/ml-guide.html> e
 <https://spark.apache.org/docs/4.3.0/graphx-programming-guide.html>

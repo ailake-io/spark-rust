@@ -36,19 +36,21 @@ inventário; não significa equivalência geral com Spark.
    `saveAsHadoopDataset`, `saveAsHadoopFile`, `saveAsNewAPIHadoopDataset` e
    `saveAsNewAPIHadoopFile`. São dependências de OutputFormat/Writable e
    filesystem Hadoop; permanecem para o plugin JVM, no fim da fila.
-3. Há um lote SQL/Connect grande já commitado em `9784403` e alterações SQL
-   adicionais no working tree. Um `cargo build -p spark-rust --bins` do Claude
-   está ativo. Este relatório não declara esse lote adicional validado nem
-   certificado por suíte geral.
+3. Há um lote SQL/Connect recente em commits e alterações adicionais no
+   working tree compartilhado. O build `cargo build -j 2 --offline -p spark-rust
+   --bins` do Claude estava ativo nesta leitura. As alterações SQL não foram
+   incluídas nem declaradas validadas nesta auditoria; a próxima revisão desse
+   lote precisa usar os focais correspondentes após o build terminar.
 4. A auditoria RDD reproduziu divergência de layout para chaves string em
-   `reduceByKey`/`combineByKey`/`aggregateByKey` e `partitionBy`: Rust usava
-   hash Java enquanto PySpark 3.10 usa `portable_hash`. Os caminhos padrão de
-   agregação foram corrigidos e passaram a suíte registrada; `partitionBy` foi
-   corrigido para inteiros, strings, valores `Some`, tuplas e floats finitos;
-   os focais passaram 21/21 e `engine-rdd` passou 228/228 em 71 alvos. NaN e
-   `None` continuam explicitamente sem hash portátil porque CPython depende da
-   identidade do objeto para esses valores. Joins e `subtractByKey` permanecem
-   na próxima auditoria.
+   `reduceByKey`/`combineByKey`/`aggregateByKey`, `partitionBy` e pair joins:
+   Rust usava hash Java onde PySpark 3.10 usa `portable_hash`. Agregações,
+   `partitionBy`, `cogroup`, `groupWith`, `join` e joins externos já foram
+   corrigidos. A etapa de joins passou 11/11 focais e `engine-rdd` passou
+   232/232 em 72 alvos. O oracle com 3+2 partições confirmou cinco partições
+   default; `groupWith` com pais 3+2+3 confirmou oito. `subtractByKey` ainda
+   usa layout incompatível para strings e chave `-1` (oracle Docker pronto),
+   portanto é o próximo gap comprovado. NaN e `None` seguem sem hash portátil
+   estável porque CPython depende da identidade do objeto.
 
 ## Casos recentes sem diferença reproduzida
 
@@ -87,31 +89,31 @@ inventário; não significa equivalência geral com Spark.
 
 ## Ordem recomendada de execução
 
-1. **Fechar o lote SQL/Connect ativo**: esperar o build do Claude, executar os
-   alvos focais alterados e revisar as regressões antes de incorporar mudanças
-   adicionais. Preservar a separação entre alterações já commitadas e o
-   working tree ainda ativo.
-2. **Fechar hash de chaves RDD PySpark**: floats, agregações e `partitionBy`
-   passaram os focais registrados e a suíte `engine-rdd` (228/228). Joins e
-   `subtractByKey` são a próxima auditoria para `portable_hash`; NaN e `None`
-   seguem sem hash estável entre processos Python.
-3. **Sincronizar inventários e relatórios**: corrigir os agregados de
-   `SOURCES.md`, ligar cada estado parcial a um teste reproduzível e remover ou
-   rotular referências antigas sem código correspondente.
-4. **Auditar SQL por grupos de alto uso**: priorizar os 142 itens de cobertura
-   pendente e providers sem evidência, agrupando por coerção/ANSI, agregados e
-   janelas, strings/regex, coleções/maps, datas/horas e JSON/CSV. Só promover a
-   “gap confirmado” depois de reproduzir diferença com Spark.
-5. **Completar o frontend DataFrame/Connect**: verificar as 60 funções Connect
-   não verificadas, as 37 com frontend Python pendente e os wrappers sem prova
-   de serialização; depois expandir os subconjuntos das 198 APIs DataFrame.
-6. **MLlib/GraphX e runtime distribuído**: separar semântica local já testada
-   de treinamento/execução distribuída, persistência, recovery e protocolos;
-   priorizar blocos completos de API em vez de marcar linhas parciais como
-   prontas.
-7. **Plugin JVM/Hadoop por último**: implementar as quatro saídas Hadoop
-   genéricas e os outros itens que realmente requerem JVM somente depois de
-   fechar o motor Rust.
+1. **Concluir `subtractByKey` PySpark hash**: corrigir o layout observado para
+   strings e inteiros negativos; validar default e partições explícitas contra
+   o fixture Spark 4.3.0 e rodar a suíte RDD. O oracle já reproduz a divergência.
+2. **Fechar e revisar o lote SQL/Connect ativo**: aguardar o build do Claude,
+   executar focais das mudanças não comitadas e olhar regressões antes de
+   certificar o snapshot. Não misturar essa validação com RDD.
+3. **Sincronizar documentação de referência**: os agregados de RDD, DataFrame e
+   ML/Graph em `SOURCES.md` e as referências da roadmap foram atualizados nesta
+   revisão; manter os seis CSVs e relatórios por tarefa alinhados às evidências.
+4. **Auditar SQL/Connect por grupos de uso**: os CSVs têm 142 assinaturas SQL e
+   231 wrappers PySpark marcados para auditoria de cobertura, além de 105
+   providers sem prova específica. Esses rótulos não são falhas confirmadas.
+   Priorizar coerção/ANSI/nullability, agregações/janelas, strings/regex,
+   datas/horas e JSON/CSV; promover um gap só após reproduzi-lo com Spark.
+5. **Completar os contratos DataFrame/Connect**: expandir os 198 subconjuntos
+   marcados como parciais, cobrindo schemas, argumentos, erros, serialização do
+   frontend Python, escala e estado de streaming. Os 14 outros status são
+   superfícies cliente/externas ou explicitamente parciais.
+6. **MLlib/GraphX e runtime de cluster**: conferir classe/params, metadata,
+   persistência e algoritmos; separar os núcleos locais e caminhos Connect já
+   verificados de treinamento/execução distribuídos, recovery e serialização.
+7. **Plugin JVM/Hadoop por último**: as quatro APIs Hadoop genéricas continuam
+   sem OutputFormat/Writable/filesystem; hospedar apenas essas e listeners ou
+   callbacks Scala realmente dependentes de JVM no plugin, após fechar o motor
+   Rust.
 
 Não há uma porcentagem confiável de paridade total: os CSVs têm níveis de
 evidência diferentes e uma contagem por linha trataria incorretamente itens

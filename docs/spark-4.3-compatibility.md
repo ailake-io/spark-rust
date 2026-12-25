@@ -6,7 +6,7 @@ referências oficiais versionadas: contém 573 assinaturas de funções SQL inte
 SQL integradas em 24 categorias e 568 entradas da API
 `pyspark.sql.functions` em 28 categorias.
 O escopo também está inventariado em [212 assinaturas da API PySpark DataFrame](../compat/spark-4.3.0/pyspark_dataframe_api.csv)
-e [143 recursos de MLlib/GraphX](../compat/spark-4.3.0/spark_ml_graph_api.csv);
+e [163 recursos de MLlib/GraphX](../compat/spark-4.3.0/spark_ml_graph_api.csv);
 esses catálogos distinguem APIs cliente, workers Python, streaming e algoritmos
 que podem ser portados para Rust.
 
