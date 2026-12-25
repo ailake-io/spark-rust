@@ -224,3 +224,45 @@ fn pair_joins_reject_none_keys_with_nonportable_python_hash() {
         RddError::UnsupportedSparkValueKey
     );
 }
+
+#[test]
+fn subtract_by_key_matches_pyspark_portable_hash_layout() {
+    // PySpark's subtractByKey is cogroup + filter, so each surviving key sits
+    // in its cogroup partition (portable_hash; Python 3.10 string hashing, as
+    // the cogroup oracle above).
+    let (left, right) = string_inputs();
+    for partitions in [None, Some(4)] {
+        let (result, cogrouped) = match partitions {
+            None => (left.subtract_by_key(&right), left.cogroup(&right)),
+            Some(n) => (
+                left.subtract_by_key_with_partitions(&right, n)
+                    .expect("subtractByKey"),
+                left.cogroup_with_partitions(&right, n).expect("cogroup"),
+            ),
+        };
+        let expected: Vec<Vec<(String, i32)>> = cogrouped
+            .collect_partitions()
+            .expect("cogroup partitions")
+            .into_iter()
+            .map(|partition| {
+                partition
+                    .into_iter()
+                    .filter(|(_, (_, others))| others.is_empty())
+                    .flat_map(|(key, (values, _))| values.into_iter().map(move |v| (key.clone(), v)))
+                    .collect()
+            })
+            .collect();
+        assert_eq!(result.collect_partitions().expect("subtractByKey partitions"), expected);
+    }
+    // Spark 4.3.0 local[2]: hash(-1) == -2 puts -1 in partition 2 of 4.
+    let negative = Rdd::parallelize(vec![(-1_i64, "minus"), (1, "plus")], 2).expect("negative RDD");
+    let empty = Rdd::<(i64, &str)>::parallelize(vec![], 2).expect("empty RDD");
+    assert_eq!(
+        negative
+            .subtract_by_key_with_partitions(&empty, 4)
+            .expect("subtractByKey -1")
+            .collect_partitions()
+            .expect("negative partitions"),
+        vec![vec![], vec![(1, "plus")], vec![(-1, "minus")], vec![]]
+    );
+}

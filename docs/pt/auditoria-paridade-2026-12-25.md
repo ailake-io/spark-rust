@@ -84,7 +84,7 @@ Igual ao Spark: LogisticRegression, DecisionTree, LinearSVC, NaiveBayes, MLP, FM
 
 ## RDD
 
-- `subtractByKey`: ainda usa o `HashPartitioner` JVM; para chave string ou `-1` o layout das partições diverge do `portable_hash` do PySpark (oracle em `RddPairJoinSubtractHashReference.py`). A tabela de [revisao-paridade-2026-12-22.md](revisao-paridade-2026-12-22.md) dizia "sem diferença conhecida"; estava errada.
+- `subtractByKey`: corrigido; usa o `portable_hash` como `cogroup`. Nota: o hash de string do Python mudou no 3.11 (SipHash-1-3), então o layout de chaves string depende da versão do Python do worker; o motor segue o oracle 3.10.
 
 ## Escala (resultado igual, execução diferente)
 

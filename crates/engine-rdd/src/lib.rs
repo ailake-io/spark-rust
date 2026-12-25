@@ -3791,6 +3791,7 @@ where
     /// Remove todos os pares cujas chaves aparecem no RDD `other`.
     pub fn subtract_by_key<W>(&self, other: &Rdd<(K, W)>) -> Self
     where
+        K: RddSparkValueKey,
         W: Clone + Send + Sync + 'static,
     {
         let partitions = self.partition_count + other.partition_count;
@@ -3806,9 +3807,15 @@ where
         partitions: usize,
     ) -> Result<Self, RddError>
     where
+        K: RddSparkValueKey,
         W: Clone + Send + Sync + 'static,
     {
-        let partitioner: Arc<dyn RddPartitioner<K>> = Arc::new(HashPartitioner::new(partitions)?);
+        if partitions == 0 || partitions > i32::MAX as usize {
+            return Err(RddError::InvalidPartitionCount);
+        }
+        // PySpark's subtractByKey shuffles with portable_hash, as cogroup does.
+        let partitioner: Arc<dyn RddPartitioner<K>> =
+            Arc::new(PySparkHashPartitioner { partitions });
         let left = self.clone();
         let right = other.clone();
         let mut metadata = RddMetadata::derived_from(vec![
@@ -3832,7 +3839,8 @@ where
                 let mut output = Vec::new();
                 for partition in 0..left.partition_count {
                     for (key, value) in left.compute_partition(partition)? {
-                        if !excluded.contains(&key) && partitioner.get_partition(&key) == requested
+                        if !excluded.contains(&key)
+                            && partitioner.try_get_partition(&key)? == requested
                         {
                             output.push((key, value));
                         }
