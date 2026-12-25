@@ -118,6 +118,13 @@ pub fn spark_runtime_fragment(message: &str, sql: &str) -> Option<(usize, usize)
                             | BinaryOperator::Multiply
                             | BinaryOperator::Divide
                             | BinaryOperator::Modulo
+                            | BinaryOperator::Eq
+                            | BinaryOperator::NotEq
+                            | BinaryOperator::Lt
+                            | BinaryOperator::LtEq
+                            | BinaryOperator::Gt
+                            | BinaryOperator::GtEq
+                            | BinaryOperator::Spaceship
                     ) && (literal(left.as_ref()) || literal(right.as_ref()))
                 }
                 Expr::Function(function) => {
@@ -442,6 +449,14 @@ fn start(sql: &str, expr: &Expr) -> Option<usize> {
         | Expr::ILike { expr: inner, .. } => start(sql, inner),
         Expr::CompoundFieldAccess { root, .. } => start(sql, root),
         Expr::Case { case_token, .. } => offset(sql, case_token.0.span.start),
+        // `DATE '..'`: sqlparser spans only the quoted value.
+        Expr::TypedString(typed) => {
+            let at = before_space(sql, offset(sql, typed.value.span.start)?);
+            let word = sql[..at]
+                .trim_end_matches(|c: char| c.is_ascii_alphanumeric() || c == '_')
+                .len();
+            (word < at).then_some(word)
+        }
         other => offset(sql, other.span().start),
     }
 }
@@ -477,9 +492,10 @@ fn end(sql: &str, expr: &Expr) -> Option<usize> {
             AccessExpr::Dot(_) => offset(sql, expr.span().end),
             AccessExpr::Subscript(_) => None,
         },
-        Expr::Value(_) | Expr::Identifier(_) | Expr::CompoundIdentifier(_) => {
-            offset(sql, expr.span().end)
-        }
+        Expr::Value(_)
+        | Expr::TypedString(_)
+        | Expr::Identifier(_)
+        | Expr::CompoundIdentifier(_) => offset(sql, expr.span().end),
         _ => None,
     }
 }
@@ -1496,6 +1512,10 @@ mod tests {
         assert_eq!(
             fragment("[CAST_INVALID_INPUT] The value 'x' of the type \"STRING\" cannot be cast to \"TIMESTAMP\" because it is malformed.", "SELECT to_timestamp('x')").as_deref(),
             Some("to_timestamp('x')")
+        );
+        assert_eq!(
+            fragment("[CAST_INVALID_INPUT] The value 'bad' of the type \"STRING\" cannot be cast to \"DATE\" because it is malformed.", "SELECT DATE'2024-01-01' = 'bad'").as_deref(),
+            Some("DATE'2024-01-01' = 'bad'")
         );
         assert_eq!(
             fragment(
