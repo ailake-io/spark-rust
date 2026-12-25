@@ -124,6 +124,8 @@ mod spark_order_by_all;
 mod spark_unpivot;
 mod spark_generator_aliases;
 mod spark_sort_by;
+mod spark_sql_functions;
+pub use spark_sql_functions::{SqlFunction, expand_sql_functions};
 mod spark_rejected_syntax;
 pub use spark_rejected_syntax::spark_rejected_syntax;
 mod spark_variant_colon;

@@ -20,6 +20,7 @@ pub use jvm_plugin::register_cluster_codec as register_jvm_cluster_codec;
 mod sql_params;
 mod session_vars;
 mod sql_commands;
+mod sql_functions;
 mod table_stats;
 mod ml_command;
 mod local_relation_cache;
@@ -4124,6 +4125,18 @@ impl ConnectSession {
         if let Some(result) = Box::pin(self.run_session_variable_statement(query)).await? {
             return Ok(result);
         }
+        if let Some(create) = sql_functions::parse_create_sql_function(query) {
+            self.create_sql_function(create)?;
+            return Ok(self.sql.read_batches(Arc::new(Schema::empty()), vec![Vec::new()])?);
+        }
+        let functions = self.sql_functions();
+        let expanded = if functions.is_empty() {
+            None
+        } else {
+            engine_sql::expand_sql_functions(query, &functions, self.sql.session_time_zone().as_deref())
+                .map_err(ConnectError::UnsupportedPlan)?
+        };
+        let query = expanded.as_deref().unwrap_or(query);
         if let Some(result) = Box::pin(self.run_sql_command(query)).await? {
             return Ok(result);
         }
@@ -4171,6 +4184,17 @@ impl ConnectSession {
     /// here, as Spark reports for a class missing from the classpath.
     fn user_function_error(&self, error: ConnectError, query: &str) -> ConnectError {
         let text = error.to_string();
+        if let Some((_, rest)) = text.split_once("table function '") {
+            let name = rest.split('\'').next().unwrap_or_default();
+            let lower = query.to_ascii_lowercase();
+            let pos = lower
+                .match_indices(&name.to_ascii_lowercase())
+                .find(|(i, _)| lower[i + name.len()..].trim_start().starts_with('('))
+                .map_or(0, |(i, _)| query[..i].chars().count());
+            return ConnectError::UnsupportedPlan(format!(
+                "[UNRESOLVABLE_TABLE_VALUED_FUNCTION] Could not resolve `{name}` to a table-valued function.\nPlease make sure that `{name}` is defined as a table-valued function and that all required parameters are provided correctly.\nIf `{name}` is not defined, please create the table-valued function before using it.\nFor more information about defining table-valued functions, please refer to the Apache Spark documentation. SQLSTATE: 42883; line 1 pos {pos}"
+            ));
+        }
         let Some(name) = text
             .split_once("[UNRESOLVED_ROUTINE] Cannot resolve routine `")
             .and_then(|(_, rest)| rest.split_once('`'))
@@ -7173,6 +7197,9 @@ impl ConnectSession {
             } => {
                 let lower = name.to_ascii_lowercase();
                 let user_rows = |shown: String, class_name: String| {
+                    if let Some(rows) = sql_functions::describe_rows(&shown, &class_name, extended) {
+                        return rows;
+                    }
                     let mut rows = vec![
                         format!("Function: {shown}"),
                         format!("Class: {class_name}"),
