@@ -12,6 +12,14 @@ fn names_match_spark() {
         ("DATE'2024' + 1", "date_add(DATE '2024-01-01', 1)"),
         ("1 + DATE'2024-1-5'", "date_add(DATE '2024-01-05', 1)"),
         ("DATE'2024' - 1", "date_sub(DATE '2024-01-01', 1)"),
+        (
+            "datediff(DAY, TIMESTAMP'2024-01-31', TIMESTAMP'2024-02-29')",
+            "timestampdiff(DAY, TIMESTAMP '2024-01-31 00:00:00', TIMESTAMP '2024-02-29 00:00:00')",
+        ),
+        (
+            "convert_timezone('UTC', TIMESTAMP_NTZ'2024-01-01 10:00:00')",
+            "convert_timezone(current_timezone(), UTC, TIMESTAMP_NTZ '2024-01-01 10:00:00')",
+        ),
         ("round(2.5)", "round(2.5, 0)"),
         ("bround(2.5)", "bround(2.5, 0)"),
         ("floor(-1.5)", "FLOOR(-1.5)"),

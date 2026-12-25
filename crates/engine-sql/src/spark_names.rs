@@ -1263,6 +1263,7 @@ fn function_call(name: &str, mut args: Vec<String>, distinct: bool) -> Option<St
             }
         }
         ("months_between", 2) => args.push("true".into()),
+        ("convert_timezone", 2) => args.insert(0, "current_timezone()".into()),
         // Spark leaves the relative SD out of the name.
         ("approx_count_distinct", 2) => args.truncate(1),
         ("div", 2) => return Some(format!("({} div {})", args[0], args[1])),
@@ -1320,6 +1321,8 @@ fn function_call(name: &str, mut args: Vec<String>, distinct: bool) -> Option<St
     }
     let display = match name {
         "sqrt" => "SQRT",
+        "datediff" | "date_diff" if args.len() == 3 => "timestampdiff",
+        "dateadd" | "date_add" if args.len() == 3 => "timestampadd",
         "floor" if args.len() == 1 => "FLOOR",
         "ceil" if args.len() == 1 => "CEIL",
         // Spark's math expressions are named in upper case when called by

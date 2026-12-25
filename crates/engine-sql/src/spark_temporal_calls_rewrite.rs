@@ -112,10 +112,18 @@ impl VisitorMut for TemporalCallRewriter {
             // Spark spells the timestampadd/timestampdiff unit as a bare
             // keyword (`timestampadd(DAY, 1, ts)`); DataFusion would read it
             // as a column. Rewrite it to a string literal.
-            if matches!(
+            // `datediff(DAY, a, b)` / `dateadd(DAY, 1, ts)`: Spark's
+            // timestampdiff / timestampadd.
+            let three_argument_alias = matches!(
                 name.as_str(),
-                "timestampadd" | "timestamp_add" | "timestampdiff" | "timestamp_diff"
-            ) {
+                "datediff" | "date_diff" | "dateadd" | "date_add"
+            );
+            if three_argument_alias
+                || matches!(
+                    name.as_str(),
+                    "timestampadd" | "timestamp_add" | "timestampdiff" | "timestamp_diff"
+                )
+            {
                 if let FunctionArguments::List(arguments) = &mut function.args {
                     if arguments.args.len() == 3 {
                         if let FunctionArg::Unnamed(FunctionArgExpr::Expr(argument)) =
@@ -149,6 +157,16 @@ impl VisitorMut for TemporalCallRewriter {
                                         Value::SingleQuotedString(normalized).with_empty_span(),
                                     );
                                     self.changed = true;
+                                    if three_argument_alias {
+                                        let target = if name.ends_with("diff") {
+                                            "timestampdiff"
+                                        } else {
+                                            "timestampadd"
+                                        };
+                                        function.name = sqlparser::ast::ObjectName::from(vec![
+                                            sqlparser::ast::Ident::new(target),
+                                        ]);
+                                    }
                                 }
                             }
                         }
