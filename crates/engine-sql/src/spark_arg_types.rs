@@ -80,6 +80,18 @@ fn rewrite(expr: Expr, schema: &DFSchema) -> Result<Transformed<Expr>> {
                 args: function.args,
             })))
         }
+        Expr::ScalarFunction(mut function)
+            if function.name() == "not"
+                && function.args.len() == 1
+                && matches!(
+                    type_of(&function.args[0]),
+                    Some(DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View)
+                ) =>
+        {
+            let value = function.args.remove(0);
+            function.args.push(value.cast_to(&DataType::Boolean, schema)?);
+            Ok(Transformed::yes(Expr::ScalarFunction(function)))
+        }
         // ponytail: sum/avg of an all-NULL column still fail; DataFusion's sum
         // resolves its type while planning, before analyzer rules run.
         Expr::AggregateFunction(mut aggregate)

@@ -5092,8 +5092,9 @@ impl ScalarUDFImpl for SparkCalendarExtractFunction {
             )
         {
             return Err(DataFusionError::Plan(format!(
-                "{} expects a date, timestamp or string",
-                self.function_name()
+                "{} expects a date, timestamp or string, got {}",
+                self.function_name(),
+                arg_types.first().map(ToString::to_string).unwrap_or_default()
             )));
         }
         Ok(DataType::Int32)

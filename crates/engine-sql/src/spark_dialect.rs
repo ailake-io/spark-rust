@@ -581,7 +581,10 @@ impl ScalarUDFImpl for SparkNotFunction {
 
     fn return_type(&self, argument_types: &[DataType]) -> Result<DataType> {
         match argument_types {
-            [DataType::Null | DataType::Boolean] => Ok(DataType::Boolean),
+            // Spark casts a string to BOOLEAN (SparkArgTypesRule adds the cast).
+            [DataType::Null | DataType::Boolean | DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View] => {
+                Ok(DataType::Boolean)
+            }
             [
                 data_type @ (DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64),
             ] => Ok(data_type.clone()),

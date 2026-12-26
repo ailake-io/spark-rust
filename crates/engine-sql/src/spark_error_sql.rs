@@ -98,6 +98,7 @@ pub fn spark_sql_error(message: &str, sql: &str) -> Option<String> {
         coercion_input_error,
         raw_logical_error,
         raw_sign_error,
+        table_input_error,
         ambiguous_error,
         group_by_error,
         position_aggregate_error,
@@ -1440,6 +1441,27 @@ fn between_error(message: &str, sql: &str, nodes: &Nodes) -> Option<String> {
 /// `'a' || array(1)`: DataFusion plans `||` with an array as array_prepend /
 /// array_append; Spark's concat wants one type.
 fn concat_error(message: &str, sql: &str, nodes: &Nodes) -> Option<String> {
+    // `concat(array, string)`: DataFusion's own concat.
+    if message.contains("concat requires all inputs to be arrays when any input is an array") {
+        let types = arrow_types(between(message, "argument types 'concat(", ")'. ")?)?;
+        let expr = nodes
+            .exprs
+            .iter()
+            .find(|expr| matches!(expr, Expr::Function(f) if function_name(f) == "concat"))?;
+        let mut shown: Vec<String> = Vec::new();
+        for t in &types {
+            let text = format!("\"{}\"", type_sql(t));
+            if !shown.contains(&text) {
+                shown.push(text);
+            }
+        }
+        return Some(format!(
+            "[DATATYPE_MISMATCH.DATA_DIFF_TYPES] Cannot resolve \"{}\" due to data type mismatch: Input to `concat` should all be the same type, but it's ({}). SQLSTATE: 42K09{};",
+            spark_name(expr)?,
+            shown.join(" or "),
+            place(sql, start(sql, expr)?)
+        ));
+    }
     let rest = after(message, "Failed to coerce arguments to satisfy a call to 'array_")?;
     let types = between(rest, "coercion from ", " to the signature")?;
     let (left, right) = split_types(types, ", ")?;
@@ -1456,6 +1478,58 @@ fn concat_error(message: &str, sql: &str, nodes: &Nodes) -> Option<String> {
         spark_name(r)?,
         type_sql(&left),
         type_sql(&right),
+        place(sql, start(sql, expr)?)
+    ))
+}
+
+/// Functions whose first input has one Spark type, and that type's text.
+const FIRST_INPUT_TYPES: &[(&[&str], &str)] = &[
+    (&["upper", "lower", "ucase", "lcase"], "\"STRING\""),
+    (
+        &[
+            "sqrt", "cbrt", "exp", "expm1", "ln", "log10", "log2", "log1p", "sin", "cos", "tan", "asin",
+            "acos", "atan", "sinh", "cosh", "tanh", "asinh", "acosh", "atanh", "degrees", "radians",
+            "cot", "sec", "csc", "rint", "signum", "sign",
+        ],
+        "\"DOUBLE\"",
+    ),
+    (
+        &["year", "month", "day", "dayofmonth", "dayofweek", "dayofyear", "weekofyear", "weekday", "quarter"],
+        "\"DATE\"",
+    ),
+    (&["array_max", "array_min"], "\"ARRAY\""),
+    (&["element_at"], "(\"ARRAY\" or \"MAP\")"),
+    (&["avg", "mean"], "\"NUMERIC\" or \"ANSI INTERVAL\""),
+];
+
+/// DataFusion's typing errors of the functions in `FIRST_INPUT_TYPES`:
+/// Spark's UNEXPECTED_INPUT_TYPE, the type read from the message.
+fn table_input_error(message: &str, sql: &str, nodes: &Nodes) -> Option<String> {
+    if message.contains("[DATATYPE_MISMATCH") {
+        return None;
+    }
+    let mentioned = |name: &str| {
+        [format!("Function '{name}'"), format!("'{name}' function"), format!("{name} expects"), format!("argument types '{name}(")]
+            .iter()
+            .any(|pattern| message.contains(pattern.as_str()))
+    };
+    let (names, required) = FIRST_INPUT_TYPES.iter().find(|(names, _)| names.iter().any(|n| mentioned(n)))?;
+    let input = between(message, "argument types '", ")'")
+        .and_then(|types| arrow_types(&types[types.find('(')? + 1..]))
+        .and_then(|types| types.into_iter().next())
+        .or_else(|| between(message, "but received ", " (DataType").and_then(arrow_type))
+        .or_else(|| arrow_type(after(message, ", got ")?.lines().next()?.trim()))?;
+    let expr = nodes
+        .exprs
+        .iter()
+        .find(|expr| matches!(expr, Expr::Function(f) if names.contains(&function_name(f).as_str())))?;
+    let Expr::Function(function) = expr else { return None };
+    let argument = *arguments(function)?.first()?;
+    Some(format!(
+        "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"{}\" due to data type mismatch: The first parameter requires the {required} type, however \"{}\" has the type \"{}\". SQLSTATE: 42K09{};",
+        spark_name(expr)?,
+        spark_name(argument)?,
+        type_sql(&input),
         place(sql, start(sql, expr)?)
     ))
 }

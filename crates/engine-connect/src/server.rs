@@ -1850,9 +1850,23 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
         };
         let sql_text = plan_sql_text(request.get_ref());
         let origins = plan_origins(request.get_ref());
+        // A DataFrame plan's analysis errors at execution, named from its
+        // expressions as Spark names them.
+        let dataframe_texts = match request.get_ref().plan.as_ref().and_then(|plan| plan.op_type.as_ref()) {
+            Some(proto::plan::OpType::Root(relation)) if sql_text.is_none() => {
+                let mut texts = Vec::new();
+                crate::relation_tree_expression_texts(relation, &mut texts);
+                texts
+            }
+            _ => Vec::new(),
+        };
         let (response, updates) = tokio::select! {
             result = crate::rdd_accumulator_updates::capture(self.execute_plan_inner(request)) => {
                 result.map_err(|status| {
+                    let status = match crate::spark_dataframe_text(status.message(), &dataframe_texts) {
+                        Some(text) => spark_status(status.code(), text),
+                        None => status,
+                    };
                     with_error_position(
                         status,
                         sql_text.as_deref(),

@@ -12387,9 +12387,18 @@ impl ConnectSession {
         use_cache: bool,
     ) -> Pin<Box<dyn Future<Output = Result<NativeQuery, ConnectError>> + Send + 'a>> {
         Box::pin(async move {
-            let query = self
-                .plan_relation_with_cache_inner(relation, use_cache)
-                .await?;
+            let query = match self.plan_relation_with_cache_inner(relation, use_cache).await {
+                // Filters and sorts are typed at execution: Spark fails here.
+                Ok(query) => match plan_typing_error(relation, query.logical_plan()) {
+                    Some(error) => return Err(error),
+                    None => query,
+                },
+                // DataFusion's typing error of this relation's expressions.
+                Err(ConnectError::Sql(error)) => {
+                    return Err(spark_dataframe_error(error, &relation_expression_texts(relation)));
+                }
+                Err(error) => return Err(error),
+            };
             rdd_accumulator_updates::bind(query)
         })
     }
@@ -16836,14 +16845,10 @@ fn dataframe_columns(expression: &proto::Expression, out: &mut Vec<(i64, String,
     }
 }
 
-/// Every plan id in a relation tree; false when it holds a relation kind
-/// this walk does not know (the caller then skips the check).
-fn relation_plan_ids(relation: &proto::Relation, out: &mut std::collections::HashSet<i64>) -> bool {
+/// A relation's inputs; `None` for a kind this walk does not know.
+fn relation_inputs(relation: &proto::Relation) -> Option<Vec<Option<&proto::Relation>>> {
     use proto::relation::RelType;
-    if let Some(plan_id) = relation.common.as_ref().and_then(|common| common.plan_id) {
-        out.insert(plan_id);
-    }
-    let inputs: Vec<Option<&proto::Relation>> = match relation.rel_type.as_ref() {
+    Some(match relation.rel_type.as_ref() {
         Some(RelType::Read(_) | RelType::Range(_) | RelType::LocalRelation(_)) => Vec::new(),
         Some(RelType::Project(node)) => vec![node.input.as_deref()],
         Some(RelType::Filter(node)) => vec![node.input.as_deref()],
@@ -16866,8 +16871,26 @@ fn relation_plan_ids(relation: &proto::Relation, out: &mut std::collections::Has
         Some(RelType::WithWatermark(node)) => vec![node.input.as_deref()],
         Some(RelType::Join(node)) => vec![node.left.as_deref(), node.right.as_deref()],
         Some(RelType::SetOp(node)) => vec![node.left_input.as_deref(), node.right_input.as_deref()],
-        _ => return false,
-    };
+        _ => return None,
+    })
+}
+
+/// The Spark SQL text of every expression in a relation tree (as far as
+/// `relation_inputs` walks).
+pub(crate) fn relation_tree_expression_texts(relation: &proto::Relation, out: &mut Vec<String>) {
+    out.extend(relation_expression_texts(relation));
+    for input in relation_inputs(relation).unwrap_or_default().into_iter().flatten() {
+        relation_tree_expression_texts(input, out);
+    }
+}
+
+/// Every plan id in a relation tree; false when it holds a relation kind
+/// this walk does not know (the caller then skips the check).
+fn relation_plan_ids(relation: &proto::Relation, out: &mut std::collections::HashSet<i64>) -> bool {
+    if let Some(plan_id) = relation.common.as_ref().and_then(|common| common.plan_id) {
+        out.insert(plan_id);
+    }
+    let Some(inputs) = relation_inputs(relation) else { return false };
     inputs.into_iter().all(|input| input.is_some_and(|input| relation_plan_ids(input, out)))
 }
 
@@ -19884,13 +19907,78 @@ fn schema_fields_to_ddl(
 
 /// Spark's `AMBIGUOUS_REFERENCE` for DataFusion's ambiguous column error,
 /// listing the input columns of that name (internal qualifiers hidden).
+/// A typing error of an expression in `plan`, when Spark words it (an
+/// analysis error), for the relations DataFusion only types at execution.
+fn plan_typing_error(relation: &proto::Relation, plan: &datafusion::logical_expr::LogicalPlan) -> Option<ConnectError> {
+    use datafusion::logical_expr::{ExprSchemable, LogicalPlan};
+    use proto::relation::RelType;
+    if !matches!(
+        relation.rel_type.as_ref(),
+        Some(RelType::Filter(_) | RelType::Sort(_) | RelType::Project(_) | RelType::WithColumns(_))
+    ) {
+        return None;
+    }
+    let mut found = None;
+    let _ = plan.apply(|node| {
+        let schema = match node {
+            LogicalPlan::Filter(_) | LogicalPlan::Sort(_) | LogicalPlan::Window(_) => node.inputs()[0].schema(),
+            _ => return Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue),
+        };
+        for expr in node.expressions() {
+            // A window's ORDER BY is typed only as its own expression.
+            let _ = expr.apply(|sub| {
+                if let Err(error) = sub.get_type(schema) {
+                    if matches!(error.find_root(), datafusion::error::DataFusionError::Plan(_)) {
+                        found = Some(error);
+                        return Ok(datafusion::common::tree_node::TreeNodeRecursion::Stop);
+                    }
+                }
+                Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
+            });
+            if found.is_some() {
+                return Ok(datafusion::common::tree_node::TreeNodeRecursion::Stop);
+            }
+        }
+        Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
+    });
+    match spark_dataframe_error(found?, &relation_expression_texts(relation)) {
+        ConnectError::UnsupportedPlan(text) => Some(ConnectError::UnsupportedPlan(text)),
+        _ => None,
+    }
+}
+
+/// The Spark SQL text of a relation's own expressions.
+fn relation_expression_texts(relation: &proto::Relation) -> Vec<String> {
+    use proto::relation::RelType;
+    let expressions: Vec<&proto::Expression> = match relation.rel_type.as_ref() {
+        Some(RelType::Project(node)) => node.expressions.iter().collect(),
+        Some(RelType::Filter(node)) => node.condition.iter().collect(),
+        Some(RelType::WithColumns(node)) => node.aliases.iter().filter_map(|alias| alias.expr.as_deref()).collect(),
+        Some(RelType::Aggregate(node)) => {
+            node.grouping_expressions.iter().chain(&node.aggregate_expressions).collect()
+        }
+        Some(RelType::Sort(node)) => node.order.iter().filter_map(|order| order.child.as_deref()).collect(),
+        Some(RelType::Join(node)) => node.join_condition.iter().collect(),
+        _ => Vec::new(),
+    };
+    expressions.into_iter().filter_map(spark_sql_text).collect()
+}
+
 /// A DataFrame analysis error in Spark's words: the SQL translator finds the
 /// failing call in a `SELECT` of the output names (parsed, never run).
 fn spark_dataframe_error(error: datafusion::error::DataFusionError, names: &[String]) -> ConnectError {
+    match spark_dataframe_text(&error.to_string(), names) {
+        Some(text) => ConnectError::UnsupportedPlan(text),
+        None => ConnectError::Sql(error),
+    }
+}
+
+pub(crate) fn spark_dataframe_text(message: &str, names: &[String]) -> Option<String> {
+    if names.is_empty() {
+        return None;
+    }
     let sql = format!("SELECT {}", names.join(", "));
-    let Some(text) = engine_sql::spark_sql_error(&error.to_string(), &sql) else {
-        return ConnectError::Sql(error);
-    };
+    let text = engine_sql::spark_sql_error(message, &sql)?;
     // The synthetic SQL's `; line L pos P` means nothing to the caller.
     let mut text = text.as_str();
     let mut out = String::with_capacity(text.len());
@@ -19908,7 +19996,11 @@ fn spark_dataframe_error(error: datafusion::error::DataFusionError, names: &[Str
         }
     }
     out.push_str(text);
-    ConnectError::UnsupportedPlan(out)
+    // An already worded message keeps its single `;`.
+    while out.ends_with(";;") {
+        out.pop();
+    }
+    Some(out)
 }
 
 fn spark_ambiguous_reference(
@@ -22515,7 +22607,8 @@ fn connect_expression(
                     "vector_normalize" => return Ok(vector_normalize(argument, None)),
                     "vector_avg" => return Ok(vector_avg(argument)),
                     "vector_sum" => return Ok(vector_sum(argument)),
-                    "sum" => return Ok(aggregate_functions::sum(argument)),
+                    // Spark's sum: string input as DOUBLE.
+                    "sum" => return session.call_native_function("sum", vec![argument]).map_err(ConnectError::Sql),
                     "min" => return Ok(aggregate_functions::min(argument)),
                     "max" => return Ok(aggregate_functions::max(argument)),
                     "count" => return Ok(aggregate_functions::count(argument)),
