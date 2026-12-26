@@ -12,6 +12,7 @@ use datafusion::arrow::array::{
 };
 use datafusion::arrow::buffer::{NullBuffer, OffsetBuffer};
 use datafusion::arrow::compute::cast;
+use datafusion::arrow::error::ArrowError;
 use datafusion::arrow::datatypes::{
     DataType, Field, IntervalUnit, Schema, TimeUnit,
 };
@@ -47,6 +48,11 @@ pub struct AvroWriteOptions {
     pub avro_schema: Option<String>,
     pub positional: bool,
     pub case_sensitive: bool,
+    /// `spark.sql.avro.datetimeRebaseModeInWrite`: CORRECTED, LEGACY or
+    /// EXCEPTION.
+    pub datetime_rebase_mode: String,
+    /// `spark.sql.session.timeZone`, for LEGACY timestamp rebasing.
+    pub session_time_zone: String,
 }
 
 impl Default for AvroWriteOptions {
@@ -61,8 +67,23 @@ impl Default for AvroWriteOptions {
             avro_schema: None,
             positional: false,
             case_sensitive: false,
+            datetime_rebase_mode: "CORRECTED".into(),
+            session_time_zone: "UTC".into(),
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Rebase {
+    Corrected,
+    Legacy,
+    Exception,
+}
+
+/// `DataSourceUtils.newRebaseExceptionInWrite("Avro")`, with its class as
+/// the cause (the writer's errors otherwise default to the schema one).
+fn write_ancient_datetime() -> String {
+    "org.apache.spark.SparkUpgradeException: [INCONSISTENT_BEHAVIOR_CROSS_VERSION.WRITE_ANCIENT_DATETIME] You may get a different result due to the upgrading to Spark >= 3.0:\nwriting dates before 1582-10-15 or timestamps before 1900-01-01T00:00:00Z into Avro files can be dangerous, as the files may be read by Spark 2.x or legacy versions of Hive later, which uses a legacy hybrid calendar that is different from Spark 3.0+'s Proleptic Gregorian calendar.\nSee more details in SPARK-31404.\nYou can set \"spark.sql.avro.datetimeRebaseModeInWrite\" to \"LEGACY\" to rebase the datetime values w.r.t. the calendar difference during writing, to get maximum interoperability.\nOr set the config to \"CORRECTED\" to write the datetime values as it is, if you are sure that the written files will only be read by Spark 3.0+ or other systems that use Proleptic Gregorian calendar. SQLSTATE: 42K0B".into()
 }
 
 /// `AvroCompressionCodec` short name: (codec in the file header, file
@@ -640,6 +661,14 @@ impl AvroWriter {
         })
     }
 
+    fn rebase(&self) -> Rebase {
+        match self.options.datetime_rebase_mode.to_ascii_uppercase().as_str() {
+            "LEGACY" => Rebase::Legacy,
+            "EXCEPTION" => Rebase::Exception,
+            _ => Rebase::Corrected,
+        }
+    }
+
     /// File name extension for the codec (`.snappy`, empty when uncompressed).
     pub fn extension(&self) -> &'static str {
         avro_codec(&self.options.codec).map(|(_, ext)| ext).unwrap_or("")
@@ -649,11 +678,14 @@ impl AvroWriter {
     /// are the serializer's, raised while a task writes rows.
     pub fn encode_file(&self, schema: &Schema, batches: &[RecordBatch]) -> Result<Vec<u8>, String> {
         let mut out = b"Obj\x01".to_vec();
-        let meta: [(&str, &[u8]); 3] = [
+        let mut meta: Vec<(&str, &[u8])> = vec![
             ("avro.schema", self.json.as_bytes()),
             ("avro.codec", self.codec.as_bytes()),
             ("org.apache.spark.version", SPARK_VERSION.as_bytes()),
         ];
+        if self.rebase() == Rebase::Legacy {
+            meta.push(("org.apache.spark.legacyDateTime", b""));
+        }
         write_long(meta.len() as i64, &mut out);
         for (key, value) in meta {
             write_bytes(key.as_bytes(), &mut out);
@@ -827,7 +859,21 @@ impl AvroWriter {
                 Enc::Int(to(&DataType::Int32)?.as_primitive().clone())
             }
             (DataType::Date32, Avro::Int(logical)) if logical.as_deref().is_none_or(|l| l == "date") => {
-                Enc::Int(to(&DataType::Int32)?.as_primitive().clone())
+                let days = to(&DataType::Int32)?;
+                Enc::Int(match self.rebase() {
+                    Rebase::Corrected => days.as_primitive().clone(),
+                    Rebase::Exception => {
+                        let days = days.as_primitive::<datafusion::arrow::datatypes::Int32Type>();
+                        if days.iter().flatten().any(|d| d < crate::spark_rebase::LAST_SWITCH_GREGORIAN_DAY) {
+                            return Err(write_ancient_datetime());
+                        }
+                        days.clone()
+                    }
+                    Rebase::Legacy => days
+                        .as_primitive::<datafusion::arrow::datatypes::Int32Type>()
+                        .try_unary(|d| crate::spark_rebase::gregorian_to_julian_days(d).map_err(|e| ArrowError::ComputeError(e.to_string())))
+                        .map_err(|e| e.to_string())?,
+                })
             }
             (DataType::Int64, Avro::Long(None)) => Enc::Long(array.as_primitive().clone(), 1),
             (DataType::Timestamp(_, tz), Avro::Long(logical)) => {
@@ -836,14 +882,35 @@ impl AvroWriter {
                 } else {
                     ("local-timestamp-millis", "local-timestamp-micros")
                 };
+                // AvroSerializer: a plain long (no logical type) holds millis.
                 let divisor = match logical.as_deref() {
-                    None => 1,
+                    None => 1000,
                     Some(l) if l == micros => 1,
                     Some(l) if l == millis => 1000,
                     Some(_) => return Err(mismatch()),
                 };
                 let micros = to(&DataType::Timestamp(TimeUnit::Microsecond, tz.clone()))?;
-                Enc::Long(cast(&micros, &DataType::Int64).map_err(|e| e.to_string())?.as_primitive().clone(), divisor)
+                let micros = cast(&micros, &DataType::Int64).map_err(|e| e.to_string())?;
+                let micros = micros.as_primitive::<datafusion::arrow::datatypes::Int64Type>();
+                // TIMESTAMP_NTZ is never rebased.
+                Enc::Long(match (tz.is_some(), self.rebase()) {
+                    (false, _) | (_, Rebase::Corrected) => micros.clone(),
+                    (true, Rebase::Exception) => {
+                        if micros.iter().flatten().any(|m| m < crate::spark_rebase::LAST_SWITCH_TS_MICROS) {
+                            return Err(write_ancient_datetime());
+                        }
+                        micros.clone()
+                    }
+                    (true, Rebase::Legacy) => {
+                        let zone = self.options.session_time_zone.as_str();
+                        micros
+                            .try_unary(|m| {
+                                crate::spark_rebase::gregorian_to_julian_micros(zone, m)
+                                    .map_err(|e| ArrowError::ComputeError(e.to_string()))
+                            })
+                            .map_err(|e| e.to_string())?
+                    }
+                }, divisor)
             }
             (DataType::Float32, Avro::Float) => Enc::Float(array.as_primitive().clone()),
             (DataType::Float64, Avro::Double) => Enc::Double(array.as_primitive().clone()),
@@ -1149,6 +1216,11 @@ pub fn catalyst_intervals(path: &str) -> Vec<(String, String)> {
 }
 
 fn header_schema(bytes: &[u8]) -> Option<String> {
+    header_metadata(bytes)?.remove("avro.schema").and_then(|schema| String::from_utf8(schema).ok())
+}
+
+/// The metadata map of an Avro object container file's header.
+pub(crate) fn header_metadata(bytes: &[u8]) -> Option<HashMap<String, Vec<u8>>> {
     fn long(bytes: &[u8], pos: &mut usize) -> Option<i64> {
         let (mut value, mut shift) = (0u64, 0);
         loop {
@@ -1169,25 +1241,24 @@ fn header_schema(bytes: &[u8]) -> Option<String> {
         return None;
     }
     let mut pos = 4;
+    let mut meta = HashMap::new();
     loop {
         let mut count = long(bytes, &mut pos)?;
         if count == 0 {
-            return None;
+            return Some(meta);
         }
         if count < 0 {
             long(bytes, &mut pos)?;
-            count = -count;
+            count = count.checked_neg()?;
         }
         for _ in 0..count {
             let key_len = usize::try_from(long(bytes, &mut pos)?).ok()?;
             let key = bytes.get(pos..pos.checked_add(key_len)?)?.to_vec();
             pos += key_len;
             let value_len = usize::try_from(long(bytes, &mut pos)?).ok()?;
-            let value = bytes.get(pos..pos.checked_add(value_len)?)?;
+            let value = bytes.get(pos..pos.checked_add(value_len)?)?.to_vec();
             pos += value_len;
-            if key == b"avro.schema" {
-                return String::from_utf8(value.to_vec()).ok();
-            }
+            meta.insert(String::from_utf8_lossy(&key).into_owned(), value);
         }
     }
 }

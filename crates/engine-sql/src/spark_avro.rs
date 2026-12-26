@@ -13,7 +13,6 @@ use arrow_avro::reader::{Decoder, DecoderMode, ReaderBuilder};
 use arrow_avro::schema::{AvroSchema, SCHEMA_METADATA_KEY, SchemaStore};
 use arrow_avro::writer::WriterBuilder;
 use arrow_avro::writer::format::AvroBinaryFormat;
-use chrono::Offset;
 use datafusion::arrow::array::{
     Array, ArrayRef, AsArray, BinaryBuilder, Date32Array, ListArray, MapArray, RecordBatch,
     ArrayData, StructArray, TimestampMicrosecondArray, UInt32Array, make_array, new_null_array,
@@ -28,15 +27,6 @@ use datafusion::logical_expr::{
 };
 
 const WRAPPER_FIELD: &str = "value";
-const MICROS_PER_DAY: i64 = 86_400_000_000;
-const DATE_REBASE_SWITCH_DAYS: [i32; 14] = [
-    -719_164, -682_945, -646_420, -609_895, -536_845, -500_320, -463_795, -390_745, -354_220,
-    -317_695, -244_645, -208_120, -171_595, -141_427,
-];
-const DATE_REBASE_DIFFS: [i32; 14] = [2, 1, 0, -1, -2, -3, -4, -5, -6, -7, -8, -9, -10, 0];
-// Spark 4.3.0's RebaseDateTime.lastSwitchJulianTs is 1900-01-01T00:00:00Z.
-const EXCEPTION_TIMESTAMP_CUTOFF_MICROS: i64 = -2_208_988_800_000_000;
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 enum DatetimeRebaseMode {
     #[default]
@@ -59,45 +49,13 @@ impl DatetimeRebaseMode {
 }
 
 fn rebase_julian_day_to_gregorian(day: i32) -> Result<i32> {
-    if day >= DATE_REBASE_SWITCH_DAYS[0] {
-        let index = DATE_REBASE_SWITCH_DAYS
-            .iter()
-            .rposition(|switch| day >= *switch)
-            .unwrap_or(0);
-        return day.checked_add(DATE_REBASE_DIFFS[index]).ok_or_else(|| {
-            DataFusionError::Execution("Avro date calendar rebasing overflowed".to_string())
-        });
-    }
-
-    // Spark falls back to its hybrid Gregorian calendar for dates before 0001-01-01.
-    // Convert the Julian epoch day to an astronomical year/month/day, then to a
-    // proleptic Gregorian epoch day. Astronomical year 0 is 1 BCE.
-    let julian_day_number = i64::from(day) + 2_440_588;
-    let l = julian_day_number + 32_082;
-    let n = (4 * l + 3).div_euclid(1_461);
-    let e = l - (1_461 * n).div_euclid(4);
-    let m = (5 * e + 2).div_euclid(153);
-    let date = e - (153 * m + 2).div_euclid(5) + 1;
-    let month = m + 3 - 12 * m.div_euclid(10);
-    let year = n - 4_800 + m.div_euclid(10);
-
-    let adjusted_year = year - i64::from(month <= 2);
-    let era = adjusted_year.div_euclid(400);
-    let year_of_era = adjusted_year - era * 400;
-    let month_prime = month + if month > 2 { -3 } else { 9 };
-    let day_of_year = (153 * month_prime + 2).div_euclid(5) + date - 1;
-    let day_of_era =
-        year_of_era * 365 + year_of_era.div_euclid(4) - year_of_era.div_euclid(100) + day_of_year;
-    let gregorian_day = era * 146_097 + day_of_era - 719_468;
-    i32::try_from(gregorian_day).map_err(|_| {
-        DataFusionError::Execution("Avro date calendar rebasing overflowed".to_string())
-    })
+    crate::spark_rebase::julian_to_gregorian_days(day)
 }
 
 fn rebase_date(day: i32, mode: DatetimeRebaseMode) -> Result<i32> {
     match mode {
         DatetimeRebaseMode::Corrected => Ok(day),
-        DatetimeRebaseMode::Exception if day < DATE_REBASE_SWITCH_DAYS[13] => {
+        DatetimeRebaseMode::Exception if day < crate::spark_rebase::LAST_SWITCH_GREGORIAN_DAY => {
             Err(DataFusionError::Execution(
                 "[INCONSISTENT_BEHAVIOR_CROSS_VERSION.READ_ANCIENT_DATETIME] Avro date is ambiguous between the Julian and Gregorian calendars; set datetimeRebaseMode to LEGACY or CORRECTED.".to_string(),
             ))
@@ -110,45 +68,14 @@ fn rebase_date(day: i32, mode: DatetimeRebaseMode) -> Result<i32> {
 fn rebase_timestamp(micros: i64, mode: DatetimeRebaseMode, session_timezone: &str) -> Result<i64> {
     match mode {
         DatetimeRebaseMode::Corrected => Ok(micros),
-        DatetimeRebaseMode::Exception if micros < EXCEPTION_TIMESTAMP_CUTOFF_MICROS => {
+        DatetimeRebaseMode::Exception if micros < crate::spark_rebase::LAST_SWITCH_TS_MICROS => {
             Err(DataFusionError::Execution(
                 "[INCONSISTENT_BEHAVIOR_CROSS_VERSION.READ_ANCIENT_DATETIME] Avro timestamp is ambiguous between the Julian and Gregorian calendars; set datetimeRebaseMode to LEGACY or CORRECTED.".to_string(),
             ))
         }
         DatetimeRebaseMode::Exception => Ok(micros),
         DatetimeRebaseMode::Legacy => {
-            let seconds = micros.div_euclid(1_000_000);
-            let nanos = (micros.rem_euclid(1_000_000) * 1_000) as u32;
-            let instant = chrono::DateTime::<chrono::Utc>::from_timestamp(seconds, nanos)
-                .ok_or_else(|| {
-                    DataFusionError::Execution(
-                        "Avro timestamp calendar rebasing overflowed".to_string(),
-                    )
-                })?;
-            let timezone = crate::date_trunc::parse_timezone(session_timezone)?;
-            let offset_seconds = match &timezone {
-                crate::date_trunc::ParsedTimezone::Fixed(offset) => offset.local_minus_utc(),
-                crate::date_trunc::ParsedTimezone::Iana(timezone) => {
-                    instant.with_timezone(timezone).offset().fix().local_minus_utc()
-                }
-            };
-            let offset_micros = i64::from(offset_seconds) * 1_000_000;
-            let local_micros = micros.checked_add(offset_micros).ok_or_else(|| {
-                DataFusionError::Execution(
-                    "Avro timestamp calendar rebasing overflowed".to_string(),
-                )
-            })?;
-            let day = i32::try_from(local_micros.div_euclid(MICROS_PER_DAY)).map_err(|_| {
-                DataFusionError::Execution("Avro timestamp calendar rebasing overflowed".to_string())
-            })?;
-            let time_of_day = local_micros.rem_euclid(MICROS_PER_DAY);
-            i64::from(rebase_julian_day_to_gregorian(day)?)
-                .checked_mul(MICROS_PER_DAY)
-                .and_then(|rebased| rebased.checked_add(time_of_day))
-                .and_then(|rebased| rebased.checked_sub(offset_micros))
-                .ok_or_else(|| {
-                    DataFusionError::Execution("Avro timestamp calendar rebasing overflowed".to_string())
-                })
+            crate::spark_rebase::julian_to_gregorian_micros(session_timezone, micros)
         }
     }
 }
@@ -542,6 +469,151 @@ fn scalar_argument(args: &ScalarFunctionArgs, index: usize) -> Option<ScalarValu
         Some(ColumnarValue::Scalar(value)) => Some(value.clone()),
         _ => None,
     }
+}
+
+/// Spark's Avro file-read options (`AvroOptions`) the per-file reader
+/// applies.
+#[derive(Clone, Debug, Default)]
+pub struct AvroFileOptions {
+    /// `avroSchema` / `avroSchemaUrl` contents: the reader schema.
+    pub avro_schema: Option<String>,
+    /// `datetimeRebaseMode`, else `spark.sql.avro.datetimeRebaseModeInRead`:
+    /// applies to files without Spark's version metadata.
+    pub rebase_mode: String,
+    pub positional: bool,
+    /// `stableIdentifierPrefixForUnionType` when stable identifiers are on.
+    pub union_prefix: Option<String>,
+    pub session_time_zone: String,
+    pub case_sensitive: bool,
+}
+
+impl AvroFileOptions {
+    /// From the read options (any case) and the session's settings.
+    pub fn new(options: &[(String, String)], conf_rebase_mode: &str, session_time_zone: &str, case_sensitive: bool) -> Self {
+        let get = |name: &str| options.iter().find(|(key, _)| key.eq_ignore_ascii_case(name)).map(|(_, v)| v.clone());
+        Self {
+            avro_schema: get("avroSchema"),
+            rebase_mode: get("datetimeRebaseMode").unwrap_or_else(|| conf_rebase_mode.to_owned()),
+            positional: get("positionalFieldMatching").is_some_and(|v| v.trim().eq_ignore_ascii_case("true")),
+            union_prefix: union_prefix(options),
+            session_time_zone: session_time_zone.to_owned(),
+            case_sensitive,
+        }
+    }
+}
+
+fn file_bytes(path: &str) -> Result<Vec<u8>> {
+    let local = path.strip_prefix("file://").or_else(|| path.strip_prefix("file:")).unwrap_or(path);
+    std::fs::read(local).map_err(|error| DataFusionError::Execution(format!("{path}: {error}")))
+}
+
+/// The header metadata of a data file, reading only its head when the
+/// header fits there.
+fn file_metadata(path: &str) -> Option<std::collections::HashMap<String, Vec<u8>>> {
+    use std::io::Read;
+    let local = path.strip_prefix("file://").or_else(|| path.strip_prefix("file:")).unwrap_or(path);
+    let mut head = Vec::new();
+    std::fs::File::open(local).ok()?.take(1 << 20).read_to_end(&mut head).ok()?;
+    crate::avro_writer::header_metadata(&head).or_else(|| crate::avro_writer::header_metadata(&file_bytes(path).ok()?))
+}
+
+/// `DataSourceUtils.datetimeRebaseSpec`: files Spark wrote say how they
+/// were written; others follow the configured mode.
+fn file_rebase_mode(meta: &std::collections::HashMap<String, Vec<u8>>, configured: &str) -> Result<DatetimeRebaseMode> {
+    match meta.get("org.apache.spark.version") {
+        Some(version) if version.as_slice() < b"3.0.0".as_slice() => Ok(DatetimeRebaseMode::Legacy),
+        Some(_) if meta.contains_key("org.apache.spark.legacyDateTime") => Ok(DatetimeRebaseMode::Legacy),
+        Some(_) => Ok(DatetimeRebaseMode::Corrected),
+        None => DatetimeRebaseMode::parse(configured),
+    }
+}
+
+/// Whether reading `files` needs the per-file reader: a Spark option or a
+/// file whose dates and timestamps must be rebased (or checked).
+pub fn avro_needs_file_reader(files: &[String], options: &AvroFileOptions) -> bool {
+    options.avro_schema.is_some()
+        || options.positional
+        || options.union_prefix.is_some()
+        || files.iter().any(|file| {
+            let meta = file_metadata(file).unwrap_or_default();
+            file_rebase_mode(&meta, &options.rebase_mode).map_or(true, |mode| mode != DatetimeRebaseMode::Corrected)
+        })
+}
+
+/// The catalyst schema Spark reads `files` with: `avroSchema`'s, else the
+/// first file's (`AvroUtils.inferSchema`), every field nullable.
+pub fn avro_data_schema(files: &[String], options: &AvroFileOptions) -> Result<Schema> {
+    let json = match &options.avro_schema {
+        Some(json) => json.clone(),
+        None => {
+            let first = files.first().ok_or_else(|| plan_error("no Avro files"))?;
+            file_metadata(first)
+                .and_then(|meta| meta.get("avro.schema").and_then(|s| String::from_utf8(s.clone()).ok()))
+                .ok_or_else(|| DataFusionError::Execution(format!("{first}: not an Avro data file")))?
+        }
+    };
+    let field = output_field(&json, None)?;
+    let data_type = match &options.union_prefix {
+        Some(prefix) => stable_union_names(field.data_type(), &avro_json(&json)?, prefix)?,
+        None => field.data_type().clone(),
+    };
+    let DataType::Struct(fields) = data_type else {
+        return Err(plan_error("Avro data files must hold records"));
+    };
+    Ok(Schema::new(fields.iter().map(|f| f.as_ref().clone().with_nullable(true)).collect::<Vec<_>>()))
+}
+
+/// One Avro data file read as Spark's `AvroFileFormat` reads it, its rows
+/// shaped as `target` (by name, or by position with
+/// `positionalFieldMatching`; missing columns are NULL).
+pub fn read_avro_file(path: &str, target: &Schema, options: &AvroFileOptions) -> Result<Vec<RecordBatch>> {
+    let bytes = file_bytes(path)?;
+    let meta = crate::avro_writer::header_metadata(&bytes)
+        .ok_or_else(|| DataFusionError::Execution(format!("{path}: not an Avro data file")))?;
+    let mode = file_rebase_mode(&meta, &options.rebase_mode)?;
+    let writer_json = meta.get("avro.schema").and_then(|s| String::from_utf8(s.clone()).ok()).unwrap_or_default();
+    let mut builder = ReaderBuilder::new().with_tz(Tz::Utc).with_batch_size(8192);
+    if let Some(json) = &options.avro_schema {
+        builder = builder.with_reader_schema(AvroSchema::new(json.clone()));
+    }
+    let reader = builder
+        .build(std::io::BufReader::new(std::io::Cursor::new(bytes)))
+        .map_err(|error| DataFusionError::Execution(format!("{path}: {error}")))?;
+    let schema_json = options.avro_schema.clone().unwrap_or(writer_json);
+    let mut out = Vec::new();
+    for batch in reader {
+        let batch = batch.map_err(|error| DataFusionError::Execution(format!("{path}: {error}")))?;
+        let rows = batch.num_rows();
+        let mut record: ArrayRef = to_spark(&(Arc::new(StructArray::from(batch)) as ArrayRef))?;
+        if let Some(prefix) = &options.union_prefix {
+            let renamed = stable_union_names(record.data_type(), &avro_json(&schema_json)?, prefix)?;
+            record = make_array(retype(record.to_data(), &renamed)?);
+        }
+        let record = rebase_avro_array(&record, mode, &options.session_time_zone)?;
+        let record = record.as_struct();
+        let names = record.column_names();
+        let columns = target
+            .fields()
+            .iter()
+            .enumerate()
+            .map(|(position, field)| {
+                let index = if options.positional {
+                    (position < names.len()).then_some(position)
+                } else if options.case_sensitive {
+                    names.iter().position(|name| name == field.name())
+                } else {
+                    names.iter().position(|name| name.eq_ignore_ascii_case(field.name()))
+                };
+                match index {
+                    Some(index) if record.column(index).data_type() == field.data_type() => Ok(record.column(index).clone()),
+                    Some(index) => Ok(cast(record.column(index), field.data_type())?),
+                    None => Ok(new_null_array(field.data_type(), rows)),
+                }
+            })
+            .collect::<Result<Vec<_>>>()?;
+        out.push(RecordBatch::try_new(Arc::new(target.clone()), columns)?);
+    }
+    Ok(out)
 }
 
 #[derive(Debug, PartialEq, Eq, Hash)]

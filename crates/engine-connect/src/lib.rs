@@ -10659,6 +10659,14 @@ impl ConnectSession {
                     .sql
                     .get_spark_config("spark.sql.caseSensitive")
                     .is_some_and(|value| value.trim().eq_ignore_ascii_case("true")),
+                datetime_rebase_mode: self
+                    .sql
+                    .get_spark_config("spark.sql.avro.datetimeRebaseModeInWrite")
+                    .unwrap_or_else(|| "CORRECTED".to_owned()),
+                session_time_zone: self
+                    .sql
+                    .get_spark_config("spark.sql.session.timeZone")
+                    .unwrap_or_else(|| "UTC".to_owned()),
             };
             query
                 .write_avro(local_path, &write.partitioning_columns, options)
@@ -11608,11 +11616,32 @@ impl ConnectSession {
     /// Files chosen by the file-selection options, read one by one with
     /// their `k=v` directory values as columns (typed as Spark infers
     /// partition values), then unioned by name.
+    /// Avro files through the per-file reader (Spark's Avro options and
+    /// calendar rebasing), partition values as `read_selected_files` adds.
+    async fn read_avro_files(
+        &self,
+        files: Vec<file_selection::SelectedFile>,
+        schema: Option<SchemaRef>,
+        avro: &engine_sql::spark_avro::AvroFileOptions,
+    ) -> Result<NativeQuery, ConnectError> {
+        self.read_selected_files_with("Avro", files, schema, Some(avro)).await
+    }
+
     async fn read_selected_files(
         &self,
         format_name: &str,
         files: Vec<file_selection::SelectedFile>,
         schema: Option<SchemaRef>,
+    ) -> Result<NativeQuery, ConnectError> {
+        self.read_selected_files_with(format_name, files, schema, None).await
+    }
+
+    async fn read_selected_files_with(
+        &self,
+        format_name: &str,
+        files: Vec<file_selection::SelectedFile>,
+        schema: Option<SchemaRef>,
+        avro: Option<&engine_sql::spark_avro::AvroFileOptions>,
     ) -> Result<NativeQuery, ConnectError> {
         if files.is_empty() {
             if let Some(schema) = schema {
@@ -11652,9 +11681,22 @@ impl ConnectSession {
                     .collect::<Vec<_>>(),
             ))
         });
+        let avro_target = match avro {
+            Some(options) => Some(Arc::new(match &file_schema {
+                Some(schema) => schema.as_ref().clone(),
+                None => {
+                    let paths: Vec<String> = files.iter().map(|file| file.path.clone()).collect();
+                    engine_sql::spark_avro::avro_data_schema(&paths, options)?
+                }
+            })),
+            None => None,
+        };
         let mut result: Option<NativeQuery> = None;
         for file in files {
-            let mut query = if format_name == "ORC" {
+            let mut query = if let (Some(options), Some(target)) = (avro, &avro_target) {
+                let batches = engine_sql::spark_avro::read_avro_file(&file.path, target, options)?;
+                self.sql.read_batches(target.clone(), vec![batches]).map_err(ConnectError::Sql)?
+            } else if format_name == "ORC" {
                 self.sql.read_orc(&file.path)?
             } else if format_name == "Avro" {
                 self.sql.read_avro_with_schema(&file.path, file_schema.clone()).await?
@@ -11749,7 +11791,12 @@ impl ConnectSession {
                 let name = match format.to_ascii_lowercase().as_str() {
                     "parquet" => "Parquet".to_owned(),
                     "orc" => "ORC".to_owned(),
-                    "avro" => "Avro".to_owned(),
+                    // AvroUtils.inferSchema fails before Spark's own check.
+                    "avro" => {
+                        return Err(ConnectError::UnsupportedPlan(format!(
+                            "{JVM_EXCEPTION_PREFIX}java.io.FileNotFoundException] No Avro files found. If files don't have .avro extension, set ignoreExtension to true"
+                        )));
+                    }
                     other => other.to_ascii_uppercase(),
                 };
                 Err(ConnectError::UnsupportedPlan(format!(
@@ -12029,13 +12076,44 @@ impl ConnectSession {
                 }
             }
             "avro" => {
-                if !options.is_empty() {
-                    return Err(ConnectError::UnsupportedPlan(
-                        "native Avro reader options are not implemented yet".into(),
-                    ));
-                }
                 let schema = schema.map(parse_spark_schema).transpose()?;
-                match file_selection::sink_files(path).map_err(ConnectError::UnsupportedPlan)? {
+                let pairs: Vec<(String, String)> = options.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+                let conf = |key: &str, default: &str| self.sql.get_spark_config(key).unwrap_or_else(|| default.to_owned());
+                let mut avro = engine_sql::spark_avro::AvroFileOptions::new(
+                    &pairs,
+                    &conf("spark.sql.avro.datetimeRebaseModeInRead", "CORRECTED"),
+                    &conf("spark.sql.session.timeZone", "UTC"),
+                    conf("spark.sql.caseSensitive", "false").trim().eq_ignore_ascii_case("true"),
+                );
+                if avro.avro_schema.is_none() {
+                    if let Some(url) = pairs.iter().find(|(k, _)| k.eq_ignore_ascii_case("avroSchemaUrl")).map(|(_, v)| v) {
+                        let file = url.strip_prefix("file://").or_else(|| url.strip_prefix("file:")).unwrap_or(url);
+                        avro.avro_schema = Some(std::fs::read_to_string(file).map_err(|error| {
+                            ConnectError::UnsupportedPlan(format!(
+                                "{JVM_EXCEPTION_PREFIX}java.io.FileNotFoundException] File {url} does not exist ({error})"
+                            ))
+                        })?);
+                    }
+                }
+                // Spark ignores options it does not know; the file-selection
+                // ones pick the files.
+                let lowered: HashMap<String, &str> =
+                    options.iter().map(|(key, value)| (key.to_ascii_lowercase(), value.as_str())).collect();
+                if !engine_sql::is_object_store_path(path) {
+                    let mut files = file_selection::list_files(path, &lowered).map_err(ConnectError::UnsupportedPlan)?;
+                    // `ignoreExtension` (deprecated) defaults to true: every data file.
+                    if lowered.get("ignoreextension").is_some_and(|v| v.trim().eq_ignore_ascii_case("false")) {
+                        files.retain(|file| file.path.ends_with(".avro"));
+                    }
+                    let paths: Vec<String> = files.iter().map(|file| file.path.clone()).collect();
+                    if !paths.is_empty()
+                        && (paths.iter().any(|path| !path.ends_with(".avro"))
+                            || engine_sql::spark_avro::avro_needs_file_reader(&paths, &avro))
+                    {
+                        return self.read_avro_files(files, schema, &avro).await;
+                    }
+                }
+                match file_selection::select_files(path, &lowered).map_err(ConnectError::UnsupportedPlan)? {
                     Some(files) => self.read_selected_files("Avro", files, schema).await,
                     None => Ok(self.sql.read_avro_with_schema(path, schema).await?),
                 }

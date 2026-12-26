@@ -74,7 +74,8 @@ mod soundex;
 mod space;
 mod spark_aes;
 mod spark_ailake;
-mod spark_avro;
+pub mod spark_avro;
+mod spark_rebase;
 mod spark_initcap;
 mod spark_regex;
 mod spark_extract_value;
@@ -17475,8 +17476,8 @@ fn parse_summary_percentile(statistic: &str) -> Option<f64> {
 /// Avro calendar-rebase policy used by `from_avro` when the call has no override.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum AvroDatetimeRebaseMode {
-    #[default]
     Exception,
+    #[default]
     Corrected,
     Legacy,
 }
@@ -17498,7 +17499,7 @@ impl AvroDatetimeRebaseMode {
             "CORRECTED" => Ok(Self::Corrected),
             "LEGACY" => Ok(Self::Legacy),
             _ => Err(datafusion::common::DataFusionError::Configuration(format!(
-                "Invalid value for spark.sql.avro.datetimeRebaseModeInRead: {value}; expected EXCEPTION, CORRECTED or LEGACY"
+                "[INVALID_CONF_VALUE.OUT_OF_RANGE_OF_OPTIONS] The value '{value}' in the config \"spark.sql.avro.datetimeRebaseModeInRead\" is invalid. It should be one of 'EXCEPTION, LEGACY, CORRECTED'. SQLSTATE: 22022"
             ))),
         }
     }
@@ -17538,7 +17539,7 @@ impl Default for SparkSessionOptions {
             legacy_lpad_rpad_always_return_string: false,
             legacy_java_charsets: false,
             legacy_coding_error_action: false,
-            avro_datetime_rebase_mode_in_read: AvroDatetimeRebaseMode::Exception,
+            avro_datetime_rebase_mode_in_read: AvroDatetimeRebaseMode::Corrected,
             time_zone: local_time_zone(),
             timestamp_nanos_types_enabled: false,
             timestamp_type_ntz: false,
@@ -23638,7 +23639,8 @@ impl NativeQuery {
             let bytes = writer.encode_file(&schema, &batches).map_err(|cause| {
                 let shown = if remote { target.clone() } else { format!("file:{target}") };
                 DataFusionError::Execution(format!(
-                    "[_JVM_EXCEPTION:org.apache.spark.SparkException] [TASK_WRITE_FAILED] Task failed while writing rows to {shown}. SQLSTATE: 58030\nCaused by: org.apache.spark.sql.avro.IncompatibleSchemaException: {cause}"
+                    "[_JVM_EXCEPTION:org.apache.spark.SparkException] [TASK_WRITE_FAILED] Task failed while writing rows to {shown}. SQLSTATE: 58030\nCaused by: {}",
+                    if cause.starts_with("org.apache.") { cause } else { format!("org.apache.spark.sql.avro.IncompatibleSchemaException: {cause}") }
                 ))
             })?;
             if remote {
