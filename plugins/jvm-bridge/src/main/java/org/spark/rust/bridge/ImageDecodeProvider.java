@@ -1,0 +1,95 @@
+package org.spark.rust.bridge;
+
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.nio.channels.Channels;
+import java.util.List;
+import org.apache.arrow.memory.BufferAllocator;
+import org.apache.arrow.vector.BitVector;
+import org.apache.arrow.vector.IntVector;
+import org.apache.arrow.vector.VarBinaryVector;
+import org.apache.arrow.vector.VarCharVector;
+import org.apache.arrow.vector.VectorSchemaRoot;
+import org.apache.arrow.vector.ipc.ArrowReader;
+import org.apache.arrow.vector.ipc.ArrowStreamReader;
+import org.apache.arrow.vector.ipc.ArrowStreamWriter;
+import org.apache.arrow.vector.types.pojo.ArrowType;
+import org.apache.arrow.vector.types.pojo.Field;
+import org.apache.arrow.vector.types.pojo.FieldType;
+import org.apache.arrow.vector.types.pojo.Schema;
+import org.apache.spark.ml.image.ImageSchema$;
+import org.apache.spark.sql.Row;
+import org.apache.spark.sql.util.ArrowUtils;
+
+/**
+ * The image data source's decoding, by Spark's own
+ * {@code ImageSchema.decode} (Java ImageIO), for the images the engine's
+ * native decoder does not reproduce exactly (CMYK/YCCK JPEGs, GIF, BMP,
+ * TIFF, ...).
+ *
+ * <p>Operation {@code image_decode:}; Arrow IPC in = {@code origin} (string)
+ * and {@code data} (binary); out = {@code valid} (boolean), {@code height},
+ * {@code width}, {@code nChannels}, {@code mode} (int) and {@code data}
+ * (binary), one row per input row.
+ */
+public final class ImageDecodeProvider implements OperationProvider {
+
+    @Override
+    public String operation() {
+        return "image_decode:";
+    }
+
+    @Override
+    public byte[] invoke(String operation, byte[] arrowIpc) throws Exception {
+        System.setProperty("java.awt.headless", "true");
+        try (BufferAllocator allocator =
+                        ArrowUtils.rootAllocator().newChildAllocator("image_decode", 0, Long.MAX_VALUE);
+                ArrowReader reader = new ArrowStreamReader(new ByteArrayInputStream(arrowIpc), allocator)) {
+            VectorSchemaRoot input = reader.getVectorSchemaRoot();
+            Schema schema = new Schema(List.of(
+                    new Field("valid", FieldType.nullable(new ArrowType.Bool()), null),
+                    new Field("height", FieldType.nullable(new ArrowType.Int(32, true)), null),
+                    new Field("width", FieldType.nullable(new ArrowType.Int(32, true)), null),
+                    new Field("nChannels", FieldType.nullable(new ArrowType.Int(32, true)), null),
+                    new Field("mode", FieldType.nullable(new ArrowType.Int(32, true)), null),
+                    new Field("data", FieldType.nullable(new ArrowType.Binary()), null)));
+            try (VectorSchemaRoot out = VectorSchemaRoot.create(schema, allocator);
+                    ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+                    ArrowStreamWriter writer = new ArrowStreamWriter(out, null, Channels.newChannel(bytes))) {
+                writer.start();
+                while (reader.loadNextBatch()) {
+                    VarCharVector origins = (VarCharVector) input.getVector("origin");
+                    VarBinaryVector data = (VarBinaryVector) input.getVector("data");
+                    int rows = input.getRowCount();
+                    out.allocateNew();
+                    for (int i = 0; i < rows; i++) {
+                        String origin = origins.isNull(i) ? null : new String(origins.get(i), java.nio.charset.StandardCharsets.UTF_8);
+                        byte[] encoded = data.isNull(i) ? new byte[0] : data.get(i);
+                        scala.Option<Row> decoded = ImageSchema$.MODULE$.decode(origin, encoded);
+                        boolean valid = decoded.isDefined();
+                        ((BitVector) out.getVector(0)).setSafe(i, valid ? 1 : 0);
+                        if (valid) {
+                            Row image = decoded.get().getStruct(0);
+                            ((IntVector) out.getVector(1)).setSafe(i, image.getInt(1));
+                            ((IntVector) out.getVector(2)).setSafe(i, image.getInt(2));
+                            ((IntVector) out.getVector(3)).setSafe(i, image.getInt(3));
+                            ((IntVector) out.getVector(4)).setSafe(i, image.getInt(4));
+                            ((VarBinaryVector) out.getVector(5)).setSafe(i, (byte[]) image.get(5));
+                        } else {
+                            for (int c = 1; c < 6; c++) {
+                                out.getVector(c).setNull(i);
+                            }
+                        }
+                    }
+                    for (int c = 0; c < 6; c++) {
+                        out.getVector(c).setValueCount(rows);
+                    }
+                    out.setRowCount(rows);
+                    writer.writeBatch();
+                }
+                writer.end();
+                return bytes.toByteArray();
+            }
+        }
+    }
+}

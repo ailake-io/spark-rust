@@ -32,6 +32,16 @@ public final class BridgeMain {
                 .build()
                 .start();
         Runtime.getRuntime().addShutdownHook(new Thread(server::shutdown));
+        // Started by an engine: go away with it (no orphan holding the port).
+        String parent = System.getenv("SPARK_RUST_PLUGIN_PARENT_PID");
+        if (parent != null && !parent.isBlank()) {
+            ProcessHandle.of(Long.parseLong(parent.trim())).ifPresentOrElse(
+                    handle -> handle.onExit().thenRun(() -> {
+                        server.shutdownNow();
+                        System.exit(0);
+                    }),
+                    () -> System.exit(0));
+        }
         System.out.println("JVM plugin bridge listening on " + bind + ":" + port);
         server.awaitTermination();
     }
@@ -48,9 +58,45 @@ public final class BridgeMain {
                     : token.getBytes(java.nio.charset.StandardCharsets.UTF_8);
         }
 
+        static final io.grpc.Metadata.Key<String> NONCE =
+                io.grpc.Metadata.Key.of("x-spark-rust-plugin-nonce", io.grpc.Metadata.ASCII_STRING_MARSHALLER);
+        static final io.grpc.Metadata.Key<String> PROOF =
+                io.grpc.Metadata.Key.of("x-spark-rust-plugin-proof", io.grpc.Metadata.ASCII_STRING_MARSHALLER);
+
+        /** hex(HMAC-SHA256(token, nonce)): proves this bridge holds the token. */
+        private String proof(String nonce) {
+            try {
+                javax.crypto.Mac mac = javax.crypto.Mac.getInstance("HmacSHA256");
+                mac.init(new javax.crypto.spec.SecretKeySpec(expected, "HmacSHA256"));
+                byte[] out = mac.doFinal(nonce.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                StringBuilder hex = new StringBuilder();
+                for (byte b : out) {
+                    hex.append(String.format("%02x", b));
+                }
+                return hex.toString();
+            } catch (java.security.GeneralSecurityException e) {
+                throw new IllegalStateException(e);
+            }
+        }
+
         @Override
         public <Q, R> io.grpc.ServerCall.Listener<Q> interceptCall(
                 io.grpc.ServerCall<Q, R> call, io.grpc.Metadata headers, io.grpc.ServerCallHandler<Q, R> next) {
+            // Describe needs no token: it answers the engine's nonce with a proof.
+            if (call.getMethodDescriptor().getFullMethodName().endsWith("/Describe")) {
+                String nonce = headers.get(NONCE);
+                if (expected == null || nonce == null) {
+                    return next.startCall(call, headers);
+                }
+                String answer = proof(nonce);
+                return next.startCall(new io.grpc.ForwardingServerCall.SimpleForwardingServerCall<Q, R>(call) {
+                    @Override
+                    public void sendHeaders(io.grpc.Metadata responseHeaders) {
+                        responseHeaders.put(PROOF, answer);
+                        super.sendHeaders(responseHeaders);
+                    }
+                }, headers);
+            }
             if (expected != null) {
                 String given = headers.get(KEY);
                 byte[] actual = given == null ? new byte[0] : given.getBytes(java.nio.charset.StandardCharsets.UTF_8);

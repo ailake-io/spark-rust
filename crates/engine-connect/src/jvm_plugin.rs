@@ -101,6 +101,7 @@ fn start_bridge(endpoint: &str) -> Result<bool, String> {
     let child = std::process::Command::new(&script)
         .env("SPARK_RUST_PLUGIN_PORT", port)
         .env("SPARK_RUST_PLUGIN_TOKEN", bridge_token())
+        .env("SPARK_RUST_PLUGIN_PARENT_PID", std::process::id().to_string())
         // JARs uploaded with spark.addArtifacts / ADD JAR, from the checked
         // private artifact directory.
         .env(
@@ -255,14 +256,45 @@ pub async fn check_bridge(endpoint: &str) -> Result<(), String> {
             ready.ok_or_else(|| format!("JVM bridge did not start: {last}"))?
         }
     };
+    // The bridge proves it holds the token (HMAC over our nonce) before
+    // any call carries the token or data: a process squatting on the port
+    // learns nothing.
+    let nonce: String = {
+        use rand::RngCore;
+        let mut bytes = [0u8; 32];
+        rand::rng().fill_bytes(&mut bytes);
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    };
+    let mut request = tonic::Request::new(DescribeRequest { protocol_major: 1, protocol_minor: 0 });
+    if let Ok(value) = tonic::metadata::MetadataValue::try_from(nonce.as_str()) {
+        request.metadata_mut().insert("x-spark-rust-plugin-nonce", value);
+    }
     let response = client
-        .describe(authorized(DescribeRequest {
-            protocol_major: 1,
-            protocol_minor: 0,
-        }))
+        .describe(request)
         .await
-        .map_err(|e| format!("JVM bridge describe failed: {e}"))?
-        .into_inner();
+        .map_err(|e| format!("JVM bridge describe failed: {e}"))?;
+    let expected: String = hmac_sha256(bridge_token().as_bytes(), nonce.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let proof = response
+        .metadata()
+        .get("x-spark-rust-plugin-proof")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    let same = proof.len() == expected.len()
+        && proof.bytes().zip(expected.bytes()).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0;
+    if !same {
+        return Err(format!(
+            "the JVM bridge at {endpoint} did not prove the plugin token: not our bridge (set the same SPARK_RUST_PLUGIN_TOKEN on both sides)"
+        ));
+    }
+    if let Ok(mut verified) = VERIFIED.lock() {
+        if !verified.iter().any(|e| e == endpoint) {
+            verified.push(endpoint.to_owned());
+        }
+    }
+    let response = response.into_inner();
     if response.protocol_major != 1 {
         return Err(format!(
             "JVM bridge protocol major {} is not supported (expected 1)",
@@ -276,12 +308,19 @@ async fn invoke_bridge(endpoint: &str, operation: &str, ipc: Vec<u8>) -> Result<
     invoke_bridge_aux(endpoint, operation, ipc, Vec::new()).await
 }
 
+/// Endpoints whose bridge proved the token (check_bridge).
+static VERIFIED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
 pub(crate) async fn invoke_bridge_aux(
     endpoint: &str,
     operation: &str,
     ipc: Vec<u8>,
     aux_payload: Vec<u8>,
 ) -> Result<Vec<u8>, String> {
+    // Never send the token or data to a bridge that has not proved itself.
+    if !VERIFIED.lock().is_ok_and(|v| v.iter().any(|e| e == endpoint)) {
+        check_bridge(endpoint).await?;
+    }
     let mut client = connect(endpoint).await?;
     let response = client
         .invoke(authorized(InvokeRequest {

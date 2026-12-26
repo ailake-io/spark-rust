@@ -24,6 +24,7 @@ mod sql_functions;
 mod sql_script;
 mod table_stats;
 mod temp_view_using;
+mod image_source;
 mod ml_command;
 mod local_relation_cache;
 mod python_cogroup_map;
@@ -11481,7 +11482,7 @@ impl ConnectSession {
             if structured
                 && matches!(
                     format.to_ascii_lowercase().as_str(),
-                    "parquet" | "csv" | "json" | "text" | "orc" | "avro" | "binaryfile" | "xml"
+                    "parquet" | "csv" | "json" | "text" | "orc" | "avro" | "binaryfile" | "xml" | "image"
                 )
             {
                 file_selection::check_directory_structure(path)
@@ -12030,6 +12031,14 @@ impl ConnectSession {
                 let (schema, batch) = xml_source::read_xml(&files, &xml_options, schema, &time_zone)
                     .map_err(ConnectError::UnsupportedPlan)?;
                 Ok(self.sql.read_batches(schema, vec![vec![batch]])?)
+            }
+            "image" => {
+                let options = options
+                    .iter()
+                    .map(|(key, value)| (key.to_ascii_lowercase(), value.as_str()))
+                    .collect::<HashMap<_, _>>();
+                let (schema, partitions) = image_source::read(path, &options).await?;
+                Ok(self.sql.read_batches(schema, partitions)?)
             }
             "binaryfile" => {
                 if let Some(schema) = schema {
