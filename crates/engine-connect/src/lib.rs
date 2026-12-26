@@ -13449,7 +13449,7 @@ impl ConnectSession {
                                     expressions.push(
                                         input
                                             .parse_sql_expr(&es.expression)
-                                            .map_err(ConnectError::Sql)?
+                                            .map_err(|e| expression_string_error(e, &es.expression))?
                                             .alias(alias_name),
                                     );
                                     continue;
@@ -13532,11 +13532,9 @@ impl ConnectSession {
                             }
                             Some(proto::expression::ExprType::ExpressionString(text)) => {
                                 expressions.push(spark_named(
-                                    input.parse_sql_expr(&text.expression).map_err(|e| {
-                                        ConnectError::Sql(datafusion::error::DataFusionError::from(
-                                            e,
-                                        ))
-                                    })?,
+                                    input
+                                        .parse_sql_expr(&text.expression)
+                                        .map_err(|e| expression_string_error(e, &text.expression))?,
                                     expression,
                                     self.sql.get_spark_config("spark.sql.session.timeZone"),
                                 ));
@@ -13558,8 +13556,24 @@ impl ConnectSession {
                         .map(|e| engine_sql::spark_logical_operands(e, input.schema()))
                         .collect::<datafusion::error::Result<Vec<_>>>()
                         .map_err(ConnectError::Sql)?;
-                    let names: Vec<String> =
-                        expressions.iter().map(|e| e.schema_name().to_string()).collect();
+                    let strings = project.expressions.iter().all(|e| {
+                        matches!(e.expr_type, Some(proto::expression::ExprType::ExpressionString(_)))
+                    });
+                    let names: Vec<String> = if strings {
+                        // `selectExpr`: Spark places the error within its text.
+                        project
+                            .expressions
+                            .iter()
+                            .filter_map(|e| match e.expr_type.as_ref() {
+                                Some(proto::expression::ExprType::ExpressionString(text)) => {
+                                    Some(format!("{EXPRESSION_STRING}{}", text.expression))
+                                }
+                                _ => None,
+                            })
+                            .collect()
+                    } else {
+                        expressions.iter().map(|e| e.schema_name().to_string()).collect()
+                    };
                     let selected = input.select(expressions).map_err(|error| {
                         match spark_ambiguous_reference(error, input.schema()) {
                             ConnectError::Sql(error) => spark_dataframe_error(error, &names),
@@ -20006,8 +20020,29 @@ fn relation_expression_texts(relation: &proto::Relation) -> Vec<String> {
         Some(RelType::Join(node)) => node.join_condition.iter().collect(),
         _ => Vec::new(),
     };
-    expressions.into_iter().filter_map(spark_sql_text).collect()
+    expressions
+        .into_iter()
+        .filter_map(|expression| {
+            // `selectExpr` text: Spark places its errors within the text.
+            Some(match expression.expr_type.as_ref() {
+                Some(proto::expression::ExprType::ExpressionString(text)) => {
+                    format!("{EXPRESSION_STRING}{}", text.expression)
+                }
+                _ => spark_sql_text(expression)?,
+            })
+        })
+        .collect()
 }
+
+/// A planning error of a `selectExpr`/`expr` string in Spark's words,
+/// placed within the string.
+fn expression_string_error(error: datafusion::error::DataFusionError, text: &str) -> ConnectError {
+    spark_dataframe_error(error, &[format!("{EXPRESSION_STRING}{text}")])
+}
+
+/// Leads the text of a `selectExpr`/`expr` string in
+/// [`relation_expression_texts`] (dropped before parsing).
+pub(crate) const EXPRESSION_STRING: char = '\u{1}';
 
 /// A DataFrame analysis error in Spark's words: the SQL translator finds the
 /// failing call in a `SELECT` of the output names (parsed, never run).
@@ -20022,9 +20057,24 @@ pub(crate) fn spark_dataframe_text(message: &str, names: &[String]) -> Option<St
     if names.is_empty() {
         return None;
     }
-    let sql = format!("SELECT {}", names.join(", "));
+    // Where each name starts in the synthetic SQL, and whether it is a
+    // `selectExpr` text (its parentheses opened at that start).
+    let mut sql = String::from("SELECT ");
+    let mut spans = Vec::with_capacity(names.len());
+    for (index, name) in names.iter().enumerate() {
+        if index > 0 {
+            sql.push_str(", ");
+        }
+        let (string, name) = match name.strip_prefix(EXPRESSION_STRING) {
+            Some(name) => (true, name),
+            None => (false, name.as_str()),
+        };
+        spans.push((sql.len(), sql.len() + name.len(), string && !name.contains('\n')));
+        sql.push_str(name);
+    }
     let text = engine_sql::spark_sql_error(message, &sql)?;
-    // The synthetic SQL's `; line L pos P` means nothing to the caller.
+    // The synthetic SQL's `; line L pos P` means nothing to the caller,
+    // except within a `selectExpr` text: `line 1 pos` from its start.
     let mut text = text.as_str();
     let mut out = String::with_capacity(text.len());
     while let Some(at) = text.find("; line ") {
@@ -20033,7 +20083,17 @@ pub(crate) fn spark_dataframe_text(message: &str, names: &[String]) -> Option<St
         let digits = |s: &str| s.len() - s.trim_start_matches(|c: char| c.is_ascii_digit()).len();
         let line = digits(rest);
         match rest[line..].strip_prefix(" pos ") {
-            Some(pos) if line > 0 && digits(pos) > 0 => text = &pos[digits(pos)..],
+            Some(pos) if line > 0 && digits(pos) > 0 => {
+                let place: Option<usize> = (&rest[..line] == "1").then(|| pos[..digits(pos)].parse().ok()).flatten();
+                if let Some(place) = place {
+                    if let Some((start, _, _)) =
+                        spans.iter().find(|(start, end, string)| *string && place >= *start && place < *end)
+                    {
+                        out.push_str(&format!("; line 1 pos {}", place - start));
+                    }
+                }
+                text = &pos[digits(pos)..]
+            }
             _ => {
                 out.push_str("; line ");
                 text = rest;

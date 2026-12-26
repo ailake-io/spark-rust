@@ -2000,6 +2000,7 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
                         Some(text) => spark_status(status.code(), text),
                         None => status,
                     };
+                    let status = expression_parse_error(status, &dataframe_texts, sql_text.as_deref());
                     with_error_position(
                         status,
                         sql_text.as_deref(),
@@ -2080,9 +2081,14 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
                             plan: Some(plan.clone()),
                             ..Default::default()
                         };
+                        let sql = plan_sql_text(&request);
+                        let mut texts = Vec::new();
+                        if let Some(proto::plan::OpType::Root(relation)) = plan.op_type.as_ref() {
+                            crate::relation_tree_expression_texts(relation, &mut texts);
+                        }
                         with_error_position(
-                            connect_status(error),
-                            plan_sql_text(&request).as_deref(),
+                            expression_parse_error(connect_status(error), &texts, sql.as_deref()),
+                            sql.as_deref(),
                             &plan_origins(&request),
                             &session
                                 .connect
@@ -4447,6 +4453,83 @@ fn expression_string_position(name: &str, origins: &PlanOrigins) -> Option<Strin
     found.next().is_none().then_some(first)
 }
 
+/// The function an unresolved-routine or argument-count error names.
+fn routine_name(message: &str) -> Option<Option<&str>> {
+    if message.starts_with("[UNRESOLVED_ROUTINE]") && message.ends_with("SQLSTATE: 42883") {
+        Some(between_text(message, "routine `", "`"))
+    } else if message.starts_with("[WRONG_NUM_ARGS.") && message.ends_with("SQLSTATE: 42605") {
+        Some(between_text(message, "The `", "` requires"))
+    } else if message.starts_with("[NOT_A_SCALAR_FUNCTION]") && message.ends_with("SQLSTATE: 42887") {
+        Some(between_text(message, "] `", "` appears"))
+    } else {
+        None
+    }
+}
+
+/// `; line L pos P` of the first call of `name` in `sql`.
+fn routine_position(sql: &str, name: &str) -> Option<String> {
+    let (lower, name) = (sql.to_ascii_lowercase(), name.to_ascii_lowercase());
+    let at = lower.match_indices(&name).map(|(at, _)| at).find(|&at| {
+        !lower[..at].ends_with(|c: char| c.is_alphanumeric() || c == '_' || c == '.')
+            && lower[at + name.len()..].trim_start().starts_with('(')
+    })?;
+    let before = &sql[..at];
+    let line = before.matches('\n').count() + 1;
+    let pos = before.rsplit('\n').next().unwrap_or(before).chars().count();
+    Some(format!("; line {line} pos {pos}"))
+}
+
+/// Runtime errors Spark shows with their `== SQL ==` context.
+fn has_runtime_context(message: &str) -> bool {
+    (message.starts_with("[CAST_INVALID_INPUT]") && message.ends_with("SQLSTATE: 22018"))
+        || ((message.starts_with("[DIVIDE_BY_ZERO]") || message.starts_with("[REMAINDER_BY_ZERO]"))
+            && message.ends_with("SQLSTATE: 22012"))
+        || ((message.starts_with("[INVALID_ARRAY_INDEX]")
+            || message.starts_with("[INVALID_ARRAY_INDEX_IN_ELEMENT_AT]")
+            || message.starts_with("[ARITHMETIC_OVERFLOW]"))
+            && message.ends_with("SQLSTATE: 22003"))
+}
+
+/// A `selectExpr`/`expr` string's `ParseException` with Spark's context:
+/// the first string of the plan that does not parse.
+/// `texts` are the plan's [`crate::relation_tree_expression_texts`].
+fn expression_parse_error(status: Status, texts: &[String], sql: Option<&str>) -> Status {
+    if sql.is_some() {
+        return status;
+    }
+    let strings = || texts.iter().filter_map(|t| t.strip_prefix(crate::EXPRESSION_STRING));
+    // A runtime error raised within a string: its `== SQL ==` context there.
+    if has_runtime_context(status.message()) {
+        let context = strings().find_map(|text| {
+            // Found in `SELECT text`, shown within the text.
+            let sql = format!("SELECT {text}");
+            let (start, end) = runtime_error_fragment(status.message(), &sql)
+                .or_else(|| engine_sql::spark_runtime_fragment(status.message(), &sql))?;
+            Some(engine_sql::spark_sql_context(text, start.checked_sub(7)?, end.checked_sub(7)?))
+        });
+        return match context {
+            Some(context) => spark_status(status.code(), format!("{}{context}", status.message())),
+            None => status,
+        };
+    }
+    if let Some(Some(name)) = routine_name(status.message()) {
+        return match strings().find_map(|text| routine_position(text, name)) {
+            Some(suffix) => spark_status(status.code(), format!("{}{suffix}", status.message())),
+            None => status,
+        };
+    }
+    if !status.message().starts_with("[PARSE_SYNTAX_ERROR]") {
+        return status;
+    }
+    let failing = strings().find(|text| {
+        engine_sql::parse_spark_sql(&format!("SELECT {text}")).is_none()
+    });
+    match failing.and_then(|text| parse_error_text(status.message(), text)) {
+        Some(text) => spark_status(status.code(), text),
+        None => status,
+    }
+}
+
 fn with_error_position(
     status: Status,
     sql: Option<&str>,
@@ -4534,28 +4617,8 @@ fn with_error_position(
         return spark_status(status.code(), format!("{message};"));
     }
     // Spark points at the call: `; line L pos P`.
-    let routine =
-        if message.starts_with("[UNRESOLVED_ROUTINE]") && message.ends_with("SQLSTATE: 42883") {
-            Some(between_text(message, "routine `", "`"))
-        } else if message.starts_with("[WRONG_NUM_ARGS.") && message.ends_with("SQLSTATE: 42605") {
-            Some(between_text(message, "The `", "` requires"))
-        } else if message.starts_with("[NOT_A_SCALAR_FUNCTION]") && message.ends_with("SQLSTATE: 42887") {
-            Some(between_text(message, "] `", "` appears"))
-        } else {
-            None
-        };
-    if let Some(name) = routine {
-        let suffix = sql.zip(name).and_then(|(sql, name)| {
-            let (lower, name) = (sql.to_ascii_lowercase(), name.to_ascii_lowercase());
-            let at = lower.match_indices(&name).map(|(at, _)| at).find(|&at| {
-                !lower[..at].ends_with(|c: char| c.is_alphanumeric() || c == '_' || c == '.')
-                    && lower[at + name.len()..].trim_start().starts_with('(')
-            })?;
-            let before = &sql[..at];
-            let line = before.matches('\n').count() + 1;
-            let pos = before.rsplit('\n').next().unwrap_or(before).chars().count();
-            Some(format!("; line {line} pos {pos}"))
-        });
+    if let Some(name) = routine_name(message) {
+        let suffix = sql.zip(name).and_then(|(sql, name)| routine_position(sql, name));
         if let Some(suffix) = suffix {
             return spark_status(status.code(), format!("{message}{suffix}"));
         }
@@ -4585,16 +4648,7 @@ fn with_error_position(
             .unwrap_or_else(|| ";".to_owned());
         return spark_status(status.code(), format!("{message}{place}"));
     }
-    let runtime = (message.starts_with("[CAST_INVALID_INPUT]")
-        && message.ends_with("SQLSTATE: 22018"))
-        || ((message.starts_with("[DIVIDE_BY_ZERO]")
-            || message.starts_with("[REMAINDER_BY_ZERO]"))
-            && message.ends_with("SQLSTATE: 22012"))
-        || ((message.starts_with("[INVALID_ARRAY_INDEX]")
-            || message.starts_with("[INVALID_ARRAY_INDEX_IN_ELEMENT_AT]")
-            || message.starts_with("[ARITHMETIC_OVERFLOW]"))
-            && message.ends_with("SQLSTATE: 22003"));
-    if runtime {
+    if has_runtime_context(message) {
         let fragment = sql.and_then(|sql| {
             runtime_error_fragment(message, sql)
                 .or_else(|| engine_sql::spark_runtime_fragment(message, sql))

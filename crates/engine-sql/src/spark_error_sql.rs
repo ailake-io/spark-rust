@@ -512,6 +512,15 @@ fn start(sql: &str, expr: &Expr) -> Option<usize> {
             expr: inner,
             ..
         } => start(sql, inner),
+        // `substring(x, 1)` / `trim(x)`: sqlparser spans only the argument;
+        // the call starts at the word before its `(`.
+        Expr::Substring { expr: inner, .. } | Expr::Trim { expr: inner, trim_where: None, .. } => {
+            let at = before_space(sql, start(sql, inner)?);
+            let open = sql[..at].strip_suffix('(')?;
+            let open = open.trim_end();
+            let word = open.len() - open.trim_end_matches(|c: char| c.is_ascii_alphanumeric() || c == '_').len();
+            (word > 0).then(|| open.len() - word)
+        }
         // `struct(1)`: sqlparser spans only the values.
         Expr::Struct { values, .. } => {
             let at = before_space(sql, start(sql, values.first()?)?);
