@@ -493,6 +493,8 @@ pub struct ConnectSession {
     temp_functions: Arc<std::sync::Mutex<std::collections::BTreeMap<String, String>>>,
     /// The server-side id the session's uploaded class files are kept under.
     artifact_session: Arc<std::sync::OnceLock<String>>,
+    /// The client-side streaming listener bus, while a client listens.
+    pub(crate) listener_bus: streaming::ListenerBus,
     /// `DECLARE VARIABLE` values by lowercase name (`system.session`).
     session_variables: Arc<std::sync::Mutex<Vec<(String, datafusion::common::ScalarValue)>>>,
     /// Python UDTFs registered by name through Spark Connect.
@@ -893,6 +895,11 @@ impl ConnectSession {
         let _ = self.artifact_session.set(id.to_owned());
     }
 
+    /// The id this session's class artifacts are stored under.
+    pub(crate) fn artifact_session_id(&self) -> &str {
+        self.artifact_session.get().map(String::as_str).unwrap_or("unassigned")
+    }
+
     /// This session's uploaded class files (`<artifacts>/sessions/<id>/classes`).
     pub(crate) fn class_artifact_dir(&self) -> Option<std::path::PathBuf> {
         let id = self.artifact_session.get()?;
@@ -927,6 +934,7 @@ impl ConnectSession {
             file_view_relations: Arc::default(),
             temp_functions: Arc::default(),
             artifact_session: Arc::default(),
+            listener_bus: Arc::default(),
             session_variables: Arc::default(),
             registered_udtf: Arc::default(),
             python_udf_names: Arc::default(),
@@ -959,6 +967,7 @@ impl ConnectSession {
             file_view_relations: Arc::default(),
             temp_functions: Arc::default(),
             artifact_session: Arc::default(),
+            listener_bus: Arc::default(),
             session_variables: Arc::default(),
             registered_udtf: Arc::default(),
             python_udf_names: Arc::default(),

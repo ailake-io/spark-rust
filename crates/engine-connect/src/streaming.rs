@@ -31,11 +31,17 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::sync::Notify;
 
+/// A session's streaming listener bus: present while a client listens
+/// (StreamingQueryListenerBusCommand), fed with the session's query events.
+pub(crate) type ListenerBus =
+    Arc<std::sync::Mutex<Option<tokio::sync::broadcast::Sender<proto::StreamingQueryListenerEvent>>>>;
+
 #[derive(Debug)]
 pub(crate) struct StreamingQueryHandle {
     pub id: String,
     pub run_id: String,
     pub name: Option<String>,
+    listener_bus: ListenerBus,
     stopped: AtomicBool,
     force_cycle: AtomicBool,
     status: std::sync::RwLock<String>,
@@ -56,11 +62,12 @@ pub(crate) struct StreamingQueryHandle {
 }
 
 impl StreamingQueryHandle {
-    fn new(id: String, run_id: String, name: Option<String>) -> Self {
+    fn new(id: String, run_id: String, name: Option<String>, listener_bus: ListenerBus) -> Self {
         Self {
             id,
             run_id,
             name,
+            listener_bus,
             stopped: AtomicBool::new(false),
             force_cycle: AtomicBool::new(false),
             status: std::sync::RwLock::new("ACTIVE".to_string()),
@@ -94,9 +101,42 @@ impl StreamingQueryHandle {
     }
 
     fn set_status(&self, status: &str) {
+        let terminated_now = status == "TERMINATED" && !self.is_terminated();
         if let Ok(mut guard) = self.status.write() {
             *guard = status.to_string();
         }
+        if terminated_now {
+            // Spark's QueryTerminatedEvent.
+            let json = serde_json::json!({
+                "id": self.id,
+                "runId": self.run_id,
+                "exception": self.exception_message(),
+                "errorClassOnException": serde_json::Value::Null,
+            });
+            self.emit(proto::StreamingQueryEventType::QueryTerminatedEvent, json.to_string());
+        }
+    }
+
+    /// Posts an event to the session's listener bus, when a client listens.
+    fn emit(&self, kind: proto::StreamingQueryEventType, json: String) {
+        if let Some(bus) = self.listener_bus.lock().ok().and_then(|bus| bus.clone()) {
+            let _ = bus.send(proto::StreamingQueryListenerEvent { event_json: json, event_type: kind as i32 });
+        }
+    }
+
+    /// Spark's QueryStartedEvent of this query.
+    fn started_event_json(&self) -> String {
+        let now_millis = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as i64);
+        serde_json::json!({
+            "id": self.id,
+            "runId": self.run_id,
+            "name": self.name,
+            "timestamp": format_iso8601_z(now_millis),
+            "jobTags": [],
+        })
+        .to_string()
     }
 
     fn set_message(&self, message: &str) {
@@ -134,6 +174,8 @@ impl StreamingQueryHandle {
     }
 
     fn push_progress(&self, json: String) {
+        // Spark's QueryProgressEvent: {"progress": <StreamingQueryProgress>}.
+        self.emit(proto::StreamingQueryEventType::QueryProgressEvent, format!("{{\"progress\":{json}}}"));
         if let Ok(mut progress) = self.progress.write() {
             progress.push(json);
             if progress.len() > 100 {
@@ -4351,7 +4393,9 @@ impl ConnectSession {
             id.clone(),
             run_id.clone(),
             name.clone(),
+            self.listener_bus.clone(),
         ));
+        let started_event_json = handle.started_event_json();
         if let Ok(mut slot) = handle.input.write() {
             *slot = Some(input.clone());
         }
@@ -4376,7 +4420,7 @@ impl ConnectSession {
             return Ok(proto::WriteStreamOperationStartResult {
                 query_id: Some(result_instance_id),
                 name: name.clone().unwrap_or_default(),
-                query_started_event_json: None,
+                query_started_event_json: Some(started_event_json),
             });
         }
         tokio::spawn(async move {
@@ -4406,7 +4450,8 @@ impl ConnectSession {
         Ok(proto::WriteStreamOperationStartResult {
             query_id: Some(result_instance_id),
             name: name.clone().unwrap_or_default(),
-            query_started_event_json: None,
+            // The client posts it to its own listeners (Spark 4 clients).
+            query_started_event_json: Some(started_event_json),
         })
     }
 
@@ -6289,6 +6334,8 @@ async fn write_sink(
             }
             Ok(())
         }
+        // Spark's NoopTable: the batch runs, its rows are dropped.
+        "noop" => Ok(()),
         "table" => {
             let table = table_name.as_deref().ok_or_else(|| {
                 ConnectError::UnsupportedPlan("table streaming sink requires a table name".into())

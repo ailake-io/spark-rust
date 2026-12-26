@@ -155,6 +155,20 @@ pub(crate) fn artifact_path(name: &str) -> Result<std::path::PathBuf, Status> {
     Ok(path)
 }
 
+/// Where a client's artifact `name` is stored: class files (`classes/...`)
+/// under `sessions/<session>/classes/`, the rest as named. `sessions` is
+/// the server's namespace: a client name may never start there.
+fn stored_artifact_name(name: &str, session: &str) -> Result<String, Status> {
+    let first = std::path::Path::new(name).components().next();
+    if matches!(first, Some(std::path::Component::Normal(part)) if part == "sessions") {
+        return Err(Status::invalid_argument(format!("invalid artifact name '{name}'")));
+    }
+    Ok(match name.strip_prefix("classes/") {
+        Some(rest) => format!("sessions/{session}/classes/{rest}"),
+        None => name.to_owned(),
+    })
+}
+
 /// Cache payloads never use the shared JAR/file directory: they belong to one session.
 enum ArtifactSink {
     File(std::fs::File),
@@ -177,12 +191,8 @@ impl ArtifactUpload {
                 .map_err(|error| Status::invalid_argument(error.to_string()))?;
             ArtifactSink::Cache(Vec::new())
         } else {
-            let stored = match name.strip_prefix("classes/") {
-                Some(rest) => format!("sessions/{session}/classes/{rest}"),
-                None => name.clone(),
-            };
             ArtifactSink::File(
-                std::fs::File::create(artifact_path(&stored)?)
+                std::fs::File::create(artifact_path(&stored_artifact_name(&name, session)?)?)
                     .map_err(|error| Status::internal(error.to_string()))?,
             )
         };
@@ -422,7 +432,8 @@ impl SparkConnectServer {
         {
             configs.insert("spark.sql.session.timeZone".into(), timezone);
         }
-        connect.set_artifact_session(&server_side_session_id);
+        // Its own random id: the server-side session id is shown in job names.
+        connect.set_artifact_session(&Uuid::new_v4().to_string());
         let created = Arc::new(SessionState {
             connect,
             server_side_session_id,
@@ -1927,16 +1938,14 @@ impl SparkConnectServer {
     }
 }
 
-#[tonic::async_trait]
-impl proto::spark_connect_service_server::SparkConnectService for SparkConnectServer {
-    type ExecutePlanStream = Iter<std::vec::IntoIter<Result<proto::ExecutePlanResponse, Status>>>;
-    type ReattachExecuteStream =
-        Iter<std::vec::IntoIter<Result<proto::ExecutePlanResponse, Status>>>;
+/// An ExecutePlan answer built whole (all but the listener bus).
+type ExecutePlanBatch = Iter<std::vec::IntoIter<Result<proto::ExecutePlanResponse, Status>>>;
 
-    async fn execute_plan(
+impl SparkConnectServer {
+    async fn execute_plan_batch(
         &self,
         request: Request<proto::ExecutePlanRequest>,
-    ) -> Result<Response<Self::ExecutePlanStream>, Status> {
+    ) -> Result<Response<ExecutePlanBatch>, Status> {
         use tokio_stream::StreamExt;
         let mut request = request;
         let caller = request
@@ -2061,6 +2070,96 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
             responses.insert(index, Ok(controls));
         }
         Ok(Response::new(tokio_stream::iter(responses)))
+    }
+
+    /// `StreamingQueryListenerBusCommand`: adding the bus answers
+    /// `listener_bus_listener_added` and then keeps the response open with
+    /// the session's query events until the bus is removed (Spark 4 clients
+    /// run their listeners themselves); removing it closes that stream.
+    fn listener_bus_stream(
+        &self,
+        request: &Request<proto::ExecutePlanRequest>,
+    ) -> Result<Option<std::pin::Pin<Box<dyn tokio_stream::Stream<Item = Result<proto::ExecutePlanResponse, Status>> + Send>>>, Status> {
+        let message = request.get_ref();
+        let Some(proto::plan::OpType::Command(command)) = message.plan.as_ref().and_then(|p| p.op_type.as_ref()) else {
+            return Ok(None);
+        };
+        let Some(proto::command::CommandType::StreamingQueryListenerBusCommand(bus)) = command.command_type.as_ref() else {
+            return Ok(None);
+        };
+        let caller = request.extensions().get::<Caller>().cloned().unwrap_or_default();
+        let session = self.session(&caller, &message.session_id, message.user_context.as_ref())?;
+        let operation_id = message.operation_id.clone().unwrap_or_else(|| Uuid::new_v4().to_string());
+        let (session_id, server_side) = (message.session_id.clone(), session.server_side_session_id.clone());
+        let response = {
+            let (session_id, server_side, operation_id) = (session_id.clone(), server_side.clone(), operation_id.clone());
+            move |events: Vec<proto::StreamingQueryListenerEvent>, added: Option<bool>| proto::ExecutePlanResponse {
+                session_id: session_id.clone(),
+                server_side_session_id: server_side.clone(),
+                operation_id: operation_id.clone(),
+                response_id: Uuid::new_v4().to_string(),
+                metrics: None,
+                observed_metrics: Vec::new(),
+                schema: None,
+                response_type: Some(proto::execute_plan_response::ResponseType::StreamingQueryListenerEventsResult(
+                    proto::StreamingQueryListenerEventsResult { events, listener_bus_listener_added: added },
+                )),
+            }
+        };
+        let complete = result_complete_response(&session_id, &server_side, &operation_id);
+        let mut slot = session
+            .connect
+            .listener_bus
+            .lock()
+            .map_err(|_| Status::internal("listener bus lock is poisoned"))?;
+        use proto::streaming_query_listener_bus_command::Command;
+        match bus.command {
+            Some(Command::RemoveListenerBusListener(true)) => {
+                // Dropping the sender ends the open event stream.
+                *slot = None;
+                Ok(Some(Box::pin(tokio_stream::iter(vec![Ok(complete)]))))
+            }
+            Some(Command::AddListenerBusListener(true)) => {
+                let receiver = slot.get_or_insert_with(|| tokio::sync::broadcast::channel(1024).0).subscribe();
+                let added = tokio_stream::iter(vec![Ok(response(Vec::new(), Some(true)))]);
+                let events = futures::stream::unfold(Some(receiver), move |state| {
+                    let response = response.clone();
+                    async move {
+                        let mut receiver = state?;
+                        loop {
+                            match receiver.recv().await {
+                                Ok(event) => return Some((Ok(response(vec![event], None)), Some(receiver))),
+                                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                                Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+                            }
+                        }
+                    }
+                });
+                let done = tokio_stream::iter(vec![Ok(complete)]);
+                use tokio_stream::StreamExt as _;
+                Ok(Some(Box::pin(added.chain(events).chain(done))))
+            }
+            _ => Ok(Some(Box::pin(tokio_stream::iter(vec![Ok(complete)])))),
+        }
+    }
+}
+
+#[tonic::async_trait]
+impl proto::spark_connect_service_server::SparkConnectService for SparkConnectServer {
+    type ExecutePlanStream =
+        std::pin::Pin<Box<dyn tokio_stream::Stream<Item = Result<proto::ExecutePlanResponse, Status>> + Send>>;
+    type ReattachExecuteStream =
+        Iter<std::vec::IntoIter<Result<proto::ExecutePlanResponse, Status>>>;
+
+    async fn execute_plan(
+        &self,
+        request: Request<proto::ExecutePlanRequest>,
+    ) -> Result<Response<Self::ExecutePlanStream>, Status> {
+        if let Some(stream) = self.listener_bus_stream(&request)? {
+            return Ok(Response::new(stream));
+        }
+        let response = self.execute_plan_batch(request).await?;
+        Ok(response.map(|stream| Box::pin(stream) as Self::ExecutePlanStream))
     }
 
     async fn analyze_plan(
@@ -2599,7 +2698,7 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
             match message.payload {
                 Some(Payload::Batch(batch)) => {
                     for artifact in batch.artifacts {
-                        let mut upload = ArtifactUpload::new(artifact.name, &session.server_side_session_id)?;
+                        let mut upload = ArtifactUpload::new(artifact.name, session.connect.artifact_session_id())?;
                         if let Some(data) = artifact.data.as_ref() {
                             upload.write(data)?;
                         }
@@ -2610,7 +2709,7 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
                     if let Some(upload) = chunked.take() {
                         summaries.push(upload.finish(&session.connect)?);
                     }
-                    let mut upload = ArtifactUpload::new(begin.name, &session.server_side_session_id)?;
+                    let mut upload = ArtifactUpload::new(begin.name, session.connect.artifact_session_id())?;
                     if let Some(data) = begin.initial_chunk.as_ref() {
                         upload.write(data)?;
                     }
@@ -2663,7 +2762,10 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
                 let exists = if let Some(hash) = name.strip_prefix("cache/") {
                     session.connect.local_relation_artifacts.contains(hash)
                 } else {
-                    artifact_path(name).map(|p| p.exists()).unwrap_or(false)
+                    stored_artifact_name(name, session.connect.artifact_session_id())
+                        .and_then(|stored| artifact_path(&stored))
+                        .map(|p| p.exists())
+                        .unwrap_or(false)
                 };
                 (
                     name.clone(),
