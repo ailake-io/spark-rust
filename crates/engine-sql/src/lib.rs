@@ -75,7 +75,7 @@ mod space;
 mod spark_aes;
 mod spark_ailake;
 pub mod spark_avro;
-mod spark_rebase;
+pub mod spark_rebase;
 mod spark_initcap;
 mod spark_regex;
 mod spark_extract_value;
@@ -162,6 +162,11 @@ const RETAINED_SPARK_CONFIGS: &[&str] = &[
     "spark.sql.avro.zstandard.bufferPool.enabled",
     "spark.sql.avro.datetimeRebaseModeInWrite",
     "spark.sql.avro.filterPushdown.enabled",
+    "spark.sql.parquet.outputTimestampType",
+    "spark.sql.parquet.datetimeRebaseModeInWrite",
+    "spark.sql.parquet.datetimeRebaseModeInRead",
+    "spark.sql.parquet.int96RebaseModeInWrite",
+    "spark.sql.parquet.int96RebaseModeInRead",
     "spark.sql.orc.compression.codec",
 ];
 
@@ -20058,6 +20063,11 @@ impl NativeSession {
             "spark.sql.avro.zstandard.level" => Some("3".to_string()),
             "spark.sql.avro.zstandard.bufferPool.enabled" => Some("false".to_string()),
             "spark.sql.avro.datetimeRebaseModeInWrite" => Some("CORRECTED".to_string()),
+            "spark.sql.parquet.outputTimestampType" => Some("INT96".to_string()),
+            "spark.sql.parquet.datetimeRebaseModeInWrite"
+            | "spark.sql.parquet.datetimeRebaseModeInRead"
+            | "spark.sql.parquet.int96RebaseModeInWrite"
+            | "spark.sql.parquet.int96RebaseModeInRead" => Some("CORRECTED".to_string()),
             "spark.sql.avro.filterPushdown.enabled" => Some("true".to_string()),
             "spark.sql.orc.compression.codec" => Some("zstd".to_string()),
             "spark.sql.adaptive.enabled" | "spark.sql.adaptive.coalescePartitions.enabled" => {
@@ -20301,7 +20311,20 @@ impl NativeSession {
                     _ => Err(invalid("TYPE_MISMATCH", "Valid values are 'true' or 'false'.")),
                 };
             }
-            "spark.sql.avro.datetimeRebaseModeInWrite" => {
+            "spark.sql.parquet.outputTimestampType" => {
+                return match value.to_ascii_uppercase().as_str() {
+                    "INT96" | "TIMESTAMP_MICROS" | "TIMESTAMP_MILLIS" => Ok(()),
+                    _ => Err(invalid(
+                        "OUT_OF_RANGE_OF_OPTIONS",
+                        "It should be one of 'INT96, TIMESTAMP_MICROS, TIMESTAMP_MILLIS'.",
+                    )),
+                };
+            }
+            "spark.sql.avro.datetimeRebaseModeInWrite"
+            | "spark.sql.parquet.datetimeRebaseModeInWrite"
+            | "spark.sql.parquet.datetimeRebaseModeInRead"
+            | "spark.sql.parquet.int96RebaseModeInWrite"
+            | "spark.sql.parquet.int96RebaseModeInRead" => {
                 return match value.to_ascii_uppercase().as_str() {
                     "EXCEPTION" | "LEGACY" | "CORRECTED" => Ok(()),
                     _ => Err(invalid(

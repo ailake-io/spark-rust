@@ -11654,7 +11654,7 @@ impl ConnectSession {
         if self.restricted {
             return Err(restricted_error("reading files"));
         }
-        self.read_selected_files_with("Avro", files, schema, Some(avro)).await
+        self.read_selected_files_with("Avro", files, schema, Some(avro), None).await
     }
 
     async fn read_selected_files(
@@ -11663,7 +11663,7 @@ impl ConnectSession {
         files: Vec<file_selection::SelectedFile>,
         schema: Option<SchemaRef>,
     ) -> Result<NativeQuery, ConnectError> {
-        self.read_selected_files_with(format_name, files, schema, None).await
+        self.read_selected_files_with(format_name, files, schema, None, None).await
     }
 
     async fn read_selected_files_with(
@@ -11672,6 +11672,7 @@ impl ConnectSession {
         files: Vec<file_selection::SelectedFile>,
         schema: Option<SchemaRef>,
         avro: Option<&engine_sql::spark_avro::AvroFileOptions>,
+        parquet_rebase: Option<&engine_sql::spark_rebase::ParquetReadRebase>,
     ) -> Result<NativeQuery, ConnectError> {
         if files.is_empty() {
             if let Some(schema) = schema {
@@ -11735,9 +11736,17 @@ impl ConnectSession {
                     .read_text_with_wholetext(&file.path, whole == "Whole")
                     .map_err(ConnectError::Sql)?
             } else {
-                self.sql
+                let mut query = self
+                    .sql
                     .read_parquet_with_schema(&file.path, file_schema.clone())
-                    .await?
+                    .await?;
+                let rebase = parquet_rebase
+                    .and_then(|policy| engine_sql::spark_rebase::parquet_file_rebase(&file.path, policy).ok().flatten());
+                if let Some(rebase) = rebase {
+                    let columns = engine_sql::spark_rebase::parquet_rebase_columns(&query.arrow_schema(), &rebase);
+                    query = query.with_columns(columns)?;
+                }
+                query
             };
             for (column, data_type) in columns.iter().zip(&types) {
                 let value = file
@@ -12033,22 +12042,23 @@ impl ConnectSession {
                     .iter()
                     .map(|(key, value)| (key.to_ascii_lowercase(), value.as_str()))
                     .collect::<HashMap<_, _>>();
-                // Spark ignores unknown options; refuse only known ones whose
-                // effect is not implemented (legacy calendar rebasing).
-                let unsupported = without_foreign_options("parquet", &lowered)
-                    .into_iter()
-                    .filter(|(key, value)| {
-                        matches!(key.as_str(), "datetimerebasemode" | "int96rebasemode")
-                            && !value.eq_ignore_ascii_case("CORRECTED")
-                    })
-                    .map(|(key, _)| key)
-                    .collect::<Vec<_>>();
-                if !unsupported.is_empty() {
-                    return Err(ConnectError::UnsupportedPlan(format!(
-                        "native Parquet reader does not yet support options: {}",
-                        unsupported.join(", ")
-                    )));
-                }
+                let mode = |option: &str, conf: &str| {
+                    engine_sql::spark_rebase::RebaseMode::parse(
+                        &lowered
+                            .get(option)
+                            .map(|value| value.to_string())
+                            .or_else(|| self.sql.get_spark_config(conf))
+                            .unwrap_or_default(),
+                    )
+                };
+                let rebase_policy = engine_sql::spark_rebase::ParquetReadRebase {
+                    datetime: mode("datetimerebasemode", "spark.sql.parquet.datetimeRebaseModeInRead"),
+                    int96: mode("int96rebasemode", "spark.sql.parquet.int96RebaseModeInRead"),
+                    session_time_zone: self
+                        .sql
+                        .get_spark_config("spark.sql.session.timeZone")
+                        .unwrap_or_else(|| "UTC".to_owned()),
+                };
                 let schema = schema.map(parse_spark_schema).transpose()?;
                 // Spark's first task reads the largest file.
                 let largest = schema.as_ref().and_then(|_| {
@@ -12081,12 +12091,33 @@ impl ConnectSession {
                     }
                     Arc::new(datafusion::arrow::datatypes::Schema::new_with_metadata(fields, schema.metadata().clone()))
                 });
-                let mut query = match file_selection::select_files(path, &lowered)
-                    .map_err(ConnectError::UnsupportedPlan)?
-                {
-                    None => self.sql.read_parquet_with_schema(path, read_schema).await?,
-                    Some(files) => self.read_selected_files("Parquet", files, read_schema).await?,
+                let selected = file_selection::select_files(path, &lowered).map_err(ConnectError::UnsupportedPlan)?;
+                let mut query = match selected.clone() {
+                    None => self.sql.read_parquet_with_schema(path, read_schema.clone()).await?,
+                    Some(files) => self.read_selected_files("Parquet", files, read_schema.clone()).await?,
                 };
+                // Files written in the hybrid calendar (Spark 2.x, LEGACY
+                // writes, or by policy) are read file by file, rebased.
+                // ponytail: local files only; object-store files read as stored.
+                let datetimes = query
+                    .arrow_schema()
+                    .fields()
+                    .iter()
+                    .any(|field| engine_sql::spark_rebase::has_datetimes(field.data_type()));
+                if datetimes && !engine_sql::is_object_store_path(path) {
+                    let files = match selected {
+                        Some(files) => files,
+                        None => file_selection::list_files(path, &lowered).unwrap_or_default(),
+                    };
+                    let rebased = files.iter().any(|file| {
+                        matches!(engine_sql::spark_rebase::parquet_file_rebase(&file.path, &rebase_policy), Ok(Some(_)))
+                    });
+                    if rebased {
+                        query = self
+                            .read_selected_files_with("Parquet", files, read_schema.clone(), None, Some(&rebase_policy))
+                            .await?;
+                    }
+                }
                 if let (Some(schema), false) = (&schema, reinterpret.is_empty()) {
                     let columns = reinterpret
                         .iter()

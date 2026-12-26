@@ -219,3 +219,242 @@ mod tests {
         }
     }
 }
+
+/// A datasource's datetime rebase mode (`LegacyBehaviorPolicy`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RebaseMode {
+    Corrected,
+    Legacy,
+    Exception,
+}
+
+impl RebaseMode {
+    /// Unknown values were refused when the conf or option was set.
+    pub fn parse(value: &str) -> Self {
+        match value.trim().to_ascii_uppercase().as_str() {
+            "LEGACY" => Self::Legacy,
+            "EXCEPTION" => Self::Exception,
+            _ => Self::Corrected,
+        }
+    }
+}
+
+/// `QueryExecutionErrors.sparkUpgradeInReadingDatesError`.
+pub fn read_ancient_datetime(format: &str, config: &str, option: &str) -> datafusion::common::DataFusionError {
+    datafusion::common::DataFusionError::Execution(format!(
+        "[INCONSISTENT_BEHAVIOR_CROSS_VERSION.READ_ANCIENT_DATETIME] You may get a different result due to the upgrading to Spark >= 3.0: reading dates before 1582-10-15 or timestamps before 1900-01-01T00:00:00Z from {format} files can be ambiguous, as the files may be written by\nSpark 2.x or legacy versions of Hive, which uses a legacy hybrid calendar that is different from Spark 3.0+'s Proleptic Gregorian calendar.\nSee more details in SPARK-31404.\nYou can set the SQL config \"{config}\" or the datasource option \"{option}\" to \"LEGACY\" to rebase the datetime values w.r.t. the calendar difference during reading.\nTo read the datetime values as it is, set the SQL config or the datasource option to \"CORRECTED\". SQLSTATE: 42K0B"
+    ))
+}
+
+/// `QueryExecutionErrors.sparkUpgradeInWritingDatesError`, as the cause
+/// of a task write failure.
+pub fn write_ancient_datetime(format: &str, config: &str) -> String {
+    format!(
+        "org.apache.spark.SparkUpgradeException: [INCONSISTENT_BEHAVIOR_CROSS_VERSION.WRITE_ANCIENT_DATETIME] You may get a different result due to the upgrading to Spark >= 3.0:\nwriting dates before 1582-10-15 or timestamps before 1900-01-01T00:00:00Z into {format} files can be dangerous, as the files may be read by Spark 2.x or legacy versions of Hive later, which uses a legacy hybrid calendar that is different from Spark 3.0+'s Proleptic Gregorian calendar.\nSee more details in SPARK-31404.\nYou can set \"{config}\" to \"LEGACY\" to rebase the datetime values w.r.t. the calendar difference during writing, to get maximum interoperability.\nOr set the config to \"CORRECTED\" to write the datetime values as it is, if you are sure that the written files will only be read by Spark 3.0+ or other systems that use Proleptic Gregorian calendar. SQLSTATE: 42K0B"
+    )
+}
+
+type DayFn<'a> = &'a dyn Fn(i32) -> datafusion::common::Result<i32>;
+type MicrosFn<'a> = &'a dyn Fn(i64) -> datafusion::common::Result<i64>;
+
+/// `array` with every date (`days`) and TIMESTAMP (`micros`, microsecond
+/// UTC instants) value mapped, at any depth; TIMESTAMP_NTZ is untouched.
+pub fn map_datetimes(
+    array: &datafusion::arrow::array::ArrayRef,
+    days: DayFn,
+    micros: MicrosFn,
+) -> datafusion::common::Result<datafusion::arrow::array::ArrayRef> {
+    use datafusion::arrow::array::{Array, AsArray, ListArray, MapArray, StructArray};
+    use datafusion::arrow::datatypes::{DataType, Date32Type, TimeUnit, TimestampMicrosecondType};
+    use std::sync::Arc;
+    let arrow = |e: datafusion::common::DataFusionError| datafusion::arrow::error::ArrowError::ComputeError(e.to_string());
+    let back = |e: datafusion::arrow::error::ArrowError| datafusion::common::DataFusionError::Execution(
+        e.to_string().trim_start_matches("Compute error: ").to_owned(),
+    );
+    Ok(match array.data_type() {
+        DataType::Date32 => Arc::new(array.as_primitive::<Date32Type>().try_unary::<_, Date32Type, _>(|d| days(d).map_err(arrow)).map_err(back)?),
+        DataType::Timestamp(TimeUnit::Microsecond, Some(zone)) => Arc::new(
+            array
+                .as_primitive::<TimestampMicrosecondType>()
+                .try_unary::<_, TimestampMicrosecondType, _>(|m| micros(m).map_err(arrow))
+                .map_err(back)?
+                .with_timezone(zone.clone()),
+        ),
+        DataType::Timestamp(TimeUnit::Millisecond, Some(zone)) => Arc::new(
+            array
+                .as_primitive::<datafusion::arrow::datatypes::TimestampMillisecondType>()
+                .try_unary::<_, datafusion::arrow::datatypes::TimestampMillisecondType, _>(|m| {
+                    // Spark rebases the microseconds; the switches are whole seconds.
+                    micros(m * 1000).map(|v| v.div_euclid(1000)).map_err(arrow)
+                })
+                .map_err(back)?
+                .with_timezone(zone.clone()),
+        ),
+        DataType::Struct(fields) => {
+            let s = array.as_struct();
+            let columns = s.columns().iter().map(|c| map_datetimes(c, days, micros)).collect::<datafusion::common::Result<Vec<_>>>()?;
+            Arc::new(StructArray::try_new(fields.clone(), columns, s.nulls().cloned())?)
+        }
+        DataType::List(item) => {
+            let l = array.as_list::<i32>();
+            Arc::new(ListArray::try_new(item.clone(), l.offsets().clone(), map_datetimes(l.values(), days, micros)?, l.nulls().cloned())?)
+        }
+        DataType::Map(entries, sorted) => {
+            let m = array.as_map();
+            let entries_array = map_datetimes(&(Arc::new(m.entries().clone()) as datafusion::arrow::array::ArrayRef), days, micros)?;
+            Arc::new(MapArray::try_new(entries.clone(), m.offsets().clone(), entries_array.as_struct().clone(), m.nulls().cloned(), *sorted)?)
+        }
+        _ => array.clone(),
+    })
+}
+
+/// Whether `data_type` holds dates or TIMESTAMPs at any depth.
+pub fn has_datetimes(data_type: &datafusion::arrow::datatypes::DataType) -> bool {
+    use datafusion::arrow::datatypes::DataType;
+    match data_type {
+        DataType::Date32 | DataType::Timestamp(_, Some(_)) => true,
+        DataType::Struct(fields) => fields.iter().any(|f| has_datetimes(f.data_type())),
+        DataType::List(f) | DataType::LargeList(f) | DataType::Map(f, _) => has_datetimes(f.data_type()),
+        _ => false,
+    }
+}
+
+/// Spark's Parquet read policy: `spark.sql.parquet.datetimeRebaseModeInRead`
+/// and `int96RebaseModeInRead` (or the `datetimeRebaseMode` and
+/// `int96RebaseMode` options), for files that do not say how they were written.
+#[derive(Clone, Debug)]
+pub struct ParquetReadRebase {
+    pub datetime: RebaseMode,
+    pub int96: RebaseMode,
+    pub session_time_zone: String,
+}
+
+/// How one Parquet file's values are read (`DataSourceUtils.datetimeRebaseSpec`
+/// / `int96RebaseSpec`).
+#[derive(Clone, Debug)]
+pub struct ParquetFileRebase {
+    datetime: RebaseMode,
+    int96: RebaseMode,
+    time_zone: String,
+    int96_columns: std::collections::HashSet<String>,
+}
+
+/// `path`'s rebase, or `None` when its values are read as stored.
+pub fn parquet_file_rebase(
+    path: &str,
+    policy: &ParquetReadRebase,
+) -> datafusion::common::Result<Option<ParquetFileRebase>> {
+    use datafusion::parquet::file::reader::{FileReader, SerializedFileReader};
+    let file = std::fs::File::open(path)?;
+    let reader = SerializedFileReader::new(file)?;
+    let metadata = reader.metadata().file_metadata();
+    let entries = metadata.key_value_metadata().cloned().unwrap_or_default();
+    let meta = |key: &str| {
+        entries.iter().find(|entry| entry.key == key).map(|entry| entry.value.clone().unwrap_or_default())
+    };
+    let version = meta("org.apache.spark.version");
+    let spec = |min: &str, legacy_key: &str, configured: RebaseMode| match &version {
+        Some(version) if version.as_str() < min || meta(legacy_key).is_some() => RebaseMode::Legacy,
+        Some(_) => RebaseMode::Corrected,
+        None => configured,
+    };
+    let datetime = spec("3.0.0", "org.apache.spark.legacyDateTime", policy.datetime);
+    let int96 = spec("3.1.0", "org.apache.spark.legacyINT96", policy.int96);
+    let int96_columns = metadata
+        .schema_descr()
+        .columns()
+        .iter()
+        .filter(|column| column.physical_type() == datafusion::parquet::basic::Type::INT96)
+        .filter_map(|column| column.path().parts().first().cloned())
+        .collect::<std::collections::HashSet<_>>();
+    if datetime == RebaseMode::Corrected && (int96 == RebaseMode::Corrected || int96_columns.is_empty()) {
+        return Ok(None);
+    }
+    Ok(Some(ParquetFileRebase {
+        datetime,
+        int96,
+        time_zone: meta("org.apache.spark.timeZone").unwrap_or_else(|| policy.session_time_zone.clone()),
+        int96_columns,
+    }))
+}
+
+/// The columns of `schema` (one file's) that `rebase` changes, as
+/// replacement expressions.
+// ponytail: one timestamp mode per top-level column; a struct mixing INT96
+// and INT64 timestamps takes the INT96 mode for both.
+pub fn parquet_rebase_columns(
+    schema: &datafusion::arrow::datatypes::Schema,
+    rebase: &ParquetFileRebase,
+) -> Vec<(String, datafusion::logical_expr::Expr)> {
+    schema
+        .fields()
+        .iter()
+        .filter(|field| has_datetimes(field.data_type()))
+        .filter_map(|field| {
+            let int96 = rebase.int96_columns.contains(field.name());
+            let ts = if int96 { rebase.int96 } else { rebase.datetime };
+            if rebase.datetime == RebaseMode::Corrected && ts == RebaseMode::Corrected {
+                return None;
+            }
+            let udf = datafusion::logical_expr::ScalarUDF::new_from_impl(RebaseRead {
+                date: rebase.datetime,
+                ts,
+                int96,
+                time_zone: rebase.time_zone.clone(),
+                signature: datafusion::logical_expr::Signature::any(1, datafusion::logical_expr::Volatility::Immutable),
+            });
+            Some((field.name().clone(), udf.call(vec![datafusion::prelude::ident(field.name())])))
+        })
+        .collect()
+}
+
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct RebaseRead {
+    date: RebaseMode,
+    ts: RebaseMode,
+    int96: bool,
+    time_zone: String,
+    signature: datafusion::logical_expr::Signature,
+}
+
+impl datafusion::logical_expr::ScalarUDFImpl for RebaseRead {
+    fn name(&self) -> &str {
+        "spark_rebase_read"
+    }
+    fn signature(&self) -> &datafusion::logical_expr::Signature {
+        &self.signature
+    }
+    fn return_type(&self, types: &[datafusion::arrow::datatypes::DataType]) -> datafusion::common::Result<datafusion::arrow::datatypes::DataType> {
+        Ok(types.first().cloned().unwrap_or(datafusion::arrow::datatypes::DataType::Null))
+    }
+    fn return_field_from_args(
+        &self,
+        args: datafusion::logical_expr::ReturnFieldArgs,
+    ) -> datafusion::common::Result<datafusion::arrow::datatypes::FieldRef> {
+        Ok(args.arg_fields[0].clone())
+    }
+    fn invoke_with_args(
+        &self,
+        args: datafusion::logical_expr::ScalarFunctionArgs,
+    ) -> datafusion::common::Result<datafusion::logical_expr::ColumnarValue> {
+        let array = args.args[0].to_array(args.number_rows)?;
+        let ancient = |int96: bool| {
+            if int96 {
+                read_ancient_datetime("Parquet INT96", "spark.sql.parquet.int96RebaseModeInRead", "int96RebaseMode")
+            } else {
+                read_ancient_datetime("Parquet", "spark.sql.parquet.datetimeRebaseModeInRead", "datetimeRebaseMode")
+            }
+        };
+        let days = |d: i32| match self.date {
+            RebaseMode::Legacy => julian_to_gregorian_days(d),
+            RebaseMode::Exception if d < LAST_SWITCH_GREGORIAN_DAY => Err(ancient(false)),
+            _ => Ok(d),
+        };
+        let micros = |m: i64| match self.ts {
+            RebaseMode::Legacy => julian_to_gregorian_micros(&self.time_zone, m),
+            RebaseMode::Exception if m < LAST_SWITCH_TS_MICROS => Err(ancient(self.int96)),
+            _ => Ok(m),
+        };
+        Ok(datafusion::logical_expr::ColumnarValue::Array(map_datetimes(&array, &days, &micros)?))
+    }
+}
