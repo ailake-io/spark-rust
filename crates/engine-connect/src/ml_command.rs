@@ -2653,9 +2653,19 @@ impl ConnectSession {
                         .with_tolerance(tol)
                         .map_err(|e| sql_exec_err(e.to_string()))?;
                 }
-                if let Some(seed) = param_i64(params, "seed") {
-                    config = config.with_seed(seed as u64);
-                }
+                // Spark's default seed: the estimator class name's Java hashCode.
+                let seed = param_i64(params, "seed").unwrap_or_else(|| {
+                    "org.apache.spark.ml.clustering.KMeans"
+                        .encode_utf16()
+                        .fold(0i32, |h, c| h.wrapping_mul(31).wrapping_add(i32::from(c)))
+                        as i64
+                });
+                config = config.with_seed(seed as u64);
+                let random = param_string(params, "initMode").is_some_and(|m| m.eq_ignore_ascii_case("random"));
+                config = config.with_init(random, param_usize(params, "initSteps").unwrap_or(2));
+                // ponytail: Spark splits a local relation in defaultParallelism (cores)
+                // slices; file sources would split by file (not modeled).
+                config = config.with_partitions(std::thread::available_parallelism().map_or(1, |n| n.get()));
                 FittedMlModel::KMeans(
                     KMeans::fit(&features, config).map_err(|e| sql_exec_err(e.to_string()))?,
                 )

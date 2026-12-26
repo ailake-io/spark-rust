@@ -68,7 +68,7 @@ Depois (commits 5e88443 a 4876b1c): `ChiSqSelector`, `UnivariateFeatureSelector`
 
 LogisticRegression binária: L-BFGS do Breeze 2.1 portado do bytecode (busca de linha Wolfe forte, histórico m=10, convergência relativa), com padronização e centragem como o Spark; `objectiveHistory`/`totalIterations` e coeficientes com `maxIter` baixo iguais.
 
-Ainda aberto: `clusterSizes`/`numIter` do KMeans com seed (k-means|| do Spark sendo portado: takeSample, XORShiftRandom por partição, k-means++ local).
+KMeans com seed: inicialização do Spark portada (`takeSample` com java.util.Random e amostragem Bernoulli/gap por partição com XORShiftRandom, passos k-means||, `LocalKMeans.kMeansPlusPlus`; `initMode=random`; `maxIter=0`). Sonda de 12 casos (k, seed, modo, 20/57/200 linhas): `clusterSizes`, `numIter`, `trainingCost` e centros iguais ao Spark. Nota: as partições seguem `defaultParallelism` (núcleos), como a relação local do Spark; o seed padrão do PySpark é um hash do Python por processo (não comparável).
 
 ## Streaming
 

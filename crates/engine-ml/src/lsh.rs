@@ -45,6 +45,11 @@ impl JavaRandom {
         }
     }
 
+    /// `java.util.Random.nextInt()`.
+    pub(crate) fn next_int(&mut self) -> i32 {
+        self.next(32) as u32 as i32
+    }
+
     #[allow(dead_code)]
     pub(crate) fn next_double(&mut self) -> f64 {
         ((self.next(26) << 27) + self.next(27)) as f64 / (1u64 << 53) as f64

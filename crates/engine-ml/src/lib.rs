@@ -12,6 +12,7 @@
 use std::fmt;
 
 mod lbfgs;
+mod kmeans_parallel;
 mod aft;
 mod als;
 mod binarizer;
@@ -1798,6 +1799,12 @@ pub struct KMeansConfig {
     max_iterations: usize,
     tolerance: f64,
     seed: u64,
+    /// Spark's `initMode` is `k-means||` (else `random`) and `initSteps`.
+    init_random: bool,
+    init_steps: usize,
+    /// Partitions the data is split in for Spark's per-partition sampling
+    /// (`sc.parallelize` of the rows; Spark's default parallelism).
+    partitions: usize,
 }
 
 impl KMeansConfig {
@@ -1810,13 +1817,26 @@ impl KMeansConfig {
             max_iterations: 20,
             tolerance: 1e-4,
             seed: 0,
+            init_random: false,
+            init_steps: 2,
+            partitions: 1,
         })
     }
 
+    /// Spark's `initMode` (`random` or `k-means||`) and `initSteps`.
+    pub fn with_init(mut self, random: bool, steps: usize) -> Self {
+        self.init_random = random;
+        self.init_steps = steps.max(1);
+        self
+    }
+
+    pub fn with_partitions(mut self, partitions: usize) -> Self {
+        self.partitions = partitions.max(1);
+        self
+    }
+
+    /// Spark allows 0: the model keeps the initial centers.
     pub fn with_max_iterations(mut self, iterations: usize) -> Result<Self, KMeansError> {
-        if iterations == 0 {
-            return Err(KMeansError::InvalidMaxIterations(iterations));
-        }
         self.max_iterations = iterations;
         Ok(self)
     }
@@ -1873,9 +1893,6 @@ impl KMeans {
                 samples: points.len(),
             });
         }
-        if config.max_iterations == 0 {
-            return Err(KMeansError::InvalidMaxIterations(config.max_iterations));
-        }
         if !config.tolerance.is_finite() || config.tolerance < 0.0 {
             return Err(KMeansError::InvalidTolerance);
         }
@@ -1897,13 +1914,20 @@ impl KMeans {
             dense_points.push(dense);
         }
 
-        let mut random = SplitMix64::new(config.seed);
-        let mut centroids = initialize_kmeans_plus_plus(&dense_points, config.k, &mut random)?;
+        let partitions = config.partitions.min(dense_points.len()).max(1);
+        let seed = config.seed as i64;
+        let mut centroids = if config.init_random {
+            kmeans_parallel::init_random(&dense_points, config.k, seed, partitions)
+        } else {
+            kmeans_parallel::init_parallel(&dense_points, config.k, seed, config.init_steps, partitions)
+        };
         let mut iterations = 0;
 
+        // k-means|| may find fewer distinct centers than k (as Spark).
+        let k = centroids.len();
         for iteration in 0..config.max_iterations {
-            let mut sums = vec![vec![0.0; dimension]; config.k];
-            let mut counts = vec![0usize; config.k];
+            let mut sums = vec![vec![0.0; dimension]; k];
+            let mut counts = vec![0usize; k];
             for point in &dense_points {
                 let cluster = closest_centroid(point, &centroids)?.0;
                 counts[cluster] += 1;
@@ -1912,18 +1936,15 @@ impl KMeans {
                 }
             }
 
-            let mut updated = Vec::with_capacity(config.k);
+            let mut updated = Vec::with_capacity(k);
             let mut largest_movement = 0.0_f64;
-            for cluster in 0..config.k {
+            for cluster in 0..k {
                 if counts[cluster] == 0 {
                     updated.push(centroids[cluster].clone());
                     continue;
                 }
-                let divisor = counts[cluster] as f64;
-                let center = sums[cluster]
-                    .iter()
-                    .map(|sum| sum / divisor)
-                    .collect::<Vec<_>>();
+                let scale = 1.0 / counts[cluster] as f64;
+                let center = sums[cluster].iter().map(|sum| sum * scale).collect::<Vec<_>>();
                 let movement = squared_distance_dense(&centroids[cluster], &center)?;
                 largest_movement = largest_movement.max(movement);
                 updated.push(center);
@@ -3263,58 +3284,6 @@ fn for_each_nonzero(vector: &MlVector, mut visit: impl FnMut(usize, f64)) {
     }
 }
 
-fn initialize_kmeans_plus_plus(
-    points: &[Vec<f64>],
-    k: usize,
-    random: &mut SplitMix64,
-) -> Result<Vec<Vec<f64>>, KMeansError> {
-    let first = random.next_usize(points.len());
-    let mut chosen = vec![false; points.len()];
-    chosen[first] = true;
-    let mut centroids = vec![points[first].clone()];
-    let mut distances = vec![f64::INFINITY; points.len()];
-
-    while centroids.len() < k {
-        let mut total = 0.0;
-        for (index, point) in points.iter().enumerate() {
-            if chosen[index] {
-                distances[index] = 0.0;
-                continue;
-            }
-            let distance = squared_distance_dense(point, centroids.last().unwrap())?;
-            distances[index] = distances[index].min(distance);
-            total += distances[index];
-        }
-        if !total.is_finite() {
-            return Err(KMeansError::NonFiniteDistance);
-        }
-
-        let next = if total == 0.0 {
-            chosen.iter().position(|selected| !selected).unwrap()
-        } else {
-            let threshold = random.next_f64() * total;
-            let mut prefix = 0.0;
-            let mut picked = None;
-            for (index, &distance) in distances.iter().enumerate() {
-                if chosen[index] {
-                    continue;
-                }
-                prefix += distance;
-                if threshold < prefix {
-                    picked = Some(index);
-                    break;
-                }
-            }
-            picked
-                .or_else(|| chosen.iter().rposition(|selected| !selected))
-                .unwrap()
-        };
-        chosen[next] = true;
-        centroids.push(points[next].clone());
-    }
-    Ok(centroids)
-}
-
 fn closest_centroid(point: &[f64], centroids: &[Vec<f64>]) -> Result<(usize, f64), KMeansError> {
     let mut best = None;
     for (index, centroid) in centroids.iter().enumerate() {
@@ -3339,39 +3308,6 @@ fn squared_distance_dense(left: &[f64], right: &[f64]) -> Result<f64, KMeansErro
         Ok(distance)
     } else {
         Err(KMeansError::NonFiniteDistance)
-    }
-}
-
-#[derive(Clone, Debug)]
-struct SplitMix64(u64);
-
-impl SplitMix64 {
-    fn new(seed: u64) -> Self {
-        Self(seed)
-    }
-
-    fn next_u64(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut value = self.0;
-        value = (value ^ (value >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        value = (value ^ (value >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        value ^ (value >> 31)
-    }
-
-    fn next_usize(&mut self, upper_bound: usize) -> usize {
-        let upper_bound = upper_bound as u64;
-        let rejection_threshold = u64::MAX - (u64::MAX % upper_bound);
-        loop {
-            let value = self.next_u64();
-            if value < rejection_threshold {
-                return (value % upper_bound) as usize;
-            }
-        }
-    }
-
-    fn next_f64(&mut self) -> f64 {
-        const SCALE: f64 = 1.0 / ((1u64 << 53) as f64);
-        ((self.next_u64() >> 11) as f64) * SCALE
     }
 }
 
