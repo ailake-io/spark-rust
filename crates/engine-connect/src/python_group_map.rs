@@ -858,7 +858,10 @@ impl GroupPool {
         loop {
             let state = if self.eval_type == SQL_GROUPED_MAP_PANDAS_UDF_WITH_STATE {
                 match self.read_frame(&mut stdout)? {
-                    Some(state) => state,
+                    Some(state) => {
+                        self.output.spend(state.len())?;
+                        state
+                    }
                     None => return Ok(outputs),
                 }
             } else {
