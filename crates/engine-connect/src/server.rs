@@ -760,6 +760,7 @@ fn exception_override(class: &str, message: &str) -> Option<&'static [&'static s
         ]),
         "UNSUPPORTED_FEATURE.TABLE_OPERATION"
         | "UNSUPPORTED_FEATURE.TIME_TRAVEL"
+        | "UNSUPPORTED_FEATURE.COLLATIONS_IN_MAP_KEYS"
         | "MISSING_CATALOG_ABILITY.PROCEDURES"
         | "NOT_SUPPORTED_COMMAND_WITHOUT_HIVE_SUPPORT"
         | "UNSUPPORTED_TIME_TYPE" => Some(ANALYSIS),
@@ -1466,7 +1467,7 @@ pub(crate) fn arrow_type_to_connect(data_type: &ArrowDataType) -> proto::DataTyp
                 .iter()
                 .map(|field| proto::data_type::StructField {
                     name: field.name().clone(),
-                    data_type: Some(arrow_type_to_connect(field.data_type())),
+                    data_type: Some(collated(arrow_type_to_connect(field.data_type()), crate::field_collation(field))),
                     nullable: field.is_nullable(),
                     metadata: crate::arrow_metadata_to_connect(field.metadata()),
                 })
@@ -1476,12 +1477,11 @@ pub(crate) fn arrow_type_to_connect(data_type: &ArrowDataType) -> proto::DataTyp
         ArrowDataType::Map(entries, _) => {
             let entry = entries.data_type();
             if let ArrowDataType::Struct(fields) = entry {
-                let key_type = fields
-                    .first()
-                    .map(|field| Box::new(arrow_type_to_connect(field.data_type())));
-                let value_type = fields
-                    .get(1)
-                    .map(|field| Box::new(arrow_type_to_connect(field.data_type())));
+                let typed = |field: &datafusion::arrow::datatypes::FieldRef| {
+                    Box::new(collated(arrow_type_to_connect(field.data_type()), crate::field_collation(field)))
+                };
+                let key_type = fields.first().map(typed);
+                let value_type = fields.get(1).map(typed);
                 Kind::Map(Box::new(data_type::Map {
                     key_type,
                     value_type,

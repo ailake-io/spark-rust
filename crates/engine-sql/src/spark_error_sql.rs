@@ -302,12 +302,12 @@ pub fn type_sql(data_type: &DataType) -> String {
         | DataType::LargeList(field)
         | DataType::ListView(field)
         | DataType::LargeListView(field)
-        | DataType::FixedSizeList(field, _) => format!("ARRAY<{}>", type_sql(field.data_type())),
+        | DataType::FixedSizeList(field, _) => format!("ARRAY<{}>", field_type_sql(field)),
         DataType::Map(entries, _) => match entries.data_type() {
             DataType::Struct(fields) if fields.len() == 2 => format!(
                 "MAP<{}, {}>",
-                type_sql(fields[0].data_type()),
-                type_sql(fields[1].data_type())
+                field_type_sql(&fields[0]),
+                field_type_sql(&fields[1])
             ),
             other => other.to_string(),
         },
@@ -321,7 +321,7 @@ pub fn type_sql(data_type: &DataType) -> String {
                 .map(|field| format!(
                     "{}: {}{}",
                     quote_if_needed(field.name()),
-                    type_sql(field.data_type()),
+                    field_type_sql(field),
                     if field.is_nullable() { "" } else { " NOT NULL" }
                 ))
                 .collect::<Vec<_>>()
@@ -329,6 +329,14 @@ pub fn type_sql(data_type: &DataType) -> String {
         ),
         DataType::Dictionary(_, value) => type_sql(value),
         other => other.to_string().to_ascii_uppercase(),
+    }
+}
+
+/// A nested field's type, its collation included (`STRING COLLATE UTF8_LCASE`).
+fn field_type_sql(field: &datafusion::arrow::datatypes::Field) -> String {
+    match field.metadata().get(crate::spark_collation::COLLATION_METADATA_KEY) {
+        Some(name) => format!("{} COLLATE {name}", type_sql(field.data_type())),
+        None => type_sql(field.data_type()),
     }
 }
 

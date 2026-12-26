@@ -45,6 +45,18 @@ fn column_collation(name: &str) -> Option<&'static str> {
     COLUMNS.with(|c| c.borrow().get(&name.to_ascii_lowercase()).copied())
 }
 
+/// Whether a registered column path is `prefix` or starts with it (or ends
+/// with it, a qualifier leading the prefix).
+fn registered_under(prefix: &str) -> bool {
+    let prefix = prefix.to_ascii_lowercase();
+    let bare = prefix.split_once('.').map(|(_, rest)| rest.to_owned());
+    COLUMNS.with(|c| {
+        c.borrow()
+            .keys()
+            .any(|k| k.starts_with(&prefix) || bare.as_deref().is_some_and(|b| k.starts_with(b)))
+    })
+}
+
 /// The canonical spelling of a collation name (`utf8_lcase` → `UTF8_LCASE`,
 /// `en_ci_ai` → `en_CI_AI`); `system.builtin.` may qualify it.
 pub fn canonical(name: &str) -> Option<&'static str> {
@@ -219,6 +231,44 @@ fn combine(a: Option<Collation>, b: Option<Collation>) -> Result<Option<Collatio
     })
 }
 
+/// The path a nested collation is registered under (`s.x`, `a[]`): a
+/// column with its fields and subscripts; a qualifier may lead.
+fn nested_path(expr: &Expr) -> Option<String> {
+    let path = access_path(expr)?;
+    // `t.s.x`: also without the qualifier.
+    if column_collation(&path).is_some() {
+        return Some(path);
+    }
+    path.split_once('.').map(|(_, rest)| rest.to_owned()).filter(|rest| column_collation(rest).is_some())
+}
+
+fn access_path(expr: &Expr) -> Option<String> {
+    use sqlparser::ast::AccessExpr;
+    Some(match expr {
+        Expr::Identifier(ident) => ident.value.clone(),
+        Expr::CompoundIdentifier(parts) => parts.iter().map(|p| p.value.as_str()).collect::<Vec<_>>().join("."),
+        Expr::CompoundFieldAccess { root, access_chain } => {
+            let mut path = access_path(root)?;
+            for access in access_chain {
+                match access {
+                    AccessExpr::Dot(Expr::Identifier(field)) => path.push_str(&format!(".{}", field.value)),
+                    AccessExpr::Subscript(sqlparser::ast::Subscript::Index { index: Expr::Value(v) }) => match &v.value {
+                        // `s['x']` is a struct field unless a map's values are registered.
+                        Value::SingleQuotedString(name) if !registered_under(&format!("{path}[]")) => {
+                            path.push_str(&format!(".{name}"))
+                        }
+                        _ => path.push_str("[]"),
+                    },
+                    AccessExpr::Subscript(_) => path.push_str("[]"),
+                    _ => return None,
+                }
+            }
+            path
+        }
+        _ => return None,
+    })
+}
+
 fn collation_of(expr: &Expr) -> Result<Option<Collation>, String> {
     Ok(match expr {
         Expr::Collate { collation, .. } => {
@@ -231,9 +281,13 @@ fn collation_of(expr: &Expr) -> Result<Option<Collation>, String> {
             Some(Collation { name: canonical(&name).ok_or_else(|| invalid_name(&name))?, explicit: true })
         }
         Expr::Identifier(ident) => column_collation(&ident.value).map(|name| Collation { name, explicit: false }),
-        Expr::CompoundIdentifier(parts) => parts
-            .last()
-            .and_then(|p| column_collation(&p.value))
+        Expr::CompoundIdentifier(parts) => nested_path(expr)
+            .and_then(|path| column_collation(&path))
+            .or_else(|| parts.last().and_then(|p| column_collation(&p.value)))
+            .map(|name| Collation { name, explicit: false }),
+        // `a[0]`, `m['k']`, `s['x']`: a collated element, value or field.
+        Expr::CompoundFieldAccess { .. } => nested_path(expr)
+            .and_then(|path| column_collation(&path))
             .map(|name| Collation { name, explicit: false }),
         Expr::BinaryOp { left, op: sqlparser::ast::BinaryOperator::StringConcat, right } => {
             combine(collation_of(left)?, collation_of(right)?)?
@@ -275,6 +329,166 @@ fn collation_of(expr: &Expr) -> Result<Option<Collation>, String> {
     })
 }
 
+/// `spark_collate_nested(value, spec)`: the nested STRING fields named by
+/// `spec` take collations (field metadata; the data is unchanged).
+pub(crate) const COLLATE_NESTED: &str = "spark_collate_nested";
+/// Between `spec` entries, between a path's segments, and before the collation.
+pub(crate) const NESTED_ENTRY: &str = "\u{2}";
+pub(crate) const NESTED_SEGMENT: &str = "\u{1}";
+pub(crate) const NESTED_COLLATION: &str = "\u{3}";
+/// Path segments of an array's element and a map's key and value.
+pub(crate) const ELEMENT: &str = "\u{0}element";
+pub(crate) const MAP_KEY: &str = "\u{0}key";
+pub(crate) const MAP_VALUE: &str = "\u{0}value";
+
+/// Replaces the collated STRING types nested in `data_type` with plain
+/// STRING, collecting `path<collation>` entries (non-binary only).
+fn strip_nested_collations(
+    data_type: &mut sqlparser::ast::DataType,
+    path: &mut Vec<String>,
+    specs: &mut Vec<String>,
+) -> Result<(), String> {
+    use sqlparser::ast::{ArrayElemTypeDef, DataType as T};
+    if let Some(name) = collated_cast(data_type) {
+        if path.is_empty() {
+            return Ok(());
+        }
+        let name = canonical(&name).ok_or_else(|| invalid_name(&name))?;
+        *data_type = T::String(None);
+        if !is_binary(name) {
+            specs.push(format!("{}{NESTED_COLLATION}{name}", path.join(NESTED_SEGMENT)));
+        }
+        return Ok(());
+    }
+    let mut nested = |segment: String, inner: &mut T, specs: &mut Vec<String>| {
+        path.push(segment);
+        let out = strip_nested_collations(inner, path, specs);
+        path.pop();
+        out
+    };
+    match data_type {
+        T::Struct(fields, _) => {
+            for (index, field) in fields.iter_mut().enumerate() {
+                let name = field.field_name.as_ref().map_or_else(|| format!("col{}", index + 1), |n| n.value.clone());
+                nested(name, &mut field.field_type, specs)?;
+            }
+        }
+        T::Array(ArrayElemTypeDef::AngleBracket(inner) | ArrayElemTypeDef::SquareBracket(inner, _) | ArrayElemTypeDef::Parenthesis(inner)) => {
+            nested(ELEMENT.to_owned(), inner, specs)?;
+        }
+        T::Map(key, value, _) => {
+            nested(MAP_KEY.to_owned(), key, specs)?;
+            nested(MAP_VALUE.to_owned(), value, specs)?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// `data_type` with the collations of `spec` on its nested STRING fields.
+pub(crate) fn collate_nested_type(data_type: &DataType, spec: &str) -> Result<DataType> {
+    let mut out = data_type.clone();
+    for entry in spec.split(NESTED_ENTRY).filter(|e| !e.is_empty()) {
+        let Some((path, name)) = entry.rsplit_once(NESTED_COLLATION) else {
+            continue;
+        };
+        let segments: Vec<&str> = path.split(NESTED_SEGMENT).collect();
+        out = tag(&out, &segments, name)?;
+    }
+    Ok(out)
+}
+
+fn tag(data_type: &DataType, path: &[&str], name: &str) -> Result<DataType> {
+    use datafusion::arrow::datatypes::{Field, Fields};
+    let Some((segment, rest)) = path.split_first() else {
+        return Ok(data_type.clone());
+    };
+    let field = |field: &Field| -> Result<Field> {
+        if rest.is_empty() {
+            let mut metadata = field.metadata().clone();
+            metadata.insert(COLLATION_METADATA_KEY.to_owned(), name.to_owned());
+            Ok(field.clone().with_metadata(metadata))
+        } else {
+            Ok(field.clone().with_data_type(tag(field.data_type(), rest, name)?))
+        }
+    };
+    Ok(match data_type {
+        DataType::Struct(fields) => DataType::Struct(
+            fields
+                .iter()
+                .map(|f| if f.name().eq_ignore_ascii_case(segment) { field(f).map(Arc::new) } else { Ok(f.clone()) })
+                .collect::<Result<Fields>>()?,
+        ),
+        DataType::List(item) if *segment == ELEMENT => DataType::List(Arc::new(field(item)?)),
+        DataType::LargeList(item) if *segment == ELEMENT => DataType::LargeList(Arc::new(field(item)?)),
+        DataType::Map(entries, sorted) => {
+            let DataType::Struct(pair) = entries.data_type() else {
+                return Ok(data_type.clone());
+            };
+            let index = match *segment {
+                MAP_KEY => 0,
+                MAP_VALUE => 1,
+                _ => return Ok(data_type.clone()),
+            };
+            let pair = pair
+                .iter()
+                .enumerate()
+                .map(|(i, f)| if i == index { field(f).map(Arc::new) } else { Ok(f.clone()) })
+                .collect::<Result<Fields>>()?;
+            DataType::Map(Arc::new(entries.as_ref().clone().with_data_type(DataType::Struct(pair))), *sorted)
+        }
+        other => other.clone(),
+    })
+}
+
+/// [`COLLATE_NESTED`].
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub(crate) struct CollateNested {
+    signature: datafusion::logical_expr::Signature,
+}
+
+impl CollateNested {
+    pub(crate) fn new() -> Self {
+        Self { signature: datafusion::logical_expr::Signature::any(2, Volatility::Immutable) }
+    }
+}
+
+impl ScalarUDFImpl for CollateNested {
+    fn name(&self) -> &str {
+        COLLATE_NESTED
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, args: &[DataType]) -> Result<DataType> {
+        Ok(args[0].clone())
+    }
+
+    fn return_field_from_args(
+        &self,
+        args: datafusion::logical_expr::ReturnFieldArgs,
+    ) -> Result<datafusion::arrow::datatypes::FieldRef> {
+        let field = &args.arg_fields[0];
+        let Some(Some(ScalarValue::Utf8(Some(spec)))) = args.scalar_arguments.get(1) else {
+            return Ok(field.clone());
+        };
+        Ok(Arc::new(field.as_ref().clone().with_data_type(collate_nested_type(field.data_type(), spec)?)))
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let target = args.return_field.data_type();
+        Ok(match &args.args[0] {
+            ColumnarValue::Array(array) => ColumnarValue::Array(datafusion::arrow::compute::cast(array, target)?),
+            ColumnarValue::Scalar(value) => ColumnarValue::Scalar(ScalarValue::try_from_array(
+                &datafusion::arrow::compute::cast(&value.to_array()?, target)?,
+                0,
+            )?),
+        })
+    }
+}
+
 /// Type name a collated cast type is carried as while sqlparser reads it.
 pub(crate) const CAST_TYPE: &str = "STRING_COLLATE_";
 
@@ -290,6 +504,35 @@ pub(crate) fn collated_cast(data_type: &sqlparser::ast::DataType) -> Option<Stri
         }
         _ => None,
     }
+}
+
+/// DDL text with nested `STRING COLLATE name` types sqlparser can read, and
+/// back (`STRUCT<x STRING COLLATE c>` in a CREATE TABLE).
+pub fn mark_nested_collations(sql: &str) -> Option<String> {
+    mark_collated_casts(sql)
+}
+
+/// The Spark spelling of the types [`mark_nested_collations`] marked.
+pub fn unmark_nested_collations(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    let marker = format!("`{CAST_TYPE}");
+    while let Some(at) = rest.find(&marker) {
+        out.push_str(&rest[..at]);
+        let after = &rest[at + marker.len()..];
+        match after.find('`') {
+            Some(end) => {
+                out.push_str(&format!("STRING COLLATE {}", &after[..end]));
+                rest = &after[end + 1..];
+            }
+            None => {
+                out.push_str(&rest[at..]);
+                rest = "";
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// `... AS STRING COLLATE name` written as one type name sqlparser reads.
@@ -319,8 +562,19 @@ pub(crate) fn mark_collated_casts(sql: &str) -> Option<String> {
     let mut out = String::new();
     let mut copied = 0;
     let mut i = 0;
+    // Depth inside `STRUCT<`/`ARRAY<`/`MAP<` type brackets.
+    let mut depth = 0usize;
     while i + 3 < words.len() {
-        if word(i) == "as" && word(i + 1) == "string" && word(i + 2) == "collate" {
+        match &words[i].1.token {
+            Token::Lt if depth > 0 || matches!(word(i.wrapping_sub(1)).as_str(), "struct" | "array" | "map") => {
+                depth += 1;
+            }
+            Token::Gt if depth > 0 => depth -= 1,
+            Token::ShiftRight if depth > 0 => depth = depth.saturating_sub(2),
+            _ => {}
+        }
+        let typed = word(i) == "as" || depth > 0 && matches!(&words[i].1.token, Token::Lt | Token::Comma | Token::Colon | Token::Word(_));
+        if typed && word(i + 1) == "string" && word(i + 2) == "collate" {
             let mut end = i + 3;
             while matches!(words.get(end + 1).map(|(_, t)| &t.token), Some(Token::Period)) {
                 end += 2;
@@ -683,6 +937,17 @@ impl VisitorMut for Rewriter {
                 *expr = call(COLLATE_INPUT, vec![expr.clone(), text(name)]);
                 self.changed = true;
             }
+            // `CAST(x AS STRUCT<a: STRING COLLATE c>)`: a plain cast, then the
+            // nested fields take their collations.
+            Expr::Cast { data_type, .. } => {
+                let mut specs = Vec::new();
+                if let Err(error) = strip_nested_collations(data_type, &mut Vec::new(), &mut specs) {
+                    self.error.get_or_insert(error);
+                } else if !specs.is_empty() {
+                    *expr = call(COLLATE_NESTED, vec![expr.clone(), text(&specs.join(NESTED_ENTRY))]);
+                    self.changed = true;
+                }
+            }
             Expr::Function(_) if function_name(expr).as_deref() == Some("collate") => {
                 // `collate(1, ...)` fails: the input must be a STRING.
                 let Expr::Function(function) = expr else { unreachable!() };
@@ -945,7 +1210,17 @@ pub(crate) fn mark_implicit_casts(expr: &Expr) -> Option<Expr> {
                         // array_contains compares with the array's elements.
                         let mut scope: Vec<&Expr> = args.iter().collect();
                         let elements: Vec<Expr> = match (name.as_str(), args.first()) {
-                            ("array_contains", Some(array)) => args_of(array).into_iter().cloned().collect(),
+                            ("array_contains", Some(array)) => {
+                                let mut elements: Vec<Expr> = args_of(array).into_iter().cloned().collect();
+                                // A collated array column: its element `a[0]`.
+                                elements.push(Expr::CompoundFieldAccess {
+                                    root: Box::new(array.clone()),
+                                    access_chain: vec![sqlparser::ast::AccessExpr::Subscript(
+                                        sqlparser::ast::Subscript::Index { index: Expr::value(Value::Number("0".into(), false)) },
+                                    )],
+                                });
+                                elements
+                            }
                             _ => Vec::new(),
                         };
                         scope.extend(elements.iter());

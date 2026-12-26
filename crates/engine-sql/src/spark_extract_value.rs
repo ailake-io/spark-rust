@@ -87,6 +87,8 @@ impl ScalarUDFImpl for SparkExtractValue {
             .arg_fields
             .first()
             .ok_or_else(|| DataFusionError::Plan("spark_extract_value needs 2 arguments".into()))?;
+        // The child's metadata (a nested collation) stays on the value.
+        let mut metadata = None;
         let data_type = match container.data_type() {
             DataType::Null => DataType::Null,
             DataType::List(item) | DataType::LargeList(item) | DataType::FixedSizeList(item, _) => {
@@ -100,10 +102,14 @@ impl ScalarUDFImpl for SparkExtractValue {
                         container.name()
                     )));
                 }
+                metadata = Some(item.metadata().clone());
                 item.data_type().clone()
             }
             DataType::Map(entries, _) => match entries.data_type() {
-                DataType::Struct(fields) if fields.len() == 2 => fields[1].data_type().clone(),
+                DataType::Struct(fields) if fields.len() == 2 => {
+                    metadata = Some(fields[1].metadata().clone());
+                    fields[1].data_type().clone()
+                }
                 other => {
                     return Err(DataFusionError::Plan(format!(
                         "invalid map entries {other}"
@@ -112,7 +118,9 @@ impl ScalarUDFImpl for SparkExtractValue {
             },
             DataType::Struct(fields) => {
                 let key = args.scalar_arguments.get(1).copied().flatten();
-                struct_field(fields, &field_name(key)?)?.data_type().clone()
+                let field = struct_field(fields, &field_name(key)?)?;
+                metadata = Some(field.metadata().clone());
+                field.data_type().clone()
             }
             other => {
                 // Spark names the base (the column's own name here).
@@ -124,7 +132,11 @@ impl ScalarUDFImpl for SparkExtractValue {
                 )));
             }
         };
-        Ok(Arc::new(Field::new(self.name(), data_type, true)))
+        let field = Field::new(self.name(), data_type, true);
+        Ok(Arc::new(match metadata {
+            Some(metadata) => field.with_metadata(metadata),
+            None => field,
+        }))
     }
 
     fn invoke_with_args(&self, mut args: ScalarFunctionArgs) -> Result<ColumnarValue> {

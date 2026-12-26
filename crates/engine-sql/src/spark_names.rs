@@ -1069,9 +1069,11 @@ pub(crate) fn spark_name(expr: &Expr) -> Option<String> {
                     sqlparser::ast::AccessExpr::Subscript(sqlparser::ast::Subscript::Index {
                         index,
                     }) => text.push_str(&format!("[{}]", spark_name(index)?)),
-                    // A struct field of a function result: `struct(1, 2).col1`.
+                    // A struct field of a function result (`struct(1, 2).col1`)
+                    // or of an element (`n[0].y`).
                     sqlparser::ast::AccessExpr::Dot(Expr::Identifier(field))
-                        if matches!(root.as_ref(), Expr::Function(_) | Expr::Struct { .. }) =>
+                        if matches!(root.as_ref(), Expr::Function(_) | Expr::Struct { .. })
+                            || text.ends_with(']') =>
                     {
                         text.push('.');
                         text.push_str(&field.value);

@@ -145,7 +145,13 @@ impl ScalarUDFImpl for CollationFunction {
     // Spark folds `collation(x)` to the name of x's type collation: a
     // constant, also for NULL values.
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let name = ScalarValue::Utf8(Some("SYSTEM.BUILTIN.UTF8_BINARY".into()));
+        // A collation on the argument's field (a collated nested field).
+        let collation = args
+            .arg_fields
+            .first()
+            .and_then(|field| field.metadata().get(crate::spark_collation::COLLATION_METADATA_KEY))
+            .map_or("UTF8_BINARY", String::as_str);
+        let name = ScalarValue::Utf8(Some(format!("SYSTEM.BUILTIN.{collation}")));
         match &args.args[0] {
             ColumnarValue::Scalar(_) => Ok(ColumnarValue::Scalar(name)),
             ColumnarValue::Array(_) => name.to_array_of_size(args.number_rows).map(ColumnarValue::Array),

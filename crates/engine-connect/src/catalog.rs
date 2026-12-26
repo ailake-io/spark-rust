@@ -1458,6 +1458,17 @@ fn escape_single_quoted(value: &str) -> String {
 }
 
 /// `DataType.sql` após `replaceNonCollatedTypesWithExplicitUTF8Binary`.
+/// A nested field's SQL type, with its collation.
+fn field_sql_type(
+    field: &datafusion::arrow::datatypes::Field,
+    simple: &dyn Fn(&datafusion::arrow::datatypes::DataType) -> String,
+) -> String {
+    match crate::field_collation(field) {
+        Some(collation) => format!("STRING COLLATE {collation}"),
+        None => spark_sql_type(field.data_type(), simple),
+    }
+}
+
 fn spark_sql_type(
     data_type: &datafusion::arrow::datatypes::DataType,
     simple: &dyn Fn(&datafusion::arrow::datatypes::DataType) -> String,
@@ -1468,13 +1479,13 @@ fn spark_sql_type(
             "STRING COLLATE UTF8_BINARY".into()
         }
         DataType::List(field) | DataType::LargeList(field) => {
-            format!("ARRAY<{}>", spark_sql_type(field.data_type(), simple))
+            format!("ARRAY<{}>", field_sql_type(field, simple))
         }
         DataType::Map(entries, _) => match entries.data_type() {
             DataType::Struct(kv) if kv.len() == 2 => format!(
                 "MAP<{}, {}>",
-                spark_sql_type(kv[0].data_type(), simple),
-                spark_sql_type(kv[1].data_type(), simple)
+                field_sql_type(&kv[0], simple),
+                field_sql_type(&kv[1], simple)
             ),
             other => simple(other),
         },
@@ -1485,7 +1496,7 @@ fn spark_sql_type(
                     format!(
                         "{}: {}{}",
                         quote_if_needed(field.name()),
-                        spark_sql_type(field.data_type(), simple),
+                        field_sql_type(field, simple),
                         if field.is_nullable() { "" } else { " NOT NULL" }
                     )
                 })

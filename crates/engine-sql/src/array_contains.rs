@@ -69,9 +69,8 @@ impl ScalarUDFImpl for ArrayContainsFunction {
                 "array_contains does not accept an untyped NULL value; cast NULL to the array element type".into(),
             ));
         }
-        if (is_string_type(element_type) || is_string_type(needle_type))
-            && element_type != needle_type
-        {
+        // STRING with a non-STRING fails (`Utf8` and `Utf8View` are both STRING).
+        if is_string_type(element_type) != is_string_type(needle_type) {
             return Err(DataFusionError::Plan(format!(
                 "array_contains arguments have incompatible element types {element_type} and {needle_type}"
             )));

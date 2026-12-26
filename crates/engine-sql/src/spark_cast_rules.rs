@@ -466,6 +466,13 @@ fn rewrite_cast(
             crate::spark_error_sql::type_sql(&target)
         );
     }
+    // Spark casts a STRUCT only to one with as many fields (the SQL error
+    // translator words DataFusion's refusal as Spark's).
+    if struct_shape_differs(&source, &target) {
+        return Err(datafusion::common::DataFusionError::NotImplemented(format!(
+            "Unsupported CAST from {source} to {target}"
+        )));
+    }
     if matches!(literal, Expr::Literal(value, _) if !value.is_null())
         && complex(&target)
         && !complex(&source)
@@ -1866,5 +1873,23 @@ fn has_map(data_type: &DataType) -> bool {
         }
         DataType::Struct(fields) => fields.iter().any(|field| has_map(field.data_type())),
         _ => false,
+    }
+}
+
+/// A STRUCT cast to one with another number of fields, at any depth.
+fn struct_shape_differs(source: &DataType, target: &DataType) -> bool {
+    let item = |t: &DataType| match t {
+        DataType::List(f) | DataType::LargeList(f) | DataType::FixedSizeList(f, _) => Some(f.data_type().clone()),
+        _ => None,
+    };
+    match (source, target) {
+        (DataType::Struct(a), DataType::Struct(b)) => {
+            a.len() != b.len() || a.iter().zip(b.iter()).any(|(x, y)| struct_shape_differs(x.data_type(), y.data_type()))
+        }
+        (DataType::Map(a, _), DataType::Map(b, _)) => struct_shape_differs(a.data_type(), b.data_type()),
+        _ => match (item(source), item(target)) {
+            (Some(a), Some(b)) => struct_shape_differs(&a, &b),
+            _ => false,
+        },
     }
 }

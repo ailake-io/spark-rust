@@ -127,7 +127,10 @@ mod spark_generator_aliases;
 mod spark_sort_by;
 mod spark_sql_functions;
 pub use spark_sql_functions::{SqlFunction, expand_sql_functions};
-pub use spark_collation::{canonical as canonical_collation, invalid_name as invalid_collation_name};
+pub use spark_collation::{
+    canonical as canonical_collation, invalid_name as invalid_collation_name, mark_nested_collations,
+    unmark_nested_collations,
+};
 
 /// Spark configs accepted with no engine effect, read back as set.
 const RETAINED_SPARK_CONFIGS: &[&str] = &[
@@ -16914,8 +16917,14 @@ pub fn spark_type_text(data_type: &datafusion::arrow::datatypes::DataType) -> Re
 pub(crate) fn spark_ddl_type_name(data_type: &datafusion::arrow::datatypes::DataType) -> Result<String> {
     use datafusion::arrow::datatypes::{DataType, IntervalUnit, TimeUnit};
 
-    let nested =
-        |field: &datafusion::arrow::datatypes::Field| spark_ddl_type_name(field.data_type());
+    // A nested STRING keeps its collation (`string collate UTF8_LCASE`).
+    let nested = |field: &datafusion::arrow::datatypes::Field| -> Result<String> {
+        let name = spark_ddl_type_name(field.data_type())?;
+        Ok(match field.metadata().get(spark_collation::COLLATION_METADATA_KEY) {
+            Some(collation) => format!("{name} collate {collation}"),
+            None => name,
+        })
+    };
     // Spark's `typeof` prints `catalogString`, which never quotes field names.
     let quote_field = |name: &str| name.to_string();
 
@@ -19171,6 +19180,7 @@ impl NativeSession {
         for name in [spark_collation::COLLATE_INPUT, "collate"] {
             context.register_udf(ScalarUDF::new_from_impl(spark_collation::CollateInput::new(name)));
         }
+        context.register_udf(ScalarUDF::new_from_impl(spark_collation::CollateNested::new()));
         for function in [
             spark_geo::SparkGeoFunction::geom_from_wkb(),
             spark_geo::SparkGeoFunction::geog_from_wkb(),

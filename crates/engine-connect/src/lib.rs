@@ -6447,6 +6447,11 @@ impl ConnectSession {
                         })?;
                         Some((field.name().clone(), collation.to_owned()))
                     })
+                    .chain(schema.fields().iter().flat_map(|field| {
+                        let mut nested = Vec::new();
+                        nested_collations(field.name(), field.data_type(), &mut nested);
+                        nested
+                    }))
                     .collect();
                 (!columns.is_empty()).then(|| (table.name.clone(), columns))
             })
@@ -7625,6 +7630,13 @@ impl ConnectSession {
                         .find(|(name, _)| name.eq_ignore_ascii_case(field.name()))
                         .map(|(_, comment)| comment.as_str());
                     let mut field = field.as_ref().clone();
+                    // `STRUCT<x STRING COLLATE c>`: the declared nested collations.
+                    if let Some(declared) = declared
+                        .iter()
+                        .find(|d| d.name().eq_ignore_ascii_case(field.name()) && d.data_type().is_nested())
+                    {
+                        field = field.with_data_type(declared.data_type().clone());
+                    }
                     if let Some(collation) = declared
                         .iter()
                         .find(|d| d.name().eq_ignore_ascii_case(field.name()))
@@ -18988,6 +19000,8 @@ fn parse_managed_create_table(sql: &str) -> Option<Result<ManagedCreateTable, St
     };
     let (sql, properties_clause) = take_paren_clause(&sql, "TBLPROPERTIES");
     let (sql, options_clause) = take_paren_clause(&sql, "OPTIONS");
+    // `STRUCT<x STRING COLLATE c>`: one type name sqlparser reads.
+    let sql = engine_sql::mark_nested_collations(&sql).unwrap_or(sql);
     let statements = engine_sql::parse_spark_sql(&sql)?;
     let [Statement::CreateTable(create)] = statements.as_slice() else {
         return None;
@@ -19016,7 +19030,7 @@ fn parse_managed_create_table(sql: &str) -> Option<Result<ManagedCreateTable, St
         .columns
         .iter()
         .map(|column| {
-            let mut data_type = column.data_type.to_string();
+            let mut data_type = engine_sql::unmark_nested_collations(&column.data_type.to_string());
             for option in &column.options {
                 if let datafusion::sql::sqlparser::ast::ColumnOption::Collation(name) = &option.option {
                     data_type.push_str(&format!(" COLLATE {name}"));
@@ -19025,6 +19039,19 @@ fn parse_managed_create_table(sql: &str) -> Option<Result<ManagedCreateTable, St
             (column.name.value.clone(), data_type)
         })
         .collect();
+    // Spark keeps no collated map keys in a table.
+    if columns.iter().any(|(_, data_type)| {
+        let lower = data_type.to_ascii_lowercase();
+        lower.match_indices("map<").any(|(at, m)| {
+            let key = lower[at + m.len()..].trim_start();
+            key.starts_with("string collate ") && !key.starts_with("string collate utf8_binary")
+        })
+    }) {
+        return Some(Err(
+            "[UNSUPPORTED_FEATURE.COLLATIONS_IN_MAP_KEYS] The feature is not supported: Collated strings for keys of maps SQLSTATE: 0A000"
+                .into(),
+        ));
+    }
     let mut partition_by = Vec::new();
     for part in partition_clause.iter().flat_map(|clause| clause.split(',')) {
         let mut words = part.split_whitespace();
@@ -20067,6 +20094,15 @@ fn quote_ddl_identifier(identifier: &str) -> String {
     }
 }
 
+/// A nested field's DDL type with its collation (`string COLLATE UTF8_LCASE`).
+fn collated_ddl_type(field: &Field) -> Result<String, ConnectError> {
+    let text = arrow_type_to_spark_ddl(field.data_type())?;
+    Ok(match field_collation(field).and_then(engine_sql::canonical_collation) {
+        Some(collation) => format!("{text} COLLATE {collation}"),
+        None => text,
+    })
+}
+
 fn arrow_type_to_spark_ddl(data_type: &ArrowDataType) -> Result<String, ConnectError> {
     use ArrowDataType as DataType;
     let ddl = match data_type {
@@ -20086,10 +20122,10 @@ fn arrow_type_to_spark_ddl(data_type: &ArrowDataType) -> Result<String, ConnectE
         DataType::Decimal128(precision, scale) => format!("decimal({precision},{scale})"),
         DataType::Decimal256(precision, scale) => format!("decimal({precision},{scale})"),
         DataType::List(field) | DataType::LargeList(field) | DataType::ListView(field) => {
-            format!("array<{}>", arrow_type_to_spark_ddl(field.data_type())?)
+            format!("array<{}>", collated_ddl_type(field)?)
         }
         DataType::FixedSizeList(field, _) => {
-            format!("array<{}>", arrow_type_to_spark_ddl(field.data_type())?)
+            format!("array<{}>", collated_ddl_type(field)?)
         }
         data_type if engine_sql::geo_type_info(data_type).is_some() => {
             engine_sql::geo_type_name(data_type).unwrap_or_default()
@@ -20098,8 +20134,8 @@ fn arrow_type_to_spark_ddl(data_type: &ArrowDataType) -> Result<String, ConnectE
         DataType::Map(entries, _) => match entries.data_type() {
             DataType::Struct(fields) if fields.len() == 2 => format!(
                 "map<{},{}>",
-                arrow_type_to_spark_ddl(fields[0].data_type())?,
-                arrow_type_to_spark_ddl(fields[1].data_type())?
+                collated_ddl_type(&fields[0])?,
+                collated_ddl_type(&fields[1])?
             ),
             _ => {
                 return Err(ConnectError::UnsupportedPlan(
@@ -20243,7 +20279,8 @@ fn parse_spark_ddl_field_type(name: String, type_text: &str) -> Result<Field, Co
     };
     // `STRING COLLATE name`: the collation rides on the field.
     let lower = type_text.to_ascii_lowercase();
-    if let Some(at) = lower.find(" collate ") {
+    // Only this field's own `COLLATE` (a nested type parses its own).
+    if let Some(at) = lower.find(" collate ").filter(|at| !type_text[..*at].contains('<')) {
         let collation = type_text[at + " collate ".len()..].trim().trim_matches('`');
         let canonical = engine_sql::canonical_collation(collation)
             .ok_or_else(|| ConnectError::UnsupportedPlan(engine_sql::invalid_collation_name(collation)))?;
@@ -20260,6 +20297,35 @@ fn parse_spark_ddl_field_type(name: String, type_text: &str) -> Result<Field, Co
 
 /// Field metadata naming a string column's (non-binary) collation.
 pub(crate) const COLLATION_METADATA_KEY: &str = engine_sql::COLLATION_METADATA_KEY;
+
+/// The collated STRING fields nested in a column, by path: `s.x` for a
+/// struct field, `a[]` for an array element or map value.
+fn nested_collations(path: &str, data_type: &ArrowDataType, out: &mut Vec<(String, String)>) {
+    let mut child = |path: String, field: &Field| {
+        if let Some(collation) = field_collation(field) {
+            out.push((path.clone(), collation.to_owned()));
+        }
+        nested_collations(&path, field.data_type(), out);
+    };
+    match data_type {
+        ArrowDataType::Struct(fields) => {
+            for field in fields {
+                child(format!("{path}.{}", field.name()), field);
+            }
+        }
+        ArrowDataType::List(item) | ArrowDataType::LargeList(item) | ArrowDataType::FixedSizeList(item, _) => {
+            child(format!("{path}[]"), item);
+        }
+        ArrowDataType::Map(entries, _) => {
+            if let ArrowDataType::Struct(pair) = entries.data_type() {
+                if let Some(value) = pair.get(1) {
+                    child(format!("{path}[]"), value);
+                }
+            }
+        }
+        _ => {}
+    }
+}
 
 pub(crate) fn field_collation(field: &Field) -> Option<&str> {
     field.metadata().get(COLLATION_METADATA_KEY).map(String::as_str)
@@ -20306,12 +20372,9 @@ fn parse_spark_ddl_type(type_text: &str) -> Result<ArrowDataType, ConnectError> 
     let type_text = type_text.trim();
     let lower = type_text.to_ascii_lowercase();
     if let Some(inner) = strip_type_arguments(type_text, "array") {
-        let element_type = parse_spark_ddl_type(inner)?;
-        return Ok(ArrowDataType::List(Arc::new(Field::new(
-            "element",
-            element_type,
-            true,
-        ))));
+        // `parse_spark_ddl_field_type` keeps a `COLLATE` on the element.
+        let element = parse_spark_ddl_field_type("element".into(), inner)?.with_nullable(true);
+        return Ok(ArrowDataType::List(Arc::new(element)));
     }
     if let Some(inner) = strip_type_arguments(type_text, "map") {
         let parts = split_top_level(inner, ',')?;
@@ -20322,8 +20385,8 @@ fn parse_spark_ddl_type(type_text: &str) -> Result<ArrowDataType, ConnectError> 
         }
         let entries = ArrowDataType::Struct(
             vec![
-                Arc::new(Field::new("key", parse_spark_ddl_type(parts[0])?, false)),
-                Arc::new(Field::new("value", parse_spark_ddl_type(parts[1])?, true)),
+                Arc::new(parse_spark_ddl_field_type("key".into(), parts[0])?.with_nullable(false)),
+                Arc::new(parse_spark_ddl_field_type("value".into(), parts[1])?.with_nullable(true)),
             ]
             .into(),
         );
@@ -20339,11 +20402,7 @@ fn parse_spark_ddl_type(type_text: &str) -> Result<ArrowDataType, ConnectError> 
                 // Spark aceita `a:int` e `a int`.
                 let Some(_) = find_top_level_delimiter(field, ':') else {
                     let (name, rest) = parse_ddl_identifier_and_rest(field.trim())?;
-                    return Ok(Arc::new(Field::new(
-                        name,
-                        parse_spark_ddl_type(rest.trim())?,
-                        true,
-                    )));
+                    return Ok(Arc::new(parse_spark_ddl_field_type(name, rest.trim())?));
                 };
                 let colon = find_top_level_delimiter(field, ':').ok_or_else(|| {
                     ConnectError::UnsupportedPlan(format!(
@@ -20361,8 +20420,7 @@ fn parse_spark_ddl_type(type_text: &str) -> Result<ArrowDataType, ConnectError> 
                         "invalid nested struct field in DDL type: {field}"
                     )));
                 }
-                let field_type = parse_spark_ddl_type(field[colon + 1..].trim())?;
-                Ok(Arc::new(Field::new(name, field_type, true)))
+                Ok(Arc::new(parse_spark_ddl_field_type(name, field[colon + 1..].trim())?))
             })
             .collect::<Result<Vec<_>, ConnectError>>()?;
         return Ok(ArrowDataType::Struct(fields.into()));
@@ -23614,11 +23672,7 @@ fn catalog_string(fields: &datafusion::arrow::datatypes::Fields) -> Result<Strin
     let fields = fields
         .iter()
         .map(|field| {
-            Ok(format!(
-                "{}:{}",
-                field.name(),
-                spark_simple_string(field.data_type())?
-            ))
+            Ok(format!("{}:{}", field.name(), simple_field_string(field)?))
         })
         .collect::<Result<Vec<_>, ConnectError>>()?;
     Ok(format!("struct<{}>", fields.join(",")))
@@ -23749,6 +23803,15 @@ fn spark_literal_names(expression: Expr) -> Result<Expr, datafusion::error::Data
 }
 
 /// `DataType.simpleString` do Spark (`int`, `array<int>`, `struct<a:int>`).
+/// A nested field's `simpleString`, with its collation (`string collate UTF8_LCASE`).
+fn simple_field_string(field: &Field) -> Result<String, ConnectError> {
+    let text = spark_simple_string(field.data_type())?;
+    Ok(match field_collation(field).and_then(engine_sql::canonical_collation) {
+        Some(collation) => format!("{text} collate {collation}"),
+        None => text,
+    })
+}
+
 fn spark_simple_string(data_type: &ArrowDataType) -> Result<String, ConnectError> {
     use ArrowDataType as DataType;
     Ok(match data_type {
@@ -23760,13 +23823,13 @@ fn spark_simple_string(data_type: &ArrowDataType) -> Result<String, ConnectError
         | DataType::LargeList(field)
         | DataType::ListView(field)
         | DataType::FixedSizeList(field, _) => {
-            format!("array<{}>", spark_simple_string(field.data_type())?)
+            format!("array<{}>", simple_field_string(field)?)
         }
         DataType::Map(entries, _) => match entries.data_type() {
             DataType::Struct(fields) if fields.len() == 2 => format!(
                 "map<{},{}>",
-                spark_simple_string(fields[0].data_type())?,
-                spark_simple_string(fields[1].data_type())?
+                simple_field_string(&fields[0])?,
+                simple_field_string(&fields[1])?
             ),
             _ => arrow_type_to_spark_ddl(data_type)?,
         },
