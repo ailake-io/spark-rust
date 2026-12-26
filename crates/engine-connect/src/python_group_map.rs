@@ -103,249 +103,253 @@ def read_frame(stream):
 command = bytes.fromhex(sys.stdin.buffer.readline().rstrip(b"\n").decode("ascii"))
 loaded = cloudpickle.loads(command)
 function = loaded[0] if isinstance(loaded, tuple) else loaded
-input_ipc = read_frame(sys.stdin.buffer)
-key_ipc = read_frame(sys.stdin.buffer)
-schema_ipc = read_frame(sys.stdin.buffer)
-state_frame = read_frame(sys.stdin.buffer)
-if sys.stdin.buffer.read(1):
-    raise RuntimeError("unexpected trailing bytes in grouped map input")
-input_reader = pa.ipc.open_stream(input_ipc)
-input_schema = input_reader.schema
-input_batches = list(input_reader)
-input_table = pa.Table.from_batches(input_batches, schema=input_schema)
-input_value = input_table.to_pandas() if is_pandas else input_table
-key_reader = pa.ipc.open_stream(key_ipc)
-key_batches = list(key_reader)
-key_table = pa.Table.from_batches(key_batches, schema=key_reader.schema)
-if is_pandas:
-    def pandas_key_value(column):
-        scalar = column[0]
-        if not scalar.is_valid:
-            return None
-        value = scalar.as_py()
-        try:
-            return np.asarray(value, dtype=column.type.to_pandas_dtype())[()]
-        except (TypeError, ValueError, NotImplementedError):
-            return value
-    group_key = tuple(pandas_key_value(column) for column in key_table.columns)
-else:
-    group_key = tuple(column[0] for column in key_table.columns)
-output_schema = pa.ipc.open_stream(schema_ipc).schema
-
-def normalize_output(frame):
-    if not isinstance(frame, pd.DataFrame):
-        raise TypeError(f"grouped Pandas function returned {type(frame).__name__}; expected pandas.DataFrame")
-    batch = pa.RecordBatch.from_arrays([c.combine_chunks() for c in pa.Table.from_pandas(frame, schema=output_schema, preserve_index=False).columns], schema=output_schema)
-    # `from_pandas` attaches its own schema metadata. The Connect output type
-    # is authoritative, so preserve its metadata instead.
-    batch = batch.replace_schema_metadata(output_schema.metadata)
-    if not batch.schema.equals(output_schema, check_metadata=True):
-        raise TypeError(f"grouped function returned schema {batch.schema}; expected {output_schema}")
-    return batch
-
-def normalize_arrow_batch(batch):
-    if not isinstance(batch, pa.RecordBatch):
-        raise TypeError(f"grouped Arrow iterator returned {type(batch).__name__}; expected pyarrow.RecordBatch")
-    if batch.schema.names != output_schema.names:
-        raise TypeError(f"grouped Arrow function returned columns {batch.schema.names}; expected {output_schema.names}")
-    try:
-        batch = batch.cast(output_schema)
-    except (pa.ArrowException, TypeError) as error:
-        raise TypeError(f"grouped Arrow function returned schema {batch.schema}; expected {output_schema}: {error}") from error
-    batch = batch.replace_schema_metadata(output_schema.metadata)
-    if not batch.schema.equals(output_schema, check_metadata=True):
-        raise TypeError(f"grouped Arrow function returned schema {batch.schema}; expected {output_schema}")
-    return batch
-
-def normalize_arrow_table(table):
-    if not isinstance(table, pa.Table):
-        raise TypeError(f"grouped Arrow function returned {type(table).__name__}; expected pyarrow.Table")
-    if table.schema.names != output_schema.names:
-        raise TypeError(f"grouped Arrow function returned columns {table.schema.names}; expected {output_schema.names}")
-    try:
-        table = table.cast(output_schema)
-    except (pa.ArrowException, TypeError) as error:
-        raise TypeError(f"grouped Arrow function returned schema {table.schema}; expected {output_schema}: {error}") from error
-    table = table.replace_schema_metadata(output_schema.metadata)
-    if not table.schema.equals(output_schema, check_metadata=True):
-        raise TypeError(f"grouped Arrow function returned schema {table.schema}; expected {output_schema}")
-    return table
-
-output = io.BytesIO()
-output_bytes = 0
-with contextlib.redirect_stdout(sys.stderr):
-    with pa.ipc.new_stream(output, output_schema) as writer:
-        try:
-            function_arity = len(inspect.signature(function).parameters)
-        except (TypeError, ValueError):
-            function_arity = 1
-        def call_function(value):
-            return function(group_key, value) if function_arity >= 2 else function(value)
-        if eval_type == 208:
-            import json as _json
-            import pickle as _pickle
-            _st = _json.loads(state_frame.decode("utf-8") or "{}")
-            _value = tuple(_pickle.loads(bytes.fromhex(_st["value_hex"]))) if _st.get("value_hex") else None
-            _watermark = _st.get("watermark_ms")
+# Groups arrive one after another, each after a b"G"; b"E" or EOF ends.
+_results = os.fdopen(os.dup(_saved_stdout_fd), "wb", buffering=1 << 20)
+while sys.stdin.buffer.read(1) == b"G":
+    input_ipc = read_frame(sys.stdin.buffer)
+    key_ipc = read_frame(sys.stdin.buffer)
+    schema_ipc = read_frame(sys.stdin.buffer)
+    state_frame = read_frame(sys.stdin.buffer)
+    input_reader = pa.ipc.open_stream(input_ipc)
+    input_schema = input_reader.schema
+    input_batches = list(input_reader)
+    input_table = pa.Table.from_batches(input_batches, schema=input_schema)
+    input_value = input_table.to_pandas() if is_pandas else input_table
+    key_reader = pa.ipc.open_stream(key_ipc)
+    key_batches = list(key_reader)
+    key_table = pa.Table.from_batches(key_batches, schema=key_reader.schema)
+    if is_pandas:
+        def pandas_key_value(column):
+            scalar = column[0]
+            if not scalar.is_valid:
+                return None
+            value = scalar.as_py()
             try:
-                from pyspark.sql.streaming.state import GroupState as _GroupState
-                from pyspark.sql.types import Row as _Row
-            except ImportError:
-                _Row = lambda *values: tuple(values)
-                class _GroupState:
-                    NO_TIMESTAMP = -1
-                    def __init__(self, optionalValue, batchProcessingTimeMs, eventTimeWatermarkMs, timeoutConf, hasTimedOut, watermarkPresent, defined, updated, removed, timeoutTimestamp, keyAsUnsafe, valueSchema):
-                        self._value = optionalValue
-                        self._batch_processing_time_ms = batchProcessingTimeMs
-                        self._event_time_watermark_ms = eventTimeWatermarkMs
-                        self._timeout_conf = timeoutConf
-                        self._has_timed_out = hasTimedOut
-                        self._watermark_present = watermarkPresent
-                        self._defined = defined
-                        self._updated = updated
-                        self._removed = removed
-                        self._timeout_timestamp = timeoutTimestamp
-                        self._old_timeout_timestamp = timeoutTimestamp
-                    @property
-                    def exists(self):
-                        return self._defined
-                    @property
-                    def get(self):
-                        if self._defined:
-                            return tuple(self._value)
-                        raise ValueError("[STATE_NOT_EXISTS] State is either not defined or has already been removed.")
-                    @property
-                    def getOption(self):
-                        return tuple(self._value) if self._defined else None
-                    @property
-                    def hasTimedOut(self):
-                        return self._has_timed_out
-                    @property
-                    def oldTimeoutTimestamp(self):
-                        return self._old_timeout_timestamp
-                    def update(self, newValue):
-                        if newValue is None:
-                            raise TypeError("[CANNOT_BE_NONE] Argument `newValue` cannot be None.")
-                        converted = []
-                        for v in newValue:
-                            if isinstance(v, np.generic):
-                                v = v.tolist()
-                            elif hasattr(v, "to_pytimedelta"):
-                                v = v.to_pytimedelta()
-                            elif hasattr(v, "to_pydatetime"):
-                                v = v.to_pydatetime()
-                            converted.append(v)
-                        self._value = tuple(converted)
-                        self._defined, self._updated, self._removed = True, True, False
-                    def remove(self):
-                        self._defined, self._updated, self._removed = False, False, True
-                    def setTimeoutDuration(self, durationMs):
-                        if isinstance(durationMs, str):
-                            raise TypeError(f"[NOT_EXPECTED_TYPE] The argument `durationMs` is expected to be int, got str.")
-                        if self._timeout_conf != "ProcessingTimeTimeout":
-                            raise RuntimeError("[CANNOT_WITHOUT] Cannot set timeout duration without enabling processing time timeout in applyInPandasWithState.")
-                        if durationMs <= 0:
-                            raise ValueError(f"[VALUE_NOT_POSITIVE] Value for `durationMs` must be positive, got '{type(durationMs).__name__}'.")
-                        self._timeout_timestamp = durationMs + self._batch_processing_time_ms
-                    def setTimeoutTimestamp(self, timestampMs):
-                        import datetime
-                        if self._timeout_conf != "EventTimeTimeout":
-                            raise RuntimeError("[CANNOT_WITHOUT] Cannot set timeout duration without enabling processing time timeout in applyInPandasWithState.")
-                        if isinstance(timestampMs, datetime.datetime):
-                            timestampMs = timestampMs.timestamp() * 1000
-                        if timestampMs <= 0:
-                            raise ValueError(f"[VALUE_NOT_POSITIVE] Value for `timestampMs` must be positive, got '{type(timestampMs).__name__}'.")
-                        if self._event_time_watermark_ms != -1 and timestampMs < self._event_time_watermark_ms:
-                            raise ValueError(f"[INVALID_TIMEOUT_TIMESTAMP] Timeout timestamp ({timestampMs}) cannot be earlier than the current watermark ({self._event_time_watermark_ms}).")
-                        self._timeout_timestamp = timestampMs
-                    def getCurrentWatermarkMs(self):
-                        if not self._watermark_present:
-                            raise RuntimeError("[CANNOT_WITHOUT] Cannot get event time watermark timestamp without setting watermark before applyInPandasWithState.")
-                        return self._event_time_watermark_ms
-                    def getCurrentProcessingTimeMs(self):
-                        return self._batch_processing_time_ms
-                    def __str__(self):
-                        return "GroupState(%s)" % (self.get,) if self._defined else "GroupState(<undefined>)"
-            _state = _GroupState(
-                None if _value is None else _Row(*_value),
-                int(_st.get("processing_ms", 0)),
-                -1 if _watermark is None else int(_watermark),
-                _st.get("timeout_conf", "NoTimeout"),
-                bool(_st.get("timed_out", False)),
-                _watermark is not None,
-                _value is not None,
-                False,
-                False,
-                -1,
-                b"",
-                None,
-            )
-            def _state_iter():
-                if not _st.get("timed_out", False):
-                    yield input_value
-            _result = function(group_key, _state_iter(), _state)
-            for frame in _result:
-                batch = normalize_output(frame)
+                return np.asarray(value, dtype=column.type.to_pandas_dtype())[()]
+            except (TypeError, ValueError, NotImplementedError):
+                return value
+        group_key = tuple(pandas_key_value(column) for column in key_table.columns)
+    else:
+        group_key = tuple(column[0] for column in key_table.columns)
+    output_schema = pa.ipc.open_stream(schema_ipc).schema
+
+    def normalize_output(frame):
+        if not isinstance(frame, pd.DataFrame):
+            raise TypeError(f"grouped Pandas function returned {type(frame).__name__}; expected pandas.DataFrame")
+        batch = pa.RecordBatch.from_arrays([c.combine_chunks() for c in pa.Table.from_pandas(frame, schema=output_schema, preserve_index=False).columns], schema=output_schema)
+        # `from_pandas` attaches its own schema metadata. The Connect output type
+        # is authoritative, so preserve its metadata instead.
+        batch = batch.replace_schema_metadata(output_schema.metadata)
+        if not batch.schema.equals(output_schema, check_metadata=True):
+            raise TypeError(f"grouped function returned schema {batch.schema}; expected {output_schema}")
+        return batch
+
+    def normalize_arrow_batch(batch):
+        if not isinstance(batch, pa.RecordBatch):
+            raise TypeError(f"grouped Arrow iterator returned {type(batch).__name__}; expected pyarrow.RecordBatch")
+        if batch.schema.names != output_schema.names:
+            raise TypeError(f"grouped Arrow function returned columns {batch.schema.names}; expected {output_schema.names}")
+        try:
+            batch = batch.cast(output_schema)
+        except (pa.ArrowException, TypeError) as error:
+            raise TypeError(f"grouped Arrow function returned schema {batch.schema}; expected {output_schema}: {error}") from error
+        batch = batch.replace_schema_metadata(output_schema.metadata)
+        if not batch.schema.equals(output_schema, check_metadata=True):
+            raise TypeError(f"grouped Arrow function returned schema {batch.schema}; expected {output_schema}")
+        return batch
+
+    def normalize_arrow_table(table):
+        if not isinstance(table, pa.Table):
+            raise TypeError(f"grouped Arrow function returned {type(table).__name__}; expected pyarrow.Table")
+        if table.schema.names != output_schema.names:
+            raise TypeError(f"grouped Arrow function returned columns {table.schema.names}; expected {output_schema.names}")
+        try:
+            table = table.cast(output_schema)
+        except (pa.ArrowException, TypeError) as error:
+            raise TypeError(f"grouped Arrow function returned schema {table.schema}; expected {output_schema}: {error}") from error
+        table = table.replace_schema_metadata(output_schema.metadata)
+        if not table.schema.equals(output_schema, check_metadata=True):
+            raise TypeError(f"grouped Arrow function returned schema {table.schema}; expected {output_schema}")
+        return table
+
+    output = io.BytesIO()
+    output_bytes = 0
+    with contextlib.redirect_stdout(sys.stderr):
+        with pa.ipc.new_stream(output, output_schema) as writer:
+            try:
+                function_arity = len(inspect.signature(function).parameters)
+            except (TypeError, ValueError):
+                function_arity = 1
+            def call_function(value):
+                return function(group_key, value) if function_arity >= 2 else function(value)
+            if eval_type == 208:
+                import json as _json
+                import pickle as _pickle
+                _st = _json.loads(state_frame.decode("utf-8") or "{}")
+                _value = tuple(_pickle.loads(bytes.fromhex(_st["value_hex"]))) if _st.get("value_hex") else None
+                _watermark = _st.get("watermark_ms")
+                try:
+                    from pyspark.sql.streaming.state import GroupState as _GroupState
+                    from pyspark.sql.types import Row as _Row
+                except ImportError:
+                    _Row = lambda *values: tuple(values)
+                    class _GroupState:
+                        NO_TIMESTAMP = -1
+                        def __init__(self, optionalValue, batchProcessingTimeMs, eventTimeWatermarkMs, timeoutConf, hasTimedOut, watermarkPresent, defined, updated, removed, timeoutTimestamp, keyAsUnsafe, valueSchema):
+                            self._value = optionalValue
+                            self._batch_processing_time_ms = batchProcessingTimeMs
+                            self._event_time_watermark_ms = eventTimeWatermarkMs
+                            self._timeout_conf = timeoutConf
+                            self._has_timed_out = hasTimedOut
+                            self._watermark_present = watermarkPresent
+                            self._defined = defined
+                            self._updated = updated
+                            self._removed = removed
+                            self._timeout_timestamp = timeoutTimestamp
+                            self._old_timeout_timestamp = timeoutTimestamp
+                        @property
+                        def exists(self):
+                            return self._defined
+                        @property
+                        def get(self):
+                            if self._defined:
+                                return tuple(self._value)
+                            raise ValueError("[STATE_NOT_EXISTS] State is either not defined or has already been removed.")
+                        @property
+                        def getOption(self):
+                            return tuple(self._value) if self._defined else None
+                        @property
+                        def hasTimedOut(self):
+                            return self._has_timed_out
+                        @property
+                        def oldTimeoutTimestamp(self):
+                            return self._old_timeout_timestamp
+                        def update(self, newValue):
+                            if newValue is None:
+                                raise TypeError("[CANNOT_BE_NONE] Argument `newValue` cannot be None.")
+                            converted = []
+                            for v in newValue:
+                                if isinstance(v, np.generic):
+                                    v = v.tolist()
+                                elif hasattr(v, "to_pytimedelta"):
+                                    v = v.to_pytimedelta()
+                                elif hasattr(v, "to_pydatetime"):
+                                    v = v.to_pydatetime()
+                                converted.append(v)
+                            self._value = tuple(converted)
+                            self._defined, self._updated, self._removed = True, True, False
+                        def remove(self):
+                            self._defined, self._updated, self._removed = False, False, True
+                        def setTimeoutDuration(self, durationMs):
+                            if isinstance(durationMs, str):
+                                raise TypeError(f"[NOT_EXPECTED_TYPE] The argument `durationMs` is expected to be int, got str.")
+                            if self._timeout_conf != "ProcessingTimeTimeout":
+                                raise RuntimeError("[CANNOT_WITHOUT] Cannot set timeout duration without enabling processing time timeout in applyInPandasWithState.")
+                            if durationMs <= 0:
+                                raise ValueError(f"[VALUE_NOT_POSITIVE] Value for `durationMs` must be positive, got '{type(durationMs).__name__}'.")
+                            self._timeout_timestamp = durationMs + self._batch_processing_time_ms
+                        def setTimeoutTimestamp(self, timestampMs):
+                            import datetime
+                            if self._timeout_conf != "EventTimeTimeout":
+                                raise RuntimeError("[CANNOT_WITHOUT] Cannot set timeout duration without enabling processing time timeout in applyInPandasWithState.")
+                            if isinstance(timestampMs, datetime.datetime):
+                                timestampMs = timestampMs.timestamp() * 1000
+                            if timestampMs <= 0:
+                                raise ValueError(f"[VALUE_NOT_POSITIVE] Value for `timestampMs` must be positive, got '{type(timestampMs).__name__}'.")
+                            if self._event_time_watermark_ms != -1 and timestampMs < self._event_time_watermark_ms:
+                                raise ValueError(f"[INVALID_TIMEOUT_TIMESTAMP] Timeout timestamp ({timestampMs}) cannot be earlier than the current watermark ({self._event_time_watermark_ms}).")
+                            self._timeout_timestamp = timestampMs
+                        def getCurrentWatermarkMs(self):
+                            if not self._watermark_present:
+                                raise RuntimeError("[CANNOT_WITHOUT] Cannot get event time watermark timestamp without setting watermark before applyInPandasWithState.")
+                            return self._event_time_watermark_ms
+                        def getCurrentProcessingTimeMs(self):
+                            return self._batch_processing_time_ms
+                        def __str__(self):
+                            return "GroupState(%s)" % (self.get,) if self._defined else "GroupState(<undefined>)"
+                _state = _GroupState(
+                    None if _value is None else _Row(*_value),
+                    int(_st.get("processing_ms", 0)),
+                    -1 if _watermark is None else int(_watermark),
+                    _st.get("timeout_conf", "NoTimeout"),
+                    bool(_st.get("timed_out", False)),
+                    _watermark is not None,
+                    _value is not None,
+                    False,
+                    False,
+                    -1,
+                    b"",
+                    None,
+                )
+                def _state_iter():
+                    if not _st.get("timed_out", False):
+                        yield input_value
+                _result = function(group_key, _state_iter(), _state)
+                for frame in _result:
+                    batch = normalize_output(frame)
+                    output_bytes += batch.nbytes
+                    if output_bytes > max_bytes:
+                        raise RuntimeError(f"grouped map output exceeds local limit of {max_bytes} bytes")
+                    writer.write_batch(batch)
+                if output.tell() > max_bytes:
+                    raise RuntimeError(f"grouped map output exceeds local limit of {max_bytes} bytes")
+                _state_out = _json.dumps({
+                    "value_hex": _pickle.dumps(tuple(_state._value)).hex() if _state._defined else None,
+                    "timeout": int(_state._timeout_timestamp),
+                }).encode("utf-8")
+            elif eval_type == 201:
+                result = call_function(input_value)
+                if not isinstance(result, pd.DataFrame):
+                    raise TypeError(f"grouped Pandas function returned {type(result).__name__}; expected pandas.DataFrame")
+                batch = normalize_output(result)
                 output_bytes += batch.nbytes
                 if output_bytes > max_bytes:
                     raise RuntimeError(f"grouped map output exceeds local limit of {max_bytes} bytes")
                 writer.write_batch(batch)
-            if output.tell() > max_bytes:
-                raise RuntimeError(f"grouped map output exceeds local limit of {max_bytes} bytes")
-            _state_out = _json.dumps({
-                "value_hex": _pickle.dumps(tuple(_state._value)).hex() if _state._defined else None,
-                "timeout": int(_state._timeout_timestamp),
-            }).encode("utf-8")
-        elif eval_type == 201:
-            result = call_function(input_value)
-            if not isinstance(result, pd.DataFrame):
-                raise TypeError(f"grouped Pandas function returned {type(result).__name__}; expected pandas.DataFrame")
-            batch = normalize_output(result)
-            output_bytes += batch.nbytes
-            if output_bytes > max_bytes:
-                raise RuntimeError(f"grouped map output exceeds local limit of {max_bytes} bytes")
-            writer.write_batch(batch)
-        elif eval_type == 216:
-            def input_iterator():
-                yield input_value
-            result = call_function(input_iterator())
-            if not hasattr(result, "__iter__"):
-                raise TypeError("grouped iterator Pandas function must return an iterator")
-            for frame in result:
-                batch = normalize_output(frame)
-                output_bytes += batch.nbytes
-                if output_bytes > max_bytes:
+            elif eval_type == 216:
+                def input_iterator():
+                    # One DataFrame per maxRecordsPerBatch-row batch, as Spark.
+                    for _batch in input_batches:
+                        yield _batch.to_pandas()
+                result = call_function(input_iterator())
+                if not hasattr(result, "__iter__"):
+                    raise TypeError("grouped iterator Pandas function must return an iterator")
+                for frame in result:
+                    batch = normalize_output(frame)
+                    output_bytes += batch.nbytes
+                    if output_bytes > max_bytes:
+                        raise RuntimeError(f"grouped map output exceeds local limit of {max_bytes} bytes")
+                    writer.write_batch(batch)
+                if output.tell() > max_bytes:
                     raise RuntimeError(f"grouped map output exceeds local limit of {max_bytes} bytes")
-                writer.write_batch(batch)
-            if output.tell() > max_bytes:
-                raise RuntimeError(f"grouped map output exceeds local limit of {max_bytes} bytes")
-        elif eval_type == 209:
-            table = normalize_arrow_table(call_function(input_value))
-            for batch in table.to_batches():
-                output_bytes += batch.nbytes
-                if output_bytes > max_bytes:
+            elif eval_type == 209:
+                table = normalize_arrow_table(call_function(input_value))
+                for batch in table.to_batches():
+                    output_bytes += batch.nbytes
+                    if output_bytes > max_bytes:
+                        raise RuntimeError(f"grouped map output exceeds local limit of {max_bytes} bytes")
+                    writer.write_batch(normalize_arrow_batch(batch))
+                if output.tell() > max_bytes:
                     raise RuntimeError(f"grouped map output exceeds local limit of {max_bytes} bytes")
-                writer.write_batch(normalize_arrow_batch(batch))
-            if output.tell() > max_bytes:
-                raise RuntimeError(f"grouped map output exceeds local limit of {max_bytes} bytes")
-        elif eval_type == 215:
-            def input_iterator():
-                yield from input_batches
-            result = call_function(input_iterator())
-            if not isinstance(result, Iterator):
-                raise TypeError("grouped Arrow iterator function must return an iterator")
-            for batch in result:
-                batch = normalize_arrow_batch(batch)
-                output_bytes += batch.nbytes
-                if output_bytes > max_bytes:
+            elif eval_type == 215:
+                def input_iterator():
+                    yield from input_batches
+                result = call_function(input_iterator())
+                if not isinstance(result, Iterator):
+                    raise TypeError("grouped Arrow iterator function must return an iterator")
+                for batch in result:
+                    batch = normalize_arrow_batch(batch)
+                    output_bytes += batch.nbytes
+                    if output_bytes > max_bytes:
+                        raise RuntimeError(f"grouped map output exceeds local limit of {max_bytes} bytes")
+                    writer.write_batch(batch)
+                if output.tell() > max_bytes:
                     raise RuntimeError(f"grouped map output exceeds local limit of {max_bytes} bytes")
-                writer.write_batch(batch)
-            if output.tell() > max_bytes:
-                raise RuntimeError(f"grouped map output exceeds local limit of {max_bytes} bytes")
-restore_worker_stdout()
-if eval_type == 208:
-    sys.stdout.buffer.write(struct.pack(">Q", len(_state_out)) + _state_out)
-sys.stdout.buffer.write(output.getvalue())
+    if eval_type == 208:
+        _results.write(struct.pack(">Q", len(_state_out)) + _state_out)
+    _payload = output.getvalue()
+    _results.write(struct.pack(">Q", len(_payload)) + _payload)
+    _results.flush()
 "#;
 
 pub(super) struct GroupRows {
@@ -467,149 +471,255 @@ pub(super) async fn execute(
 
     let input = session.plan_relation(input_relation).await?;
     let input_schema = input.arrow_schema();
-    let input_partitions = input.collect_partitioned().await?;
     let grouping = plan
         .grouping_expressions
         .iter()
         .map(|expression| connect_expression(expression, &session.sql))
         .collect::<Result<Vec<_>, _>>()?;
-    let key_batches = input
-        .select(grouping)
-        .map_err(ConnectError::Sql)?
-        .collect_partitioned()
-        .await?;
-    if key_batches.len() != input_partitions.len() {
-        return Err(ConnectError::UnsupportedPlan(
-            "GroupMap key projection changed the number of input partitions".into(),
-        ));
-    }
-
-    let mut source_batches = Vec::new();
-    let mut group_rows: Vec<GroupRows> = Vec::new();
-    let mut group_indices = HashMap::<GroupKey, usize>::new();
-    let mut total_rows = 0_usize;
-    let mut total_batches = 0_usize;
-    let mut total_bytes = 0_usize;
-    for (partition_index, (partition, key_partition)) in
-        input_partitions.iter().zip(&key_batches).enumerate()
-    {
-        let input_partition_rows = partition.iter().map(RecordBatch::num_rows).sum::<usize>();
-        let key_partition_rows = key_partition
-            .iter()
-            .map(RecordBatch::num_rows)
-            .sum::<usize>();
-        if input_partition_rows != key_partition_rows {
-            return Err(ConnectError::UnsupportedPlan(
-                "GroupMap key projection changed the number of rows".into(),
-            ));
-        }
-        let mut partition_keys = Vec::with_capacity(key_partition_rows);
-        for batch in key_partition {
-            for row in 0..batch.num_rows() {
-                let key = GroupKey(
-                    batch
-                        .columns()
-                        .iter()
-                        .map(|column| ScalarValue::try_from_array(column, row))
-                        .collect::<datafusion::common::Result<Vec<_>>>()?
-                        .into_iter()
-                        .map(normalize_group_key)
-                        .collect(),
-                );
-                partition_keys.push(key);
-            }
-        }
-        let mut key_index = 0_usize;
-        for batch in partition {
-            total_rows = total_rows.saturating_add(batch.num_rows());
-            total_batches = total_batches.saturating_add(1);
-            total_bytes = total_bytes.saturating_add(batch.get_array_memory_size());
-            if total_rows > MAX_ROWS || total_batches > MAX_BATCHES || total_bytes > MAX_ARROW_BYTES
-            {
-                return Err(ConnectError::UnsupportedPlan(format!(
-                    "GroupMap input exceeds local limit ({MAX_ROWS} rows, {MAX_BATCHES} batches, {MAX_ARROW_BYTES} Arrow bytes)"
-                )));
-            }
-            let batch_index = source_batches.len();
-            for row in 0..batch.num_rows() {
-                let key = partition_keys.get(key_index).ok_or_else(|| {
-                    ConnectError::UnsupportedPlan(
-                        "GroupMap key projection ended before its input rows".into(),
-                    )
-                })?;
-                key_index += 1;
-                let group_index = match group_indices.get(key) {
-                    Some(index) => *index,
-                    None => {
-                        if group_rows.len() >= MAX_GROUPS {
-                            return Err(ConnectError::UnsupportedPlan(format!(
-                                "GroupMap exceeds local limit of {MAX_GROUPS} groups"
-                            )));
-                        }
-                        let index = group_rows.len();
-                        group_rows.push(GroupRows {
-                            key: key.clone(),
-                            rows: Vec::new(),
-                        });
-                        group_indices.insert(key.clone(), index);
-                        index
-                    }
-                };
-                group_rows[group_index].rows.push((batch_index, row));
-            }
-            source_batches.push(batch.clone());
-        }
-        if key_index != partition_keys.len() {
-            return Err(ConnectError::UnsupportedPlan(format!(
-                "GroupMap key projection did not align with input partition {partition_index}"
-            )));
-        }
-    }
-
-    let mut output_batches = Vec::new();
-    let mut total_output_rows = 0_usize;
-    let mut total_output_bytes = 0_usize;
-    let mut total_output_batches = 0_usize;
-    for group in group_rows {
-        let batches = group_record_batches(&input_schema, &source_batches, &group.rows)?;
-        let (input_ipc, input_rows, input_bytes) = encode_group(&input_schema, &batches)?;
-        if input_rows > MAX_GROUP_ROWS || input_bytes > MAX_GROUP_ARROW_BYTES {
-            return Err(ConnectError::UnsupportedPlan(format!(
-                "GroupMap group exceeds local limit ({MAX_GROUP_ROWS} rows, {MAX_GROUP_ARROW_BYTES} Arrow bytes)"
-            )));
-        }
-        let key_ipc = encode_group_key(&group.key.0)?;
-        let schema_ipc = encode_schema(&output_schema)?;
-        let output_ipc = run_worker(
-            &function.function_name,
-            &python.command,
-            &python.python_ver,
-            python.eval_type,
-            &input_ipc,
-            &key_ipc,
-            &schema_ipc,
-            b"",
-        )?;
-        let group_output = decode_group(&function.function_name, &output_schema, &output_ipc)?;
-        for batch in group_output {
-            total_output_rows = total_output_rows.saturating_add(batch.num_rows());
-            total_output_bytes = total_output_bytes.saturating_add(batch.get_array_memory_size());
-            total_output_batches = total_output_batches.saturating_add(1);
-            if total_output_rows > MAX_ROWS
-                || total_output_bytes > MAX_ARROW_BYTES
-                || total_output_batches > MAX_BATCHES
-            {
-                return Err(ConnectError::UnsupportedPlan(format!(
-                    "GroupMap output exceeds local limit ({MAX_ROWS} rows, {MAX_BATCHES} batches, {MAX_ARROW_BYTES} Arrow bytes)"
-                )));
-            }
-            output_batches.push(batch);
-        }
-    }
+    // As Spark's FlatMapGroupsInPandasExec: rows sorted by key (DataFusion's
+    // sort spills), then each run of equal keys goes to a Python worker.
+    let key_names = (0..grouping.len()).map(|index| format!("__spark_rust_group_key_{index}")).collect::<Vec<_>>();
+    let keyed = input
+        .with_columns(key_names.iter().cloned().zip(grouping).collect())
+        .map_err(ConnectError::Sql)?;
+    let sorted = keyed
+        .sort(
+            key_names
+                .iter()
+                .map(|name| datafusion::logical_expr::SortExpr::new(datafusion::prelude::ident(name), true, true))
+                .collect(),
+        )
+        .map_err(ConnectError::Sql)?;
+    let streams = sorted.execute_stream_partitioned().await?;
+    let pool = GroupPool {
+        function_name: function.function_name.clone(),
+        command: python.command.clone(),
+        python_version: python.python_ver.clone(),
+        eval_type: python.eval_type,
+        schema_ipc: encode_schema(&output_schema)?,
+        input_schema,
+        output_schema: Arc::clone(&output_schema),
+        batch_rows: crate::python_map_partitions::max_records_per_batch(session),
+    };
+    let runtime = tokio::runtime::Handle::current();
+    let output_batches = tokio::task::spawn_blocking(move || pool.run(streams, &runtime))
+        .await
+        .map_err(|error| ConnectError::UnsupportedPlan(format!("GroupMap workers panicked: {error}")))??;
     session
         .sql
         .read_batches(output_schema, vec![output_batches])
         .map_err(ConnectError::Sql)
+}
+
+/// Runs one grouped-map function over key-sorted input on a pool of
+/// Python processes, each taking many groups.
+struct GroupPool {
+    function_name: String,
+    command: Vec<u8>,
+    python_version: String,
+    eval_type: i32,
+    schema_ipc: Vec<u8>,
+    input_schema: SchemaRef,
+    output_schema: SchemaRef,
+    batch_rows: Option<usize>,
+}
+
+/// One group: its index in key order, rows and key.
+type GroupJob = (usize, Vec<RecordBatch>, GroupKey);
+
+impl GroupPool {
+    /// Output batches in key order.
+    fn run(
+        &self,
+        streams: Vec<datafusion::physical_plan::SendableRecordBatchStream>,
+        runtime: &tokio::runtime::Handle,
+    ) -> Result<Vec<RecordBatch>, ConnectError> {
+        use futures::StreamExt;
+        let workers = crate::python_map_partitions::python_worker_concurrency();
+        let columns = self.input_schema.fields().len();
+        std::thread::scope(|scope| {
+            let mut senders: Vec<std::sync::mpsc::SyncSender<GroupJob>> = Vec::new();
+            let mut handles = Vec::new();
+            let mut send = |job: GroupJob, senders: &mut Vec<std::sync::mpsc::SyncSender<GroupJob>>| -> bool {
+                let slot = job.0 % workers;
+                if slot == senders.len() {
+                    // Workers start as groups arrive: no group, no process.
+                    let (sender, receiver) = std::sync::mpsc::sync_channel::<GroupJob>(2);
+                    senders.push(sender);
+                    handles.push(scope.spawn(move || self.worker(receiver)));
+                }
+                senders[slot].send(job).is_ok()
+            };
+            let mut produce = || -> Result<(), ConnectError> {
+                let mut next_index = 0_usize;
+                let mut current: Option<(GroupKey, Vec<RecordBatch>)> = None;
+                for mut stream in streams {
+                    while let Some(batch) = runtime.block_on(stream.next()) {
+                        let batch = batch?;
+                        if batch.num_rows() == 0 {
+                            continue;
+                        }
+                        let keys = &batch.columns()[columns..];
+                        let ranges = datafusion::arrow::compute::partition(keys)?.ranges();
+                        let rows = batch.project(&(0..columns).collect::<Vec<_>>())?;
+                        let rows = RecordBatch::try_new(Arc::clone(&self.input_schema), rows.columns().to_vec())?;
+                        for range in ranges {
+                            let key = GroupKey(
+                                keys.iter()
+                                    .map(|column| ScalarValue::try_from_array(column, range.start).map(normalize_group_key))
+                                    .collect::<datafusion::common::Result<Vec<_>>>()?,
+                            );
+                            let slice = rows.slice(range.start, range.end - range.start);
+                            match current.as_mut() {
+                                Some((current_key, batches)) if *current_key == key => batches.push(slice),
+                                _ => {
+                                    if let Some((key, batches)) = current.replace((key, vec![slice])) {
+                                        if !send((next_index, batches, key), &mut senders) {
+                                            return Ok(());
+                                        }
+                                        next_index += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some((key, batches)) = current {
+                    send((next_index, batches, key), &mut senders);
+                }
+                Ok(())
+            };
+            let produced = produce();
+            drop(senders);
+            let mut outputs = Vec::new();
+            let mut failure = None;
+            for handle in handles {
+                match handle.join() {
+                    Ok(Ok(groups)) => outputs.extend(groups),
+                    Ok(Err(error)) => failure = failure.or(Some(error)),
+                    Err(_) => failure = failure.or(Some(ConnectError::UnsupportedPlan("Python GroupMap worker thread panicked".into()))),
+                }
+            }
+            if let Some(error) = failure {
+                return Err(error);
+            }
+            produced?;
+            outputs.sort_by_key(|(index, _)| *index);
+            Ok(outputs.into_iter().flat_map(|(_, batches)| batches).collect())
+        })
+    }
+
+    /// One Python process: feeds it the groups it receives, returns each
+    /// group's output with the group's index.
+    fn worker(&self, groups: std::sync::mpsc::Receiver<GroupJob>) -> Result<Vec<(usize, Vec<RecordBatch>)>, ConnectError> {
+        let name = self.function_name.as_str();
+        let failed = |detail: String| ConnectError::UnsupportedPlan(detail);
+        let executable =
+            std::env::var_os("SPARK_RUST_PYTHON_EXECUTABLE").unwrap_or_else(|| "python3".into());
+        let mut child = crate::python_udf::worker_command(&executable)
+            .arg("-c")
+            .arg(PYTHON_GROUP_MAP_SCRIPT)
+            .arg(&self.python_version)
+            .arg(self.eval_type.to_string())
+            .arg(u64::MAX.to_string())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|error| failed(format!("could not start Python GroupMap worker for {name}: {error}")))?;
+        let stdin = child.stdin.take().ok_or_else(|| failed("Python GroupMap worker has no stdin".into()))?;
+        let stdout = child.stdout.take().ok_or_else(|| failed("Python GroupMap worker has no stdout".into()))?;
+        let mut stderr = child.stderr.take().ok_or_else(|| failed("Python GroupMap worker has no stderr".into()))?;
+        let (fed, outputs, stderr_text) = std::thread::scope(|scope| {
+            let feeder = scope.spawn(move || -> Result<Vec<usize>, String> {
+                let mut stdin = std::io::BufWriter::with_capacity(1 << 20, stdin);
+                let mut order = Vec::new();
+                let io = |error: std::io::Error| error.to_string();
+                write_hex(&mut stdin, &self.command).and_then(|()| stdin.write_all(b"\n")).map_err(io)?;
+                for (index, batches, key) in groups {
+                    let batches = self.split(&batches).map_err(|error| error.to_string())?;
+                    let input_ipc = encode_batches(&self.input_schema, &batches).map_err(|error| error.to_string())?;
+                    let key_ipc = encode_group_key(&key.0).map_err(|error| error.to_string())?;
+                    stdin
+                        .write_all(b"G")
+                        .and_then(|()| write_frame(&mut stdin, &input_ipc))
+                        .and_then(|()| write_frame(&mut stdin, &key_ipc))
+                        .and_then(|()| write_frame(&mut stdin, &self.schema_ipc))
+                        .and_then(|()| write_frame(&mut stdin, b""))
+                        .map_err(io)?;
+                    order.push(index);
+                }
+                stdin.write_all(b"E").and_then(|()| stdin.flush()).map_err(io)?;
+                Ok(order)
+            });
+            let errors = scope.spawn(move || {
+                let mut text = String::new();
+                let _ = std::io::Read::read_to_string(&mut stderr, &mut text);
+                text
+            });
+            let outputs = self.read_outputs(stdout);
+            let fed = feeder.join().unwrap_or_else(|_| Err("input thread panicked".into()));
+            (fed, outputs, errors.join().unwrap_or_default())
+        });
+        let status = child
+            .wait()
+            .map_err(|error| failed(format!("could not wait for Python GroupMap worker {name}: {error}")))?;
+        if !status.success() {
+            return Err(failed(crate::python_udf::python_exception(&stderr_text).unwrap_or_else(|| format!("Python GroupMap worker {name} failed: {}", stderr_text.trim()))));
+        }
+        let order = fed.map_err(|error| failed(format!("could not write Python GroupMap input for {name}: {error}")))?;
+        let outputs = outputs?;
+        if order.len() != outputs.len() {
+            return Err(failed(format!("Python GroupMap worker {name} answered {} of {} groups", outputs.len(), order.len())));
+        }
+        Ok(order.into_iter().zip(outputs).collect())
+    }
+
+    /// Each group's output: a length-prefixed Arrow stream.
+    fn read_outputs(&self, stdout: std::process::ChildStdout) -> Result<Vec<Vec<RecordBatch>>, ConnectError> {
+        use std::io::Read;
+        let mut stdout = std::io::BufReader::with_capacity(1 << 20, stdout);
+        let mut outputs = Vec::new();
+        loop {
+            let mut header = [0_u8; 8];
+            match stdout.read_exact(&mut header) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(outputs),
+                Err(error) => return Err(ConnectError::UnsupportedPlan(format!("could not read Python GroupMap output: {error}"))),
+            }
+            let length = usize::try_from(u64::from_be_bytes(header))
+                .map_err(|_| ConnectError::UnsupportedPlan("Python GroupMap output frame is too large".into()))?;
+            let mut payload = vec![0_u8; length];
+            stdout
+                .read_exact(&mut payload)
+                .map_err(|error| ConnectError::UnsupportedPlan(format!("could not read Python GroupMap output: {error}")))?;
+            outputs.push(decode_group(&self.function_name, &self.output_schema, &payload)?);
+        }
+    }
+
+    /// A group's rows as maxRecordsPerBatch-row batches (one if unlimited).
+    fn split(&self, batches: &[RecordBatch]) -> Result<Vec<RecordBatch>, ConnectError> {
+        let whole = datafusion::arrow::compute::concat_batches(&self.input_schema, batches)?;
+        let Some(limit) = self.batch_rows else {
+            return Ok(vec![whole]);
+        };
+        Ok((0..whole.num_rows().max(1))
+            .step_by(limit)
+            .map(|start| whole.slice(start, limit.min(whole.num_rows() - start)))
+            .collect())
+    }
+}
+
+fn encode_batches(schema: &SchemaRef, batches: &[RecordBatch]) -> Result<Vec<u8>, ConnectError> {
+    let mut output = Vec::new();
+    {
+        let mut writer = StreamWriter::try_new(&mut output, schema.as_ref())?;
+        for batch in batches {
+            writer.write(batch)?;
+        }
+        writer.finish()?;
+    }
+    Ok(output)
 }
 
 async fn collect_group_rows(
@@ -1130,11 +1240,12 @@ fn run_worker(
         ))
     })?;
     stdin
-        .write_all(b"\n")
+        .write_all(b"\nG")
         .and_then(|_| write_frame(&mut stdin, input_ipc))
         .and_then(|_| write_frame(&mut stdin, key_ipc))
         .and_then(|_| write_frame(&mut stdin, schema_ipc))
         .and_then(|_| write_frame(&mut stdin, state_json))
+        .and_then(|_| stdin.write_all(b"E"))
         .map_err(|error| {
             ConnectError::UnsupportedPlan(format!(
                 "could not write Python GroupMap input for {function_name}: {error}"
@@ -1148,16 +1259,28 @@ fn run_worker(
     })?;
     if !output.status.success() {
         let message = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-        return Err(ConnectError::UnsupportedPlan(format!(
+        return Err(ConnectError::UnsupportedPlan(crate::python_udf::python_exception(&message).unwrap_or_else(|| format!(
             "Python GroupMap worker {function_name} failed: {message}"
-        )));
+        ))));
     }
     if output.stdout.len() > MAX_GROUP_ARROW_BYTES {
         return Err(ConnectError::UnsupportedPlan(format!(
             "Python GroupMap output exceeds local limit of {MAX_GROUP_ARROW_BYTES} bytes"
         )));
     }
-    Ok(output.stdout)
+    // The worker frames the group's Arrow stream (after the state frame of
+    // applyInPandasWithState); callers take it bare.
+    let mut stdout = output.stdout;
+    let at = if eval_type == SQL_GROUPED_MAP_PANDAS_UDF_WITH_STATE {
+        split_state_frame(&stdout)?.0.len() + 8
+    } else {
+        0
+    };
+    if stdout.len() < at + 8 {
+        return Err(ConnectError::UnsupportedPlan(format!("Python GroupMap worker {function_name} returned no output")));
+    }
+    stdout.drain(at..at + 8);
+    Ok(stdout)
 }
 
 fn write_frame(writer: &mut impl Write, payload: &[u8]) -> std::io::Result<()> {
@@ -1468,10 +1591,10 @@ fn run_tws_worker(
             .chars()
             .rev()
             .collect();
-        return Err(ConnectError::UnsupportedPlan(format!(
+        return Err(ConnectError::UnsupportedPlan(crate::python_udf::python_exception(&stderr).unwrap_or_else(|| format!(
             "transformWithState worker for {function_name} failed (exit {}): {tail}",
             output.status
-        )));
+        ))));
     }
     Ok(output.stdout)
 }

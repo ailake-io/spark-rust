@@ -7666,10 +7666,10 @@ fn run_foreach_worker_blocking(
             .chars()
             .rev()
             .collect();
-        return Err(ConnectError::UnsupportedPlan(format!(
+        return Err(ConnectError::UnsupportedPlan(crate::python_udf::python_exception(&stderr).unwrap_or_else(|| format!(
             "foreach worker failed (exit {}): {tail}",
             output.status
-        )));
+        ))));
     }
     Ok(())
 }

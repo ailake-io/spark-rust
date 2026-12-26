@@ -336,6 +336,14 @@ def normalize_output(value, data_type, depth=0):
         return result
     return value
 
+def _user_call(user_function, *args):
+    # The user's own exception reaches Spark as raised, not wrapped below.
+    try:
+        return user_function(*args)
+    except Exception as error:
+        error._spark_rust_user = True
+        raise
+
 try:
     output_type = output_schema.field(0).type
     if eval_type in (200, 202):
@@ -376,7 +384,7 @@ try:
 
         with contextlib.redirect_stdout(sys.stderr):
             arguments = [arrow_column_to_pandas(column) for column in table.columns]
-            result = function(*arguments)
+            result = _user_call(function, *arguments)
         if eval_type == 200:
             if not isinstance(result, pd.Series):
                 raise TypeError(f"SQL_SCALAR_PANDAS_UDF must return pandas.Series, got {type(result).__name__}")
@@ -389,7 +397,7 @@ try:
         # SQL_SCALAR_ARROW_UDF: function receives one ChunkedArray per
         # input column and returns a ChunkedArray/Array result.
         with contextlib.redirect_stdout(sys.stderr):
-            result = function(*table.columns)
+            result = _user_call(function, *table.columns)
         if isinstance(result, pa.ChunkedArray):
             combined = result.combine_chunks()
             result_array = combined if combined.type == output_type else combined.cast(output_type)
@@ -405,7 +413,7 @@ try:
         results = []
         with contextlib.redirect_stdout(sys.stderr):
             for row_index in range(table.num_rows):
-                results.append(function(*[
+                results.append(_user_call(function, *[
                     from_arrow_input(column[row_index], table.schema.field(index).type)
                     for index, column in enumerate(table.columns)
                 ]))
@@ -415,6 +423,8 @@ try:
         raise RuntimeError(f"unsupported Arrow Python UDF eval type {eval_type}")
     result_batch = pa.RecordBatch.from_arrays([result_array], schema=output_schema)
 except Exception as error:
+    if getattr(error, "_spark_rust_user", False):
+        raise
     raise RuntimeError(f"Python UDF result does not match declared Arrow type {output_schema.field(0).type}: {error}") from error
 output = io.BytesIO()
 with pa.ipc.new_stream(output, output_schema) as writer:
@@ -430,6 +440,42 @@ sys.stdout.buffer.write(output_bytes)
 /// `$SPARK_HOME/python` prepended to PYTHONPATH when SPARK_HOME is set
 /// (cloudpickled callables may reference pyspark modules, as under a
 /// real Spark Connect server launcher).
+/// Spark's error for an exception raised in a Python worker: a
+/// PythonException carrying the traceback, with this engine's own worker
+/// frames left out as PySpark's simplified traceback leaves out its own.
+/// `None` when `stderr` holds no Python traceback.
+pub(crate) fn python_exception(stderr: &str) -> Option<String> {
+    let start = stderr.find("Traceback (most recent call last):")?;
+    let mut traceback = String::new();
+    let mut skipping = false;
+    for line in stderr[start..].trim_end().lines() {
+        if let Some(frame) = line.strip_prefix("  File \"") {
+            skipping = frame.starts_with('<') && (frame.starts_with("<string>") || frame.starts_with("<spark-rust"));
+        } else if !line.starts_with("    ") {
+            skipping = false;
+        }
+        if !skipping {
+            traceback.push_str(line);
+            traceback.push('\n');
+        }
+    }
+    Some(format!(
+        "{}org.apache.spark.api.python.PythonException] [PYTHON_EXCEPTION] An exception was thrown from the Python worker: {traceback} SQLSTATE: 38000",
+        crate::JVM_EXCEPTION_PREFIX
+    ))
+}
+
+#[cfg(test)]
+mod python_exception_tests {
+    #[test]
+    fn keeps_user_frames_and_drops_worker_frames() {
+        let stderr = "user print\nTraceback (most recent call last):\n  File \"<string>\", line 64, in <module>\n    for item in result:\n  File \"/x/job.py\", line 4, in <lambda>\n    1 // 0\n    ~~^^~~\nZeroDivisionError: division by zero\n";
+        let message = super::python_exception(stderr).unwrap();
+        assert!(message.ends_with("[PYTHON_EXCEPTION] An exception was thrown from the Python worker: Traceback (most recent call last):\n  File \"/x/job.py\", line 4, in <lambda>\n    1 // 0\n    ~~^^~~\nZeroDivisionError: division by zero\n SQLSTATE: 38000"), "{message}");
+        assert!(super::python_exception("no traceback").is_none());
+    }
+}
+
 pub(crate) fn worker_command(executable: &std::ffi::OsStr) -> Command {
     let mut command = Command::new(executable);
     // PySpark runs its Python workers with PYTHONHASHSEED=0 unless the driver
@@ -702,11 +748,11 @@ pub(crate) fn run_python_udtf_rows_grouped(
     })?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(DataFusionError::Execution(format!(
+        return Err(DataFusionError::Execution(python_exception(&stderr).unwrap_or_else(|| format!(
             "Python UDTF worker failed ({}): {}",
             output.status,
             stderr.trim()
-        )));
+        ))));
     }
     let parsed: Vec<serde_json::Value> =
         serde_json::from_slice(&output.stdout).map_err(|error| {
@@ -1677,10 +1723,11 @@ fn run_arrow_python_worker(
     if !ok {
         // The worker survives a Python exception; keep it for the next batch.
         release_arrow_worker(key, worker);
-        return Err(DataFusionError::Execution(format!(
+        let stderr = String::from_utf8_lossy(&payload);
+        return Err(DataFusionError::Execution(python_exception(&stderr).unwrap_or_else(|| format!(
             "{eval_name} {name} worker failed (exit status: 1): {}",
-            String::from_utf8_lossy(&payload).trim()
-        )));
+            stderr.trim()
+        ))));
     }
     release_arrow_worker(key, worker);
     if payload.len() > MAX_PYTHON_UDF_BATCH_BYTES {
@@ -2315,11 +2362,11 @@ fn run_python_worker(
     })?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(DataFusionError::Execution(format!(
+        return Err(DataFusionError::Execution(python_exception(&stderr).unwrap_or_else(|| format!(
             "Python UDF {name} worker failed ({}): {}",
             output.status,
             stderr.trim()
-        )));
+        ))));
     }
     serde_json::from_slice(&output.stdout).map_err(|error| {
         DataFusionError::Execution(format!(

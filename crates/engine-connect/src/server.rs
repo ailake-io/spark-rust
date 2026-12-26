@@ -818,8 +818,11 @@ fn exception_override(class: &str, message: &str) -> Option<&'static [&'static s
 /// clients raise AnalysisException/ParseException/... with errorClass and SQLSTATE.
 pub(crate) fn spark_status(code: tonic::Code, message: String) -> Status {
     // `[_JVM_EXCEPTION:a.B,c.D] rest`: Spark throws a.B (a subclass of c.D).
+    // Wrapped errors (`Execution error: [_JVM_EXCEPTION:...`) keep the
+    // exception they carry.
     let jvm = message
-        .strip_prefix(crate::JVM_EXCEPTION_PREFIX)
+        .find(crate::JVM_EXCEPTION_PREFIX)
+        .map(|at| &message[at + crate::JVM_EXCEPTION_PREFIX.len()..])
         .and_then(|rest| rest.split_once("] "))
         .map(|(classes, rest)| (classes.to_owned(), rest.to_owned()));
     let message = jvm.as_ref().map_or(message, |(_, rest)| rest.clone());

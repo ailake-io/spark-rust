@@ -432,10 +432,11 @@ fn run_worker(
         ))
     })?;
     if !output.status.success() {
-        return Err(ConnectError::UnsupportedPlan(format!(
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(ConnectError::UnsupportedPlan(crate::python_udf::python_exception(&stderr).unwrap_or_else(|| format!(
             "Python CoGroupMap worker {name} failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        )));
+            stderr.trim()
+        ))));
     }
     if output.stdout.len() > MAX_ARROW_BYTES {
         return Err(ConnectError::UnsupportedPlan(format!(

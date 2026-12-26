@@ -136,6 +136,7 @@ pub use spark_collation::{
 
 /// Spark configs accepted with no engine effect, read back as set.
 const RETAINED_SPARK_CONFIGS: &[&str] = &[
+    "spark.sql.execution.arrow.maxRecordsPerBatch",
     "spark.sql.shuffle.partitions",
     "spark.default.parallelism",
     "spark.sql.adaptive.enabled",
@@ -20048,6 +20049,7 @@ impl NativeSession {
                 Some(self.case_sensitive.load(Ordering::Relaxed).to_string())
             }
             "spark.sql.execution.pythonUDF.arrow.enabled" => Some("true".to_string()),
+            "spark.sql.execution.arrow.maxRecordsPerBatch" => Some("10000".to_string()),
             // Spark's default is true; this engine implements the
             // row-based UDTF transport (eval_type 300), so it negotiates
             // arrow UDTFs off (results are identical).
@@ -20206,6 +20208,14 @@ impl NativeSession {
                     })?;
             *configured_mode = mode;
             return Ok(());
+        }
+        if key == "spark.sql.execution.arrow.maxRecordsPerBatch" {
+            // Rows per Arrow batch sent to Python workers; 0 or less: no limit.
+            return value.trim().parse::<i32>().map(|_| ()).map_err(|_| {
+                DataFusionError::Configuration(format!(
+                    "[INVALID_CONF_VALUE.TYPE_MISMATCH] The value '{value}' in the config \"{key}\" is invalid. The config \"{key}\" expects a integer value."
+                ))
+            });
         }
         if key == "spark.sql.execution.pythonUDF.arrow.enabled"
             || key == "spark.sql.execution.pythonUDTF.arrow.enabled"
