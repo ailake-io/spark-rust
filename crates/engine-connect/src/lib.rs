@@ -6764,7 +6764,10 @@ impl ConnectSession {
                 self.read_data_source(provider, &directory.to_string_lossy(), options, schema).await?,
             ));
         }
-        let mut files = std::fs::read_dir(directory)
+        let mut files = if directory.is_file() {
+            vec![directory.to_path_buf()]
+        } else {
+            std::fs::read_dir(directory)
             .map_err(|error| ConnectError::UnsupportedPlan(format!("{}: {error}", directory.display())))?
             .flatten()
             .filter(|entry| {
@@ -6773,7 +6776,8 @@ impl ConnectSession {
                 !name.starts_with('_') && !name.starts_with('.') && entry.path().is_file()
             })
             .map(|entry| entry.path())
-            .collect::<Vec<_>>();
+            .collect::<Vec<_>>()
+        };
         files.sort();
         // Per-file readers each keep their result in memory: same limit
         // as the DataFrame path's input_file rewrite.
@@ -19214,9 +19218,16 @@ fn parse_managed_create_table(sql: &str) -> Option<Result<ManagedCreateTable, St
     };
     // LOCATION makes an external table, written like `saveAsTable` with `path`.
     let location = formats_location.or_else(|| create.location.clone());
-    // Without columns or a query only LOCATION gives the schema (inferred).
+    // Without columns or a query only LOCATION (or the `path` option)
+    // gives the schema (inferred).
+    let option_path = options_clause
+        .as_deref()
+        .map(parse_sql_properties)
+        .unwrap_or_default()
+        .iter()
+        .any(|(key, _)| key.eq_ignore_ascii_case("path"));
     if create.temporary
-        || (create.columns.is_empty() && create.query.is_none() && location.is_none())
+        || (create.columns.is_empty() && create.query.is_none() && location.is_none() && !option_path)
     {
         return None;
     }

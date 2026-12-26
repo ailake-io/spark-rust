@@ -738,6 +738,10 @@ pub(crate) fn is_remote(location: &Path) -> bool {
 }
 
 pub(crate) fn has_data_files(directory: &Path) -> bool {
+    // A table's location may be one data file (`LOCATION '/d/t.csv'`).
+    if directory.is_file() {
+        return true;
+    }
     std::fs::read_dir(directory).is_ok_and(|entries| {
         entries.flatten().any(|entry| {
             let name = entry.file_name();
