@@ -670,19 +670,23 @@ impl VisitorMut for Rewriter {
         }
         // The collation has been applied: the value is the plain string.
         match expr {
-            Expr::Collate { expr: inner, .. } => {
-                *expr = Expr::Nested(inner.clone());
+            // The explicit collation stays on the value (`spark_collate_input`),
+            // so the plan pass (`spark_collation_plan`) knows its strength.
+            Expr::Collate { expr: inner, collation } => {
+                let name = canonical(&object_name(collation)).unwrap_or("UTF8_BINARY");
+                *expr = call(COLLATE_INPUT, vec![Expr::Nested(inner.clone()), text(name)]);
                 self.changed = true;
             }
             Expr::Cast { data_type, .. } if collated_cast(data_type).is_some() => {
+                let name = collated_cast(data_type).and_then(|n| canonical(&n)).unwrap_or("UTF8_BINARY");
                 *data_type = sqlparser::ast::DataType::String(None);
+                *expr = call(COLLATE_INPUT, vec![expr.clone(), text(name)]);
                 self.changed = true;
             }
             Expr::Function(_) if function_name(expr).as_deref() == Some("collate") => {
                 // `collate(1, ...)` fails: the input must be a STRING.
                 let Expr::Function(function) = expr else { unreachable!() };
                 if let FunctionArguments::List(list) = &mut function.args {
-                    list.args.truncate(1);
                     function.name = sqlparser::ast::ObjectName(vec![
                         sqlparser::ast::ObjectNamePart::Identifier(sqlparser::ast::Ident::new(
                             COLLATE_INPUT,

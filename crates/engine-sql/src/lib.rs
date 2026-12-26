@@ -177,6 +177,7 @@ pub use spark_names::{
 pub use spark_object_store::{SparkObjectStoreRegistry, is_object_store_path, spark_runtime_env};
 mod spark_clock_rewrite;
 mod spark_collation;
+mod spark_collation_plan;
 mod spark_collation_rewrite;
 mod spark_complex_string;
 mod spark_constants;
@@ -18609,6 +18610,7 @@ impl NativeSession {
                 .with_analyzer_rule(Arc::new(any_value::AnyValueConstantOptionRule))
                 .with_analyzer_rule(Arc::new(NormalizeDistinctMapsRule))
                 .with_analyzer_rule(Arc::new(count_distinct::SparkCountDistinctRule))
+                .with_analyzer_rule(Arc::new(spark_collation_plan::SparkCollationRule))
                 .with_analyzer_rule(Arc::new(SparkRegexOperatorRule))
                 .with_analyzer_rule(Arc::new(SparkClockAliasesRule))
                 .with_analyzer_rule(Arc::new(SparkArraysZipNamesRule))
