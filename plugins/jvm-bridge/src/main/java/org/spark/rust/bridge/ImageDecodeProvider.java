@@ -43,10 +43,24 @@ public final class ImageDecodeProvider implements OperationProvider {
      * Whether ImageIO's header says the decoded pixels fit a Java array
      * (4 bytes a pixel): larger images are invalid rows, never decoded.
      */
+    private static boolean embedsJpeg(byte[] b) {
+        if (b.length < 4) {
+            return false;
+        }
+        int b0 = b[0] & 0xff, b1 = b[1] & 0xff, b2 = b[2] & 0xff, b3 = b[3] & 0xff;
+        return (b0 == 0xff && b1 == 0xd8) // JPEG
+                || (b0 == 'I' && b1 == 'I' && b2 == 42 && b3 == 0) // TIFF little-endian
+                || (b0 == 'M' && b1 == 'M' && b2 == 0 && b3 == 42) // TIFF big-endian
+                || (b0 == 'B' && b1 == 'M'); // BMP (BI_JPEG)
+    }
+
     private static boolean withinBudget(byte[] encoded) {
         // Every JPEG scan walks the whole frame: more than 100 (counted as
-        // FF DA pairs, which entropy data cannot hold) is a scan bomb.
-        if (encoded.length > 1 && (encoded[0] & 0xff) == 0xff && (encoded[1] & 0xff) == 0xd8) {
+        // FF DA pairs, which entropy data cannot hold) is a scan bomb, also
+        // inside the containers ImageIO decodes JPEG in (TIFF, BMP).
+        // ponytail: one cap per file, so a JPEG-compressed TIFF with more
+        // than 100 strips is refused; count per strip if such files matter.
+        if (embedsJpeg(encoded)) {
             int scans = 0;
             for (int i = 0; i + 1 < encoded.length; i++) {
                 if ((encoded[i] & 0xff) == 0xff && (encoded[i + 1] & 0xff) == 0xda && ++scans > 100) {
