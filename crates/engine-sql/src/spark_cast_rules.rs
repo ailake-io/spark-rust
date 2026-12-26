@@ -1053,6 +1053,26 @@ fn check_input_types(function: &ScalarFunction, schema: &DFSchema, ansi: bool) -
             }
         }
     }
+    if name == "sort_array" {
+        if let Some(array) = function.args.first() {
+            let data_type = array.get_type(schema)?;
+            if !matches!(
+                data_type,
+                DataType::Null | DataType::List(_) | DataType::LargeList(_) | DataType::FixedSizeList(_, _)
+            ) {
+                let text = crate::spark_overflow::spark_text(array);
+                let ascending = function
+                    .args
+                    .get(1)
+                    .map(crate::spark_overflow::spark_text)
+                    .unwrap_or_else(|| "true".to_owned());
+                return plan_err!(
+                    "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"sort_array({text}, {ascending})\" due to data type mismatch: The first parameter requires the \"ARRAY\" type, however \"{text}\" has the type \"{}\". SQLSTATE: 42K09",
+                    crate::spark_overflow::spark_type(&data_type)
+                );
+            }
+        }
+    }
     if name == "spark_negate" || name == "spark_positive" {
         let data_type = function.args[0].get_type(schema)?;
         let accepted = data_type.is_numeric()

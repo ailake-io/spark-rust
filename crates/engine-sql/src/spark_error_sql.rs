@@ -96,6 +96,8 @@ pub fn spark_sql_error(message: &str, sql: &str) -> Option<String> {
         unary_error,
         function_input_error,
         coercion_input_error,
+        raw_logical_error,
+        raw_sign_error,
         ambiguous_error,
         group_by_error,
         position_aggregate_error,
@@ -1108,7 +1110,13 @@ fn struct_field_error(message: &str, sql: &str, _nodes: &Nodes) -> Option<String
 
 /// `a = b` of differently collated columns: placed at the named expression.
 fn indeterminate_collation_error(message: &str, sql: &str, nodes: &Nodes) -> Option<String> {
-    let name = between(message, "[INDETERMINATE_COLLATION_IN_EXPRESSION] Data type of \"", "\" has")?;
+    let name = between(message, "[INDETERMINATE_COLLATION_IN_EXPRESSION] Data type of \"", "\" has")
+        .or_else(|| {
+            message
+                .contains("can't be \"MAP\" or \"COLLATED STRING\" type data")
+                .then(|| between(message, "Cannot resolve \"", "\" due"))
+                .flatten()
+        })?;
     if message.contains("; line ") {
         return None;
     }
@@ -1452,23 +1460,96 @@ fn concat_error(message: &str, sql: &str, nodes: &Nodes) -> Option<String> {
     ))
 }
 
+/// DataFusion's own `a AND b` typing error (the DataFrame API's columns):
+/// Spark's BINARY_OP_WRONG_TYPE / BINARY_OP_DIFF_TYPES.
+fn raw_logical_error(message: &str, sql: &str, nodes: &Nodes) -> Option<String> {
+    let rest = after(message, "Cannot infer common argument type for logical boolean operation ")?;
+    let rest = rest.lines().next()?.trim();
+    let (op, (left, right)) = [(BinaryOperator::And, " AND "), (BinaryOperator::Or, " OR ")]
+        .into_iter()
+        .find_map(|(op, separator)| Some((op, split_types(rest, separator)?)))?;
+    let expr = nodes
+        .exprs
+        .iter()
+        .find(|expr| matches!(expr, Expr::BinaryOp { op: found, .. } if *found == op))?;
+    let name = spark_name(expr)?;
+    let at = place(sql, start(sql, expr)?);
+    let is_string = |t: &DataType| matches!(t, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View);
+    let promoted = |t: &DataType| if t.is_integer() { DataType::Int64 } else { DataType::Float64 };
+    let actual = if is_string(&left) && right.is_numeric() {
+        Some(promoted(&right))
+    } else if is_string(&right) && left.is_numeric() {
+        Some(promoted(&left))
+    } else if left == right {
+        Some(right.clone())
+    } else {
+        None
+    };
+    Some(match actual {
+        Some(t) => format!(
+            "[DATATYPE_MISMATCH.BINARY_OP_WRONG_TYPE] Cannot resolve \"{name}\" due to data type mismatch: the binary operator requires the input type \"BOOLEAN\", not \"{}\". SQLSTATE: 42K09{at};",
+            type_sql(&t)
+        ),
+        None => format!(
+            "[DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES] Cannot resolve \"{name}\" due to data type mismatch: the left and right operands of the binary operator have incompatible types (\"{}\" and \"{}\"). SQLSTATE: 42K09{at};",
+            type_sql(&left),
+            type_sql(&right)
+        ),
+    })
+}
+
+/// DataFusion's `negative(x)` / `positive(x)` coercion error (the DataFrame
+/// API's `-col`): Spark's UNEXPECTED_INPUT_TYPE.
+fn raw_sign_error(message: &str, sql: &str, nodes: &Nodes) -> Option<String> {
+    let (name, rest) = ["negative", "positive"]
+        .into_iter()
+        .find_map(|name| Some((name, after(message, &format!("a call to '{name}' function: coercion from "))?)))?;
+    let input = arrow_type(rest.split(" to the signature").next()?)?;
+    let expr = nodes
+        .exprs
+        .iter()
+        .find(|expr| matches!(expr, Expr::Function(f) if function_name(f) == name))?;
+    let Expr::Function(function) = expr else { return None };
+    let argument = *arguments(function)?.first()?;
+    Some(format!(
+        "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"{}\" due to data type mismatch: The first parameter requires the (\"NUMERIC\" or \"INTERVAL DAY TO SECOND\" or \"INTERVAL YEAR TO MONTH\" or \"INTERVAL\") type, however \"{}\" has the type \"{}\". SQLSTATE: 42K09{};",
+        spark_name(expr)?,
+        spark_name(argument)?,
+        type_sql(&input),
+        place(sql, start(sql, expr)?)
+    ))
+}
+
 /// DataFusion's planning-time input errors of `abs` and `array_contains`:
 /// Spark's UNEXPECTED_INPUT_TYPE (NULL_TYPE for a NULL array).
 fn coercion_input_error(message: &str, sql: &str, nodes: &Nodes) -> Option<String> {
-    let (name, required) = if message.contains("Function 'abs' expects Numeric but received ") {
-        (
-            "abs",
-            "(\"NUMERIC\" or \"INTERVAL DAY TO SECOND\" or \"INTERVAL YEAR TO MONTH\")",
-        )
-    } else if message.contains("array_contains expects an ARRAY, got ")
-        || message.contains("array_contains requires an ARRAY as its first argument")
-    {
-        ("array_contains", "\"ARRAY\"")
+    // `size`/`cardinality` and the map extractors name the type themselves.
+    let own = ["size", "cardinality", "map_keys", "map_values", "map_entries"].into_iter().find_map(|name| {
+        let required = if name.starts_with("map_") { "\"MAP\"" } else { "(\"ARRAY\" or \"MAP\")" };
+        let expects = if name.starts_with("map_") { "expects MAP, got " } else { "expects ARRAY or MAP, got " };
+        let got = after(message, &format!("{name} {expects}"))?;
+        let got = got.lines().next()?.trim();
+        Some((name, required, arrow_types(got)?.into_iter().next()?))
+    });
+    let (name, required, input) = if let Some(own) = own {
+        own
     } else {
-        return None;
+        let (name, required) = if message.contains("Function 'abs' expects Numeric but received ") {
+            (
+                "abs",
+                "(\"NUMERIC\" or \"INTERVAL DAY TO SECOND\" or \"INTERVAL YEAR TO MONTH\")",
+            )
+        } else if message.contains("array_contains expects an ARRAY, got ")
+            || message.contains("array_contains requires an ARRAY as its first argument")
+        {
+            ("array_contains", "\"ARRAY\"")
+        } else {
+            return None;
+        };
+        let types = between(message, &format!("argument types '{name}("), ")'. ")
+            .or_else(|| between(message, &format!("argument types 'spark_{name}("), ")'. "))?;
+        (name, required, arrow_types(types)?.into_iter().next()?)
     };
-    let types = between(message, &format!("argument types '{name}("), ")'. ")?;
-    let input = arrow_types(types)?.into_iter().next()?;
     let input_sql = type_sql(&input);
     let calls: Vec<&Expr> = nodes
         .exprs

@@ -1335,6 +1335,7 @@ fn function_call(name: &str, mut args: Vec<String>, distinct: bool) -> Option<St
         ("percentile_approx" | "approx_percentile", 2) => args.push("10000".into()),
         ("regexp_replace", 3) => args.push("1".into()),
         ("split", 2) => args.push("-1".into()),
+        ("sort_array", 1) => args.push("true".into()),
         ("round" | "bround", 1) => args.push("0".into()),
         ("percentile", 2) => args.push("1".into()),
         ("array_sort", 1) => args.push(

@@ -86,6 +86,9 @@ fn collation_of(expr: &Expr, schema: &DFSchema) -> Result<Option<Collation>> {
             Err(_) => None,
         },
         Expr::Alias(alias) => collation_of(&alias.expr, schema)?,
+        Expr::BinaryExpr(BinaryExpr { left, op: Operator::StringConcat, right }) => {
+            combine(collation_of(left, schema)?, collation_of(right, schema)?)?
+        }
         Expr::ScalarFunction(function) => {
             let name = function.func.name();
             if name == COLLATE_INPUT || name == "collate" {
@@ -149,6 +152,11 @@ fn spark_text(expr: &Expr) -> String {
             "{}({})",
             function.func.name(),
             function.args.iter().map(spark_text).collect::<Vec<_>>().join(", ")
+        ),
+        Expr::AggregateFunction(function) => format!(
+            "{}({})",
+            function.func.name(),
+            function.params.args.iter().map(spark_text).collect::<Vec<_>>().join(", ")
         ),
         other => other.to_string(),
     }
@@ -357,7 +365,47 @@ fn rewrite_aggregate(aggregate: Aggregate) -> Result<Transformed<LogicalPlan>> {
             Ok(collation_of(e, &schema)?.map(|c| c.name).filter(|n| *n != BINARY && *n != INDETERMINATE))
         })
         .collect::<Result<_>>()?;
-    if collated.iter().all(Option::is_none)
+    // collect_list/collect_set of collated strings: `array<string collate X>`.
+    let elements: Vec<Option<&'static str>> = aggregate
+        .aggr_expr
+        .iter()
+        .map(|e| {
+            let inner = match e {
+                Expr::Alias(alias) => alias.expr.as_ref(),
+                other => other,
+            };
+            Ok(match inner {
+                // Spark refuses collect_set over a collated (non-binary) string.
+                Expr::AggregateFunction(f)
+                    if (f.func.name() == "collect_set" || (f.func.name() == "array_agg" && f.params.distinct))
+                        && f.params.args.first().is_some_and(|arg| {
+                            collation_of(arg, &schema)
+                                .ok()
+                                .flatten()
+                                .is_some_and(|c| c.name != BINARY && c.name != INDETERMINATE)
+                        }) =>
+                {
+                    let name = match e {
+                        Expr::Alias(alias) => alias.name.clone(),
+                        other => spark_text(other),
+                    };
+                    return plan_err!(
+                        "[DATATYPE_MISMATCH.UNSUPPORTED_INPUT_TYPE] Cannot resolve \"{name}\" due to data type mismatch: The input of `collect_set` can't be \"MAP\" or \"COLLATED STRING\" type data. SQLSTATE: 42K09"
+                    );
+                }
+                Expr::AggregateFunction(f)
+                    if matches!(f.func.name(), "array_agg" | "collect_list" | "collect_set") =>
+                {
+                    match f.params.args.first() {
+                        Some(arg) => collation_of(arg, &schema)?.map(|c| c.name).filter(|n| *n != BINARY),
+                        None => None,
+                    }
+                }
+                _ => None,
+            })
+        })
+        .collect::<Result<_>>()?;
+    if (collated.iter().all(Option::is_none) && elements.iter().all(Option::is_none))
         || aggregate.group_expr.iter().any(|e| matches!(e, Expr::GroupingSet(_)))
     {
         return Ok(Transformed::no(LogicalPlan::Aggregate(aggregate)));
@@ -387,7 +435,13 @@ fn rewrite_aggregate(aggregate: Aggregate) -> Result<Transformed<LogicalPlan>> {
                 name,
             ),
             None if index < groups => Expr::Column(grouped.schema().columns()[index].clone()),
-            None => Expr::Column(Column::new(qualifier.cloned(), field.name())),
+            None => {
+                let column = Expr::Column(Column::new(qualifier.cloned(), field.name()));
+                match elements.get(index - groups).copied().flatten() {
+                    Some(name) => call(Arc::new(ScalarUDF::new_from_impl(CollateElements::new())), column, name),
+                    None => column,
+                }
+            }
         };
         projection.push(Expr::Alias(Alias::new(source, qualifier.cloned(), field.name())));
     }
@@ -395,6 +449,78 @@ fn rewrite_aggregate(aggregate: Aggregate) -> Result<Transformed<LogicalPlan>> {
         projection,
         Arc::new(grouped),
     )?)))
+}
+
+/// `spark_collate_elements(list, name)`: the list's string elements take
+/// the collation (field metadata on the element, data unchanged).
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct CollateElements {
+    signature: datafusion::logical_expr::Signature,
+}
+
+impl CollateElements {
+    fn new() -> Self {
+        Self {
+            signature: datafusion::logical_expr::Signature::any(2, datafusion::logical_expr::Volatility::Immutable),
+        }
+    }
+
+    fn element(field: &datafusion::arrow::datatypes::FieldRef, name: Option<&str>) -> datafusion::arrow::datatypes::FieldRef {
+        let mut metadata = field.metadata().clone();
+        if let Some(name) = name {
+            metadata.insert(COLLATION_METADATA_KEY.to_owned(), name.to_owned());
+        }
+        Arc::new(field.as_ref().clone().with_metadata(metadata))
+    }
+}
+
+impl datafusion::logical_expr::ScalarUDFImpl for CollateElements {
+    fn name(&self) -> &str {
+        "spark_collate_elements"
+    }
+
+    fn signature(&self) -> &datafusion::logical_expr::Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, args: &[DataType]) -> Result<DataType> {
+        Ok(args[0].clone())
+    }
+
+    fn return_field_from_args(
+        &self,
+        args: datafusion::logical_expr::ReturnFieldArgs,
+    ) -> Result<datafusion::arrow::datatypes::FieldRef> {
+        let field = &args.arg_fields[0];
+        let name = match args.scalar_arguments.get(1) {
+            Some(Some(ScalarValue::Utf8(Some(name)))) => intern(name),
+            _ => None,
+        };
+        let data_type = match field.data_type() {
+            DataType::List(element) => DataType::List(Self::element(element, name)),
+            DataType::LargeList(element) => DataType::LargeList(Self::element(element, name)),
+            other => other.clone(),
+        };
+        Ok(Arc::new(field.as_ref().clone().with_data_type(data_type)))
+    }
+
+    fn invoke_with_args(
+        &self,
+        args: datafusion::logical_expr::ScalarFunctionArgs,
+    ) -> Result<datafusion::logical_expr::ColumnarValue> {
+        use datafusion::arrow::array::{Array, AsArray, ListArray};
+        use datafusion::logical_expr::ColumnarValue;
+        let DataType::List(element) = args.return_field.data_type() else {
+            return Ok(args.args[0].clone());
+        };
+        let array = args.args[0].to_array(args.number_rows)?;
+        let list = array.as_list::<i32>();
+        let retagged = ListArray::new(element.clone(), list.offsets().clone(), list.values().clone(), list.nulls().cloned());
+        Ok(match &args.args[0] {
+            ColumnarValue::Scalar(_) => ColumnarValue::Scalar(ScalarValue::try_from_array(&retagged, 0)?),
+            ColumnarValue::Array(_) => ColumnarValue::Array(Arc::new(retagged)),
+        })
+    }
 }
 
 fn uses_collations(plan: &LogicalPlan) -> bool {
@@ -453,6 +579,26 @@ impl AnalyzerRule for SparkCollationRule {
                     out = Transformed::new_transformed(after, changed);
                 }
                 if projection {
+                    // array(a, ...) of collated strings: the elements keep it.
+                    let inner = match &out.data {
+                        Expr::Alias(alias) => alias.expr.as_ref(),
+                        other => other,
+                    };
+                    if let Expr::ScalarFunction(f) = inner {
+                        if matches!(f.func.name(), "make_array" | "array") {
+                            let mut shared_collation = None;
+                            for arg in &f.args {
+                                shared_collation = combine(shared_collation, collation_of(arg, &schema)?)?;
+                            }
+                            if let Some(c) = shared_collation.filter(|c| c.name != BINARY) {
+                                let wrap = |e: Expr| call(Arc::new(ScalarUDF::new_from_impl(CollateElements::new())), e, c.name);
+                                out = Transformed::yes(match out.data {
+                                    Expr::Alias(alias) => Expr::Alias(Alias::new(wrap(*alias.expr), alias.relation, alias.name)),
+                                    other => wrap(other),
+                                });
+                            }
+                        }
+                    }
                     // A string function's result keeps its collation in the schema.
                     let carries = out
                         .data

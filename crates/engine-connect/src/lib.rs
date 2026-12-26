@@ -6310,6 +6310,15 @@ impl ConnectSession {
     /// session, by key. JVM entries show the launcher's values (Java options
     /// of `spark-class`; `spark.driver.port` is the server's port).
     pub fn listed_configs(&self) -> Vec<(String, String)> {
+        // A restricted (ordinary user) session sees only its own settings,
+        // not the server's host, ports or warehouse path.
+        if self.restricted {
+            return self
+                .user_configs
+                .read()
+                .map(|c| c.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+                .unwrap_or_default();
+        }
         static START: std::sync::OnceLock<u128> = std::sync::OnceLock::new();
         let start = *START.get_or_init(|| {
             std::time::SystemTime::now()
@@ -13514,9 +13523,15 @@ impl ConnectSession {
                             )),
                         }
                     }
-                    input
-                        .select(unique_output_names(expressions, input.schema()))
-                        .map_err(|error| spark_ambiguous_reference(error, input.schema()))
+                    let expressions = unique_output_names(expressions, input.schema());
+                    let names: Vec<String> =
+                        expressions.iter().map(|e| e.schema_name().to_string()).collect();
+                    input.select(expressions).map_err(|error| {
+                        match spark_ambiguous_reference(error, input.schema()) {
+                            ConnectError::Sql(error) => spark_dataframe_error(error, &names),
+                            other => other,
+                        }
+                    })
                 }
                 Some(proto::relation::RelType::WithColumns(with_columns)) => {
                     // A generator adds rows: plan it as `select('*', gen)`.
@@ -19869,6 +19884,33 @@ fn schema_fields_to_ddl(
 
 /// Spark's `AMBIGUOUS_REFERENCE` for DataFusion's ambiguous column error,
 /// listing the input columns of that name (internal qualifiers hidden).
+/// A DataFrame analysis error in Spark's words: the SQL translator finds the
+/// failing call in a `SELECT` of the output names (parsed, never run).
+fn spark_dataframe_error(error: datafusion::error::DataFusionError, names: &[String]) -> ConnectError {
+    let sql = format!("SELECT {}", names.join(", "));
+    let Some(text) = engine_sql::spark_sql_error(&error.to_string(), &sql) else {
+        return ConnectError::Sql(error);
+    };
+    // The synthetic SQL's `; line L pos P` means nothing to the caller.
+    let mut text = text.as_str();
+    let mut out = String::with_capacity(text.len());
+    while let Some(at) = text.find("; line ") {
+        out.push_str(&text[..at]);
+        let rest = &text[at + "; line ".len()..];
+        let digits = |s: &str| s.len() - s.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+        let line = digits(rest);
+        match rest[line..].strip_prefix(" pos ") {
+            Some(pos) if line > 0 && digits(pos) > 0 => text = &pos[digits(pos)..],
+            _ => {
+                out.push_str("; line ");
+                text = rest;
+            }
+        }
+    }
+    out.push_str(text);
+    ConnectError::UnsupportedPlan(out)
+}
+
 fn spark_ambiguous_reference(
     error: datafusion::error::DataFusionError,
     schema: &datafusion::common::DFSchema,

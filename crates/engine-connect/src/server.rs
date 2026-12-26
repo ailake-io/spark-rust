@@ -1189,7 +1189,7 @@ fn arrow_type_to_connect_struct(data_type: &ArrowDataType) -> Option<proto::data
             .iter()
             .map(|field| proto::data_type::StructField {
                 name: field.name().clone(),
-                data_type: Some(arrow_type_to_connect(field.data_type())),
+                data_type: Some(collated(arrow_type_to_connect(field.data_type()), crate::field_collation(field))),
                 nullable: field.is_nullable(),
                 metadata: crate::arrow_metadata_to_connect(field.metadata()),
             })
@@ -1310,7 +1310,10 @@ pub(crate) fn arrow_type_to_connect(data_type: &ArrowDataType) -> proto::DataTyp
         ArrowDataType::List(field)
         | ArrowDataType::LargeList(field)
         | ArrowDataType::FixedSizeList(field, _) => Kind::Array(Box::new(data_type::Array {
-            element_type: Some(Box::new(arrow_type_to_connect(field.data_type()))),
+            element_type: Some(Box::new(collated(
+                arrow_type_to_connect(field.data_type()),
+                crate::field_collation(field),
+            ))),
             contains_null: field.is_nullable(),
             type_variation_reference: 0,
         })),
@@ -4376,8 +4379,9 @@ fn with_error_position(
         }
     }
     // Spark appends the plan to these: `;` (and the SELECT's origin in SQL).
-    if (message.starts_with("[MISSING_AGGREGATION]") || message.starts_with("[MISSING_GROUP_BY]"))
-        && message.ends_with("SQLSTATE: 42803")
+    if ((message.starts_with("[MISSING_AGGREGATION]") || message.starts_with("[MISSING_GROUP_BY]"))
+        && message.ends_with("SQLSTATE: 42803"))
+        || (sql.is_none() && message.starts_with("[DATATYPE_MISMATCH.") && message.ends_with("SQLSTATE: 42K09"))
     {
         return spark_status(status.code(), format!("{message};"));
     }
