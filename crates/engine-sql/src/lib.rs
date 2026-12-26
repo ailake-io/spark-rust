@@ -18363,6 +18363,8 @@ pub struct NativeSession {
     timestamp_type_ntz: Arc<AtomicBool>,
     time_type_enabled: Arc<AtomicBool>,
     escaped_string_literals: Arc<AtomicBool>,
+    /// A restricted (ordinary user's) session: SQL may name no file table.
+    file_tables_denied: Arc<AtomicBool>,
     /// The session's SQL functions (`CREATE FUNCTION ... RETURN`).
     sql_functions: Arc<std::sync::RwLock<Vec<SqlFunction>>>,
     /// Collated string columns per catalog table (lowercase bare name).
@@ -18700,7 +18702,11 @@ impl NativeSession {
             )
             // Spark tasks read their own files: with stealing, rows of
             // unordered scans come back in a different order on every run.
-            .set_bool("datafusion.execution.enable_file_stream_work_stealing", false);
+            .set_bool("datafusion.execution.enable_file_stream_work_stealing", false)
+            // Spark's default Parquet timestamps are INT96 instants with
+            // microsecond values (years past the nanosecond range).
+            .set_str("datafusion.execution.parquet.coerce_int96", "us")
+            .set_str("datafusion.execution.parquet.coerce_int96_tz", "UTC");
         if let Some(time_zone) = options.time_zone {
             config = config.set_str("datafusion.execution.time_zone", &time_zone);
         }
@@ -19838,6 +19844,7 @@ impl NativeSession {
             timestamp_type_ntz,
             time_type_enabled,
             escaped_string_literals: Default::default(),
+            file_tables_denied: Default::default(),
             sql_functions: Default::default(),
             table_collations: Default::default(),
             retained_configs: Default::default(),
@@ -21948,6 +21955,17 @@ impl NativeSession {
         if let Ok(mut current) = self.table_collations.write() {
             *current = tables;
         }
+    }
+
+    /// Refuses, from now on, SQL that names a file table
+    /// (`` format.`path` `` or a bare path): restricted sessions read only
+    /// catalog tables.
+    pub fn deny_file_tables(&self) {
+        self.file_tables_denied.store(true, Ordering::Relaxed);
+    }
+
+    pub(crate) fn file_tables_denied(&self) -> bool {
+        self.file_tables_denied.load(Ordering::Relaxed)
     }
 
     /// Sets the SQL functions calls expand to.
