@@ -1612,7 +1612,11 @@ impl ConnectSession {
         let mut pending: Vec<RecordBatch> = Vec::new();
         let mut pending_bytes = 0_usize;
         let mut flush = |pending: &mut Vec<RecordBatch>| -> Result<(), ConnectError> {
-            let batch = datafusion::arrow::compute::concat_batches(&schema, pending.iter())
+            let conformed = pending
+                .iter()
+                .map(|batch| conformed_batch(batch, &schema))
+                .collect::<Result<Vec<_>, _>>()?;
+            let batch = datafusion::arrow::compute::concat_batches(&schema, conformed.iter())
                 .map_err(|e| ConnectError::Sql(datafusion::error::DataFusionError::from(e)))?;
             let rows = batch.num_rows() as i64;
             chunks.push((encode_batches(schema.as_ref(), &[batch])?, rows));
@@ -1677,7 +1681,12 @@ impl ConnectSession {
         let query = self.query_for_plan(plan).await?;
         let schema = query.arrow_schema();
         reject_nanosecond_timestamps(&schema)?;
-        let batches = query.collect().await?;
+        let batches = query
+            .collect()
+            .await?
+            .iter()
+            .map(|batch| conformed_batch(batch, &schema))
+            .collect::<Result<Vec<_>, _>>()?;
         let row_count = batches.iter().map(|batch| batch.num_rows() as i64).sum();
         // Spark Connect clients validate that each ArrowBatch response
         // stream contains exactly row_count rows in a single record
@@ -21131,6 +21140,43 @@ fn connect_data_type(data_type: &proto::DataType) -> Result<ArrowDataType, Conne
     }
 }
 
+/// `batch`'s columns typed as `schema` says. Constant folding can drop a
+/// nested field's declared nullability (`array(CAST('2.5' AS DOUBLE))` is
+/// planned with nullable elements, folded to a non-null list).
+fn conformed_columns(
+    batch: &RecordBatch,
+    schema: &datafusion::arrow::datatypes::Schema,
+) -> Result<Vec<datafusion::arrow::array::ArrayRef>, ConnectError> {
+    batch
+        .columns()
+        .iter()
+        .zip(schema.fields())
+        .map(|(column, field)| {
+            if column.data_type() == field.data_type() {
+                Ok(Arc::clone(column))
+            } else {
+                datafusion::arrow::compute::cast(column, field.data_type())
+            }
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| ConnectError::Sql(datafusion::error::DataFusionError::from(e)))
+}
+
+fn conformed_batch(
+    batch: &RecordBatch,
+    schema: &SchemaRef,
+) -> Result<RecordBatch, ConnectError> {
+    if batch.schema().fields() == schema.fields() || batch.num_columns() != schema.fields().len() {
+        return Ok(batch.clone());
+    }
+    RecordBatch::try_new_with_options(
+        Arc::clone(schema),
+        conformed_columns(batch, schema)?,
+        &datafusion::arrow::record_batch::RecordBatchOptions::new().with_row_count(Some(batch.num_rows())),
+    )
+    .map_err(|e| ConnectError::Sql(datafusion::error::DataFusionError::from(e)))
+}
+
 fn encode_batches(
     schema: &datafusion::arrow::datatypes::Schema,
     batches: &[datafusion::arrow::record_batch::RecordBatch],
@@ -21140,9 +21186,10 @@ fn encode_batches(
     let batches = batches
         .iter()
         .map(|batch| {
+            let columns = conformed_columns(batch, &schema)?;
             RecordBatch::try_new_with_options(
                 schema.clone(),
-                batch.columns().to_vec(),
+                columns,
                 &datafusion::arrow::record_batch::RecordBatchOptions::new()
                     .with_row_count(Some(batch.num_rows())),
             )

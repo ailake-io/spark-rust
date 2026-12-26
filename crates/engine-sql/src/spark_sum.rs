@@ -38,10 +38,15 @@ impl AggregateUDFImpl for SparkSum {
     }
 
     fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
-        // Spark reads NULL and string input as DOUBLE.
+        // Spark reads NULL and string input as DOUBLE; a TIMESTAMP too, as
+        // seconds (SparkCastRule casts it so before TypeCoercion).
         if matches!(
             arg_types,
-            [DataType::Null | DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View]
+            [DataType::Null
+                | DataType::Utf8
+                | DataType::LargeUtf8
+                | DataType::Utf8View
+                | DataType::Timestamp(..)]
         ) {
             return Ok(vec![DataType::Float64]);
         }

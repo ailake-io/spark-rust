@@ -57,6 +57,14 @@ enum Rule {
     TextThenInt(usize),
     /// `round`/`bround`: a STRING value becomes DOUBLE (the scale stays).
     FirstStringToDouble,
+    /// A TIMESTAMP first argument becomes DATE (`last_day`, `trunc`);
+    /// with `DateSlice` later STRING arguments become INT (`date_add`).
+    DateFirst,
+    DateSlice,
+    /// No implicit cast: wrapped for Spark's input type check only.
+    Keep,
+    /// Argument `n` as `NumberText` (`date_format(dt, 1)`).
+    TextAt(usize),
 }
 
 const FUNCTIONS: &[(&str, Rule)] = &[
@@ -82,6 +90,7 @@ const FUNCTIONS: &[(&str, Rule)] = &[
     ("rint", Rule::Double),
     ("sec", Rule::Double),
     ("signum", Rule::Double),
+    ("sign", Rule::Double),
     ("sin", Rule::Double),
     ("sinh", Rule::Double),
     ("sqrt", Rule::Sqrt),
@@ -133,8 +142,16 @@ const FUNCTIONS: &[(&str, Rule)] = &[
     ("round", Rule::FirstStringToDouble),
     ("to_date", Rule::NumberText),
     ("bround", Rule::FirstStringToDouble),
-    ("date_add", Rule::Slice),
-    ("date_sub", Rule::Slice),
+    ("date_add", Rule::DateSlice),
+    ("date_sub", Rule::DateSlice),
+    ("add_months", Rule::DateSlice),
+    ("last_day", Rule::DateFirst),
+    ("trunc", Rule::DateFirst),
+    ("next_day", Rule::DateFirst),
+    ("length", Rule::NumberText),
+    ("char_length", Rule::NumberText),
+    ("character_length", Rule::NumberText),
+    ("repeat", Rule::TextThenInt(1)),
     ("hex", Rule::BooleanText),
     ("abs", Rule::StringToDouble),
     ("spark_negate", Rule::StringToDouble),
@@ -143,7 +160,108 @@ const FUNCTIONS: &[(&str, Rule)] = &[
     ("shiftleft", Rule::Shift),
     ("shiftright", Rule::Shift),
     ("shiftrightunsigned", Rule::Shift),
+    ("hour", Rule::Keep),
+    ("minute", Rule::Keep),
+    ("second", Rule::Keep),
+    ("date_format", Rule::TextAt(1)),
+    ("bit_count", Rule::Keep),
+    ("unix_timestamp", Rule::Keep),
+    ("to_unix_timestamp", Rule::Keep),
+    ("from_unixtime", Rule::Keep),
+    ("months_between", Rule::Keep),
+    ("datediff", Rule::Keep),
+    ("base64", Rule::Keep),
+    ("make_date", Rule::Keep),
+    ("nanvl", Rule::Keep),
 ];
+
+fn numeric_like(data_type: &DataType) -> bool {
+    data_type.is_numeric() || is_string(data_type) || data_type == &DataType::Null
+}
+
+fn datetime_like(data_type: &DataType) -> bool {
+    is_datetime(data_type)
+        || is_string(data_type)
+        || matches!(data_type, DataType::Null | DataType::Time32(_) | DataType::Time64(_))
+}
+
+/// Spark's required type of argument `index` (the wording of its
+/// UNEXPECTED_INPUT_TYPE) and the inputs it casts to it implicitly.
+fn spark_input(rule: Rule, name: &str, index: usize, args: usize) -> Option<(&'static str, fn(&DataType) -> bool)> {
+    Some(match (name, index) {
+        ("ceil" | "floor", 0) if args == 1 => ("(\"DOUBLE\" or \"DECIMAL\" or \"BIGINT\")", numeric_like),
+        ("ceil" | "floor", 0) => ("\"DECIMAL\"", numeric_like),
+        ("round" | "bround", 0) => ("\"NUMERIC\"", numeric_like),
+        ("sign" | "signum", 0) => (
+            "(\"DOUBLE\" or \"INTERVAL YEAR TO MONTH\" or \"INTERVAL DAY TO SECOND\")",
+            |t| numeric_like(t) || matches!(t, DataType::Interval(_) | DataType::Duration(_)),
+        ),
+        ("factorial", 0) | ("make_date", _) => ("\"INT\"", numeric_like),
+        ("bin", 0) | ("from_unixtime", 0) => ("\"BIGINT\"", numeric_like),
+        ("isnan", 0) | ("nanvl", _) => ("(\"DOUBLE\" or \"FLOAT\")", numeric_like),
+        ("width_bucket", 0) => (
+            "(\"DOUBLE\" or \"INTERVAL YEAR TO MONTH\" or \"INTERVAL DAY TO SECOND\")",
+            |t| numeric_like(t) || matches!(t, DataType::Interval(_) | DataType::Duration(_)),
+        ),
+        ("date_add" | "date_sub", 1) => (
+            "(\"INT\" or \"SMALLINT\" or \"TINYINT\")",
+            |t| matches!(t, DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Null) || is_string(t),
+        ),
+        ("bit_count", 0) => (
+            "(\"INTEGRAL\" or \"BOOLEAN\")",
+            |t| t.is_integer() || is_string(t) || matches!(t, DataType::Boolean | DataType::Null),
+        ),
+        ("date_add" | "date_sub" | "add_months" | "last_day" | "trunc" | "next_day", 0)
+        | ("datediff", 0 | 1) => ("\"DATE\"", datetime_like),
+        ("hour" | "minute" | "second", 0) => ("\"(TIMESTAMP OR TIMESTAMP WITHOUT TIME ZONE)\"", datetime_like),
+        ("date_format", 0) => (
+            "(\"TIMESTAMP\" or \"TIME\" or \"(TIMESTAMP_LTZ(P) OR TIMESTAMP_NTZ(P) WITH P IN [7, 9])\")",
+            datetime_like,
+        ),
+        ("unix_timestamp" | "to_unix_timestamp", 0) => (
+            "(\"STRING\" or \"DATE\" or \"TIMESTAMP\" or \"TIMESTAMP_NTZ\" or \"(TIMESTAMP_LTZ(P) OR TIMESTAMP_NTZ(P) WITH P IN [7, 9])\")",
+            datetime_like,
+        ),
+        ("date_trunc", 1) => (
+            "(\"TIMESTAMP\" or \"(TIMESTAMP_LTZ(P) OR TIMESTAMP_NTZ(P) WITH P IN [7, 9])\")",
+            datetime_like,
+        ),
+        ("months_between", 0 | 1) => ("\"TIMESTAMP\"", datetime_like),
+        ("base64", 0) => ("\"BINARY\"", |t| is_binary(t) || is_string(t) || t == &DataType::Null),
+        _ if matches!(rule, Rule::Double | Rule::Sqrt | Rule::Logarithm) => ("\"DOUBLE\"", numeric_like),
+        _ => return None,
+    })
+}
+
+/// Spark's UNEXPECTED_INPUT_TYPE for the first argument Spark cannot cast;
+/// the SQL error translator puts the call's and argument's texts in.
+fn check_spark_inputs(rule: Rule, name: &str, arg_types: &[DataType]) -> Result<()> {
+    match input_type_error(rule, name, arg_types) {
+        Some(message) => datafusion::common::plan_err!("{message}"),
+        None => Ok(()),
+    }
+}
+
+fn input_type_error(rule: Rule, name: &str, arg_types: &[DataType]) -> Option<String> {
+    arg_types.iter().enumerate().find_map(|(index, data_type)| {
+        let (required, accepts) = spark_input(rule, name, index, arg_types.len())?;
+        (!accepts(data_type)).then(|| format!(
+            "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"{name}(?)\" due to data type mismatch: The {} parameter requires the {required} type, however \"?\" has the type \"{}\". SQLSTATE: 42K09",
+            crate::spark_error_sql::ordinal(index),
+            crate::spark_error_sql::type_sql(data_type)
+        ))
+    })
+}
+
+/// [`input_type_error`] for a function DataFusion's signature refused
+/// (`date_trunc`, rebuilt per session time zone, is not wrapped).
+pub(crate) fn signature_input_error(name: &str, arg_types: &[DataType]) -> Option<String> {
+    let rule = FUNCTIONS
+        .iter()
+        .find(|(listed, _)| listed.eq_ignore_ascii_case(name))
+        .map_or(Rule::Keep, |(_, rule)| *rule);
+    input_type_error(rule, &name.to_ascii_lowercase(), arg_types)
+}
 
 fn is_string(data_type: &DataType) -> bool {
     matches!(
@@ -174,7 +292,10 @@ fn map_type(rule: Rule, index: usize, data_type: &DataType, args: &[DataType]) -
         }
         Rule::Text
             if !is_string(data_type)
-                && (numeric_or_text || is_binary(data_type) || data_type == &DataType::Boolean) =>
+                && (numeric_or_text
+                    || is_binary(data_type)
+                    || is_datetime(data_type)
+                    || data_type == &DataType::Boolean) =>
         {
             DataType::Utf8
         }
@@ -182,14 +303,14 @@ fn map_type(rule: Rule, index: usize, data_type: &DataType, args: &[DataType]) -
             DataType::Int32
         }
         Rule::SubstringIndex if index < 2 && !is_string(data_type) => DataType::Utf8,
-        Rule::NumberText if numeric_or_text || data_type == &DataType::Boolean => {
+        Rule::NumberText if numeric_or_text || is_datetime(data_type) || data_type == &DataType::Boolean => {
             if is_string(data_type) {
                 data_type.clone()
             } else {
                 DataType::Utf8
             }
         }
-        Rule::BooleanText if data_type == &DataType::Boolean => DataType::Utf8,
+        Rule::BooleanText if data_type == &DataType::Boolean || is_datetime(data_type) => DataType::Utf8,
         Rule::Slice if index > 0 && is_string(data_type) => DataType::Int32,
         Rule::Pmod if is_string(data_type) => {
             if args.get(1 - index.min(1)).is_some_and(DataType::is_integer) {
@@ -198,7 +319,16 @@ fn map_type(rule: Rule, index: usize, data_type: &DataType, args: &[DataType]) -
                 DataType::Float64
             }
         }
-        Rule::Shift if is_string(data_type) => DataType::Int32,
+        // Spark's shifts take INT (or BIGINT first): a float, decimal or
+        // text becomes INT.
+        Rule::Shift
+            if is_string(data_type)
+                || data_type.is_floating()
+                || matches!(data_type, DataType::Decimal128(..) | DataType::Decimal256(..))
+                || (index == 1 && data_type == &DataType::Int64) =>
+        {
+            DataType::Int32
+        }
         Rule::TextSlice | Rule::Pad | Rule::TextThenInt(_) => {
             let text = match rule {
                 Rule::TextSlice => index == 0,
@@ -215,8 +345,27 @@ fn map_type(rule: Rule, index: usize, data_type: &DataType, args: &[DataType]) -
             }
         }
         Rule::FirstStringToDouble if index == 0 && is_string(data_type) => DataType::Float64,
+        Rule::DateFirst | Rule::DateSlice if index == 0 && matches!(data_type, DataType::Timestamp(..)) => {
+            DataType::Date32
+        }
+        Rule::DateSlice if index > 0 && is_string(data_type) => DataType::Int32,
+        Rule::TextAt(n) if index == n => map_type(Rule::NumberText, index, data_type, args),
         _ => data_type.clone(),
     }
+}
+
+/// Whether `name`'s argument `index` is cast to STRING when it is a
+/// timestamp (the analyzer then formats it the Spark way first).
+pub(crate) fn temporal_as_text(name: &str, index: usize) -> bool {
+    let timestamp = DataType::Timestamp(datafusion::arrow::datatypes::TimeUnit::Microsecond, None);
+    FUNCTIONS
+        .iter()
+        .find(|(listed, _)| listed.eq_ignore_ascii_case(name))
+        .is_some_and(|(_, rule)| map_type(*rule, index, &timestamp, &[]) == DataType::Utf8)
+}
+
+fn is_datetime(data_type: &DataType) -> bool {
+    matches!(data_type, DataType::Date32 | DataType::Date64 | DataType::Timestamp(..))
 }
 
 fn is_binary(data_type: &DataType) -> bool {
@@ -229,6 +378,8 @@ fn is_binary(data_type: &DataType) -> bool {
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct SparkCoerced {
     inner: ScalarUDF,
+    /// Spark's name of the function (the inner one's may be an alias).
+    listed: &'static str,
     rule: Rule,
     signature: Signature,
 }
@@ -247,6 +398,7 @@ impl ScalarUDFImpl for SparkCoerced {
     }
 
     fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
+        check_spark_inputs(self.rule, self.listed, arg_types)?;
         let fields = arg_types
             .iter()
             .enumerate()
@@ -370,6 +522,7 @@ pub(crate) fn wrap_registered(context: &datafusion::prelude::SessionContext) {
         let volatility = inner.signature().volatility;
         context.register_udf(ScalarUDF::new_from_impl(SparkCoerced {
             inner: inner.as_ref().clone(),
+            listed: name,
             rule: *rule,
             signature: Signature::user_defined(volatility),
         }));
@@ -385,11 +538,18 @@ const AGGREGATES: &[&str] = &[
     "regr_intercept",
     "regr_slope",
     "try_sum",
+    "stddev",
+    "stddev_samp",
+    "stddev_pop",
+    "variance",
+    "var_samp",
+    "var_pop",
 ];
 
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct SparkCoercedAggregate {
     inner: datafusion::logical_expr::AggregateUDF,
+    listed: &'static str,
     signature: Signature,
     /// The type a STRING input becomes.
     target: DataType,
@@ -409,11 +569,16 @@ impl datafusion::logical_expr::AggregateUDFImpl for SparkCoercedAggregate {
     }
 
     fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
+        if self.listed.starts_with("std") || self.listed.starts_with("var") {
+            check_spark_inputs(Rule::Double, self.listed, arg_types)?;
+        }
         let fields = arg_types
             .iter()
             .enumerate()
             .map(|(index, data_type)| {
-                let data_type = if is_string(data_type) {
+                let data_type = if is_string(data_type)
+                    || self.inner.name() == "try_sum" && matches!(data_type, DataType::Timestamp(..))
+                {
                     self.target.clone()
                 } else {
                     data_type.clone()
@@ -488,6 +653,7 @@ fn wrap_aggregates(context: &datafusion::prelude::SessionContext) {
         context.register_udaf(datafusion::logical_expr::AggregateUDF::new_from_impl(
             SparkCoercedAggregate {
                 inner: inner.as_ref().clone(),
+                listed: name,
                 signature: Signature::user_defined(volatility),
                 target,
             },

@@ -144,6 +144,11 @@ fn rewrite(expr: Expr, schema: &DFSchema, ansi: bool) -> Result<Transformed<Expr
             else {
                 return Ok(Transformed::no(Expr::BinaryExpr(binary)));
             };
+            if let Some(error) =
+                comparison_mismatch(&binary.left, &lt, binary.op, &binary.right, &rt, false)
+            {
+                return Err(error);
+            }
             match crate::spark_wider_type::nested_comparison(
                 &binary.left,
                 &lt,
@@ -184,7 +189,24 @@ fn rewrite(expr: Expr, schema: &DFSchema, ansi: bool) -> Result<Transformed<Expr
         Expr::InList(in_list) => rewrite_in_list(in_list, schema, ansi),
         Expr::ScalarFunction(function) => rewrite_branch_function(function, schema, ansi),
         // Spark's FILTER (WHERE ...) of an aggregate must be BOOLEAN.
-        Expr::AggregateFunction(aggregate) => {
+        Expr::AggregateFunction(mut aggregate) => {
+            // sum/avg read a TIMESTAMP as DOUBLE seconds since the epoch.
+            let mut changed = false;
+            if matches!(
+                aggregate.func.name().to_ascii_lowercase().as_str(),
+                "sum" | "avg" | "mean" | "try_sum" | "try_avg"
+            ) {
+                if let [arg] = aggregate.params.args.as_mut_slice() {
+                    if let Ok(source @ DataType::Timestamp(..)) = arg.get_type(schema) {
+                        if let Some(seconds) =
+                            timestamp_seconds_cast(arg, &source, &DataType::Float64, false)
+                        {
+                            *arg = seconds;
+                            changed = true;
+                        }
+                    }
+                }
+            }
             if let Some(filter) = &aggregate.params.filter {
                 let data_type = filter.get_type(schema).unwrap_or(DataType::Boolean);
                 if !matches!(data_type, DataType::Boolean | DataType::Null) {
@@ -194,7 +216,7 @@ fn rewrite(expr: Expr, schema: &DFSchema, ansi: bool) -> Result<Transformed<Expr
                     );
                 }
             }
-            Ok(Transformed::no(Expr::AggregateFunction(aggregate)))
+            Ok(Transformed::new_transformed(Expr::AggregateFunction(aggregate), changed))
         }
         other => Ok(Transformed::no(other)),
     }
@@ -215,6 +237,13 @@ fn rewrite_between(
     let (Ok(t), Ok(lt), Ok(ht)) = types else {
         return Ok(Transformed::no(Expr::Between(between)));
     };
+    // Spark compares through a common expression reference.
+    let shared = Expr::Column(datafusion::common::Column::from_name("commonexpressionref()"));
+    for (op, bound, bound_type) in [(Operator::GtEq, &between.low, &lt), (Operator::LtEq, &between.high, &ht)] {
+        if let Some(error) = comparison_mismatch(&shared, &t, op, bound, bound_type, false) {
+            return Err(error);
+        }
+    }
     let low = crate::spark_wider_type::comparison_operands(&between.expr, &t, &between.low, &lt, ansi);
     let high = crate::spark_wider_type::comparison_operands(&between.expr, &t, &between.high, &ht, ansi);
     // A bound the value cannot be compared with fails with its own types.
@@ -301,6 +330,66 @@ pub(crate) fn rewrite_logical(binary: BinaryExpr, schema: &DFSchema) -> Result<T
     }
 }
 
+/// Spark's analysis error for a cast between atomic types its ANSI `Cast`
+/// does not allow (`Cast.canAnsiCast`), worded as Spark words it.
+fn refused_cast(
+    inner: &Expr,
+    source: &DataType,
+    target: &DataType,
+    try_cast: bool,
+    ansi: bool,
+) -> Option<datafusion::common::DataFusionError> {
+    let date = |t: &DataType| matches!(t, DataType::Date32 | DataType::Date64);
+    let timestamp = |t: &DataType| matches!(t, DataType::Timestamp(..));
+    let binary = |t: &DataType| {
+        matches!(t, DataType::Binary | DataType::LargeBinary | DataType::BinaryView)
+    };
+    let number = |t: &DataType| t.is_numeric();
+    enum Kind {
+        Function(&'static str),
+        Conf,
+        Without,
+    }
+    let kind = if number(source) && date(target) {
+        Kind::Function("DATE_FROM_UNIX_DATE")
+    } else if date(source) && number(target) {
+        Kind::Function("UNIX_DATE")
+    } else if source.is_integer() && binary(target)
+        || (date(source) || timestamp(source)) && target == &DataType::Boolean
+        || source == &DataType::Boolean && timestamp(target)
+    {
+        if !ansi {
+            return None;
+        }
+        Kind::Conf
+    } else if binary(source)
+        && (number(target) || date(target) || timestamp(target) || target == &DataType::Boolean)
+        || binary(target)
+            && (number(source) || date(source) || timestamp(source) || source == &DataType::Boolean)
+        || source == &DataType::Boolean && date(target)
+    {
+        Kind::Without
+    } else {
+        return None;
+    };
+    let (from, to) = (crate::spark_error_sql::type_sql(source), crate::spark_error_sql::type_sql(target));
+    let head = format!(
+        "Cannot resolve \"{}({} AS {to})\" due to data type mismatch: cannot cast \"{from}\" to \"{to}\"",
+        if try_cast { "TRY_CAST" } else { "CAST" },
+        crate::spark_overflow::spark_text(inner),
+    );
+    let message = match kind {
+        Kind::Function(function) => format!(
+            "[DATATYPE_MISMATCH.CAST_WITH_FUNC_SUGGESTION] {head}.\nTo convert values from \"{from}\" to \"{to}\", you can use the functions `{function}` instead. SQLSTATE: 42K09"
+        ),
+        Kind::Conf => format!(
+            "[DATATYPE_MISMATCH.CAST_WITH_CONF_SUGGESTION] {head} with ANSI mode on.\nIf you have to cast \"{from}\" to \"{to}\", you can set \"spark.sql.ansi.enabled\" as 'false'. SQLSTATE: 42K09"
+        ),
+        Kind::Without => format!("[DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION] {head}. SQLSTATE: 42K09"),
+    };
+    Some(datafusion::common::DataFusionError::Plan(message))
+}
+
 fn rewrite_cast(
     inner: Expr,
     target: DataType,
@@ -318,16 +407,10 @@ fn rewrite_cast(
     let Ok(source) = inner.get_type(schema) else {
         return Ok(Transformed::no(rebuild(inner, target)));
     };
-    // Casts Spark refuses at analysis. Internal rewrites cast computed
-    // integers to DATE, so only a literal integer -> DATE is refused.
-    let refused = match (&source, &target) {
-        (DataType::Date32 | DataType::Date64, target) => target.is_integer(),
-        (source, DataType::Binary | DataType::LargeBinary | DataType::BinaryView) => {
-            source.is_integer()
-        }
-        (source, DataType::Date32) => source.is_integer() && matches!(inner, Expr::Literal(..)),
-        _ => false,
-    };
+    // Casts Spark's ANSI `Cast` refuses at analysis.
+    if let Some(error) = refused_cast(&inner, &source, &target, try_cast, ansi) {
+        return Err(error);
+    }
     // A scalar literal never casts to ARRAY/MAP/STRUCT (DataFusion wraps
     // it); internal rewrites cast computed values, so literals only.
     let complex = |data_type: &DataType| {
@@ -367,13 +450,6 @@ fn rewrite_cast(
             crate::spark_overflow::spark_text(&inner),
             crate::spark_error_sql::type_sql(&source),
             crate::spark_error_sql::type_sql(&target)
-        );
-    }
-    if refused {
-        return plan_err!(
-            "[DATATYPE_MISMATCH.CAST_WITH_FUNC_SUGGESTION] cannot cast \"{}\" to \"{}\"",
-            type_name(&source),
-            type_name(&target)
         );
     }
     if let Some(rewritten) = timestamp_seconds_cast(&inner, &source, &target, try_cast) {
@@ -462,6 +538,40 @@ fn simplify_case(expr: Expr, schema: &DFSchema) -> Result<Expr> {
     }
 }
 
+/// Spark's error for a comparison of types it has no common type for:
+/// DATE with an integer (DataFusion compares them), and with `any` every
+/// pair DataFusion cannot compare either.
+pub(crate) fn comparison_mismatch(
+    left: &Expr,
+    lt: &DataType,
+    op: Operator,
+    right: &Expr,
+    rt: &DataType,
+    any: bool,
+) -> Option<datafusion::common::DataFusionError> {
+    let date_integer = |a: &DataType, b: &DataType| {
+        matches!(a, DataType::Date32 | DataType::Date64) && b.is_integer()
+    };
+    let incompatible = date_integer(lt, rt)
+        || date_integer(rt, lt)
+        || any
+            && !matches!(lt, DataType::Null)
+            && !matches!(rt, DataType::Null)
+            && datafusion::logical_expr::type_coercion::binary::comparison_coercion(lt, rt).is_none();
+    incompatible.then(|| {
+        let name = crate::spark_overflow::spark_text(&Expr::BinaryExpr(BinaryExpr::new(
+            Box::new(left.clone()),
+            op,
+            Box::new(right.clone()),
+        )));
+        datafusion::common::DataFusionError::Plan(format!(
+            "[DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES] Cannot resolve \"{name}\" due to data type mismatch: the left and right operands of the binary operator have incompatible types (\"{}\" and \"{}\"). SQLSTATE: 42K09",
+            crate::spark_error_sql::type_sql(lt),
+            crate::spark_error_sql::type_sql(rt)
+        ))
+    })
+}
+
 fn rewrite_case(case: Case, schema: &DFSchema, ansi: bool) -> Result<Transformed<Expr>> {
     let rewritten = rewrite_case_types(case, schema, ansi)?;
     let simplified = simplify_case(rewritten.data.clone(), schema)?;
@@ -487,18 +597,22 @@ fn rewrite_case_types(mut case: Case, schema: &DFSchema, ansi: bool) -> Result<T
                         crate::spark_wider_type::comparison_operands(&left, &lt, &right, &rt, ansi)
                     {
                         (left, right) = (l, r);
+                    } else if let Some(error) =
+                        comparison_mismatch(&left, &lt, Operator::Eq, &right, &rt, true)
+                    {
+                        return Err(error);
                     }
                 }
-                (
+                Ok((
                     Box::new(Expr::BinaryExpr(BinaryExpr::new(
                         Box::new(left),
                         Operator::Eq,
                         Box::new(right),
                     ))),
                     then,
-                )
+                ))
             })
-            .collect();
+            .collect::<Result<_>>()?;
     }
     if case.expr.is_none() {
         for (when, _) in &case.when_then_expr {
@@ -520,6 +634,13 @@ fn rewrite_case_types(mut case: Case, schema: &DFSchema, ansi: bool) -> Result<T
         .map(|expr| expr.get_type(schema))
         .collect::<Result<Vec<_>>>()?;
     let Some(target) = branch_target(&branches, ansi) else {
+        if no_common_type(&branches, ansi) {
+            return plan_err!(
+                "[DATATYPE_MISMATCH.DATA_DIFF_TYPES] Cannot resolve \"{}\" due to data type mismatch: Input to `casewhen` should all be the same type, but it's {}. SQLSTATE: 42K09",
+                crate::spark_overflow::spark_text(&Expr::Case(case.clone())),
+                shown_types(&branches, ", ", "[", "]")
+            );
+        }
         return Ok(Transformed::no(Expr::Case(case)));
     };
     let cast = |expr: Box<Expr>| -> Result<Box<Expr>> {
@@ -553,6 +674,14 @@ fn rewrite_in_list(
         );
     }
     let Some(target) = branch_target(&types, ansi) else {
+        let typed = types.iter().filter(|t| !is_string(t)).cloned().collect::<Vec<_>>();
+        if no_common_type(&typed, ansi) {
+            return plan_err!(
+                "[DATATYPE_MISMATCH.DATA_DIFF_TYPES] Cannot resolve \"{}\" due to data type mismatch: Input to `in` should all be the same type, but it's {}. SQLSTATE: 42K09",
+                crate::spark_overflow::spark_text(&Expr::InList(in_list.clone())),
+                shown_types(&types, ", ", "[", "]")
+            );
+        }
         return Ok(Transformed::no(Expr::InList(in_list)));
     };
     in_list.expr = Box::new(cast_branch(*in_list.expr, &target, schema)?);
@@ -622,6 +751,27 @@ fn rewrite_branch_function(
         return Ok(Transformed::no(Expr::ScalarFunction(function)));
     }
     let Some(target) = branch_target(&branches, ansi) else {
+        if no_common_type(&branches, ansi) {
+            let args = function.args.iter().map(crate::spark_overflow::spark_text).collect::<Vec<_>>();
+            let (shown, text) = match name.as_str() {
+                "if" => (shown_types(&branches, ", ", "[", "]"), format!("(IF({}))", args.join(", "))),
+                "make_array" | "array" => {
+                    (shown_types(&branches, " or ", "(", ")"), format!("array({})", args.join(", ")))
+                }
+                "ifnull" | "nvl" | "coalesce" => {
+                    (shown_types(&branches, " or ", "(", ")"), format!("coalesce({})", args.join(", ")))
+                }
+                _ => return Ok(Transformed::no(Expr::ScalarFunction(function))),
+            };
+            let shown_name = match name.as_str() {
+                "make_array" | "array" => "array",
+                "if" => "if",
+                _ => "coalesce",
+            };
+            return plan_err!(
+                "[DATATYPE_MISMATCH.DATA_DIFF_TYPES] Cannot resolve \"{text}\" due to data type mismatch: Input to `{shown_name}` should all be the same type, but it's {shown}. SQLSTATE: 42K09"
+            );
+        }
         return Ok(Transformed::no(Expr::ScalarFunction(function)));
     };
     for arg in &mut function.args[first..] {
@@ -635,6 +785,35 @@ fn rewrite_branch_function(
         };
     }
     Ok(Transformed::yes(Expr::ScalarFunction(function)))
+}
+
+/// Whether atomic, non-STRING types have no Spark common type (`DATE` with
+/// `INT`): Spark's DATA_DIFF_TYPES, where DataFusion would unify them.
+pub(crate) fn no_common_type(types: &[DataType], ansi: bool) -> bool {
+    let atomic = |t: &DataType| {
+        t.is_numeric()
+            || matches!(
+                t,
+                DataType::Null
+                    | DataType::Boolean
+                    | DataType::Date32
+                    | DataType::Timestamp(..)
+                    | DataType::Binary
+            )
+    };
+    types.iter().all(atomic)
+        && types.iter().any(|t| t != &DataType::Null)
+        && crate::spark_wider_type::wider_common(types, ansi, true).is_none()
+}
+
+/// `["DATE", "INT"]` / `("DATE" or "INT")`: Spark's list of input types.
+fn shown_types(types: &[DataType], separator: &str, open: &str, close: &str) -> String {
+    let shown = types
+        .iter()
+        .map(|t| format!("\"{}\"", crate::spark_error_sql::type_sql(t)))
+        .collect::<Vec<_>>()
+        .join(separator);
+    format!("{open}{shown}{close}")
 }
 
 /// Spark's common type of branches ([`crate::spark_wider_type`]), when
@@ -1512,6 +1691,15 @@ pub(crate) fn mark_nullable_casts(expr: Expr, schema: &DFSchema, under_cast: boo
         )
     {
         return Ok(expr);
+    }
+    // Suffixed literals (`2.5D`, `1.5F`, `1.5BD`) are planned as casts of
+    // their text: a number that parses cannot become NULL.
+    // ponytail: an explicit `CAST('2.5' AS DOUBLE)` also stays non-nullable
+    // (Spark: nullable), as for the DATE literals above.
+    if let Expr::Literal(datafusion::common::ScalarValue::Utf8(Some(text)), _) = inner.as_ref() {
+        if field.data_type().is_numeric() && text.trim().parse::<f64>().is_ok() {
+            return Ok(expr);
+        }
     }
     let Ok((from, nullable)) = inner.data_type_and_nullable(schema) else {
         return Ok(expr);

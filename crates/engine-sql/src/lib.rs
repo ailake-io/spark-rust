@@ -4013,6 +4013,28 @@ impl ScalarUDFImpl for SparkToTimestampFunction {
                 )));
             }
         }
+        // A number is seconds since the epoch, as CAST(x AS TIMESTAMP).
+        if args.args.len() == 1 && input_type.is_numeric() {
+            use datafusion::arrow::array::{Float64Array, Int64Array};
+            use datafusion::arrow::compute::cast;
+            let array = args.args[0].to_array(args.number_rows)?;
+            let micros: Int64Array = if input_type.is_integer() {
+                let seconds = cast(&array, &DataType::Int64)?;
+                let seconds = seconds.as_any().downcast_ref::<Int64Array>().expect("Int64");
+                seconds.unary(|s| s.saturating_mul(1_000_000))
+            } else {
+                let seconds = cast(&array, &DataType::Float64)?;
+                let seconds = seconds.as_any().downcast_ref::<Float64Array>().expect("Float64");
+                seconds.unary(|s| (s * 1_000_000.0) as i64)
+            };
+            let result = cast(&micros, args.return_type())?;
+            return Ok(match &args.args[0] {
+                ColumnarValue::Scalar(_) => ColumnarValue::Scalar(
+                    datafusion::common::ScalarValue::try_from_array(&result, 0)?,
+                ),
+                ColumnarValue::Array(_) => ColumnarValue::Array(result),
+            });
+        }
         let ansi_enabled = args.config_options.execution.enable_ansi_mode;
         if let Some(result) = spark_datetime_parse::invoke(
             &args,
@@ -18479,6 +18501,7 @@ impl NativeSession {
         let wrapped = spark_dialect::rewrite_unary_minus(&wrapped).unwrap_or(wrapped);
         let wrapped = spark_ast_rewrite::rewrite_spark_ast(&wrapped).unwrap_or(wrapped);
         let wrapped = spark_dialect::to_standard_sql(&wrapped).unwrap_or(wrapped);
+        let wrapped = spark_call_args::rewrite_expression_access(&wrapped).unwrap_or(wrapped);
         let expression = spark_typeof::rewrite_integer_literals(&wrapped)
             .unwrap_or(wrapped)
             .strip_prefix("SELECT ")
@@ -22539,6 +22562,7 @@ impl NativeQuery {
         let wrapped = spark_dialect::rewrite_unary_minus(&wrapped).unwrap_or(wrapped);
         let wrapped = spark_ast_rewrite::rewrite_spark_ast(&wrapped).unwrap_or(wrapped);
         let wrapped = spark_dialect::to_standard_sql(&wrapped).unwrap_or(wrapped);
+        let wrapped = spark_call_args::rewrite_expression_access(&wrapped).unwrap_or(wrapped);
         let wrapped = spark_names::rewrite_assert_true(&wrapped).unwrap_or(wrapped);
         let spark_typed_expression = spark_typeof::rewrite_integer_literals(&wrapped)
             .unwrap_or(wrapped)

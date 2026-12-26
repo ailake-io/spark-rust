@@ -631,6 +631,12 @@ pub(crate) fn spark_name(expr: &Expr) -> Option<String> {
             let variables = vec!["namedlambdavariable()"; params.len()].join(", ");
             format!("lambdafunction({}, {variables})", spark_name(&body)?)
         }
+        Expr::IsNotDistinctFrom(left, right) => {
+            format!("({} <=> {})", spark_name(left)?, spark_name(right)?)
+        }
+        Expr::IsDistinctFrom(left, right) => {
+            format!("(NOT ({} <=> {}))", spark_name(left)?, spark_name(right)?)
+        }
         Expr::BinaryOp { left, op, right } => {
             let (l, r) = (spark_name(left)?, spark_name(right)?);
             if let Some(name) = datetime_interval_name(left, op, right, &l, &r) {
@@ -1363,10 +1369,15 @@ fn function_call(name: &str, mut args: Vec<String>, distinct: bool) -> Option<St
             }
         }
         ("months_between", 2) => args.push("true".into()),
+        ("unix_timestamp" | "to_unix_timestamp" | "from_unixtime", 1) => {
+            args.push("yyyy-MM-dd HH:mm:ss".into())
+        }
         ("convert_timezone", 2) => args.insert(0, "current_timezone()".into()),
         // Spark leaves the relative SD out of the name.
         ("approx_count_distinct", 2) => args.truncate(1),
         ("div", 2) => return Some(format!("({} div {})", args[0], args[1])),
+        ("isnull", 1) => return Some(format!("({} IS NULL)", args[0])),
+        ("isnotnull", 1) => return Some(format!("({} IS NOT NULL)", args[0])),
         // A MAP schema: Spark's `JsonToStructs` over a map is named `entries`.
         ("from_json", 2 | 3) if args[1].trim().to_ascii_lowercase().starts_with("map<") => {
             return Some("entries".into());

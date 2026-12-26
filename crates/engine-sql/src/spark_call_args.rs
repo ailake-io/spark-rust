@@ -58,6 +58,50 @@ pub(crate) fn rewrite_call_args(sql: &str) -> Option<String> {
     })
 }
 
+/// Only the subscript / field access rewrites of [`rewrite_call_args`], for
+/// one expression (`F.expr("struct(i).i")`, `selectExpr("a[0]")`).
+pub(crate) fn rewrite_expression_access(sql: &str) -> Option<String> {
+    let mut statements = Parser::parse_sql(&crate::spark_dialect::SparkDialect, sql).ok()?;
+    let mut changed = false;
+    let _ = sqlparser::ast::visit_expressions_mut(&mut statements, |expression| {
+        // `struct(i).i`: Spark's field names (the column's, else colN), which
+        // the planner's struct literal (c0, c1, ...) lacks.
+        if let Expr::CompoundFieldAccess { root, .. } = expression {
+            let named = match root.as_ref() {
+                Expr::Struct { values, fields } if fields.is_empty() => Some(
+                    values
+                        .iter()
+                        .enumerate()
+                        .flat_map(|(index, value)| {
+                            let (name, value) = match value {
+                                Expr::Identifier(ident) => (ident.value.clone(), value.clone()),
+                                Expr::CompoundIdentifier(parts) => (
+                                    parts.last().map(|part| part.value.clone()).unwrap_or_default(),
+                                    value.clone(),
+                                ),
+                                Expr::Named { name, expr } => (name.value.clone(), expr.as_ref().clone()),
+                                _ => (format!("col{}", index + 1), value.clone()),
+                            };
+                            [Expr::value(Value::SingleQuotedString(name)), value]
+                        })
+                        .collect::<Vec<_>>(),
+                ),
+                _ => None,
+            };
+            if let Some(args) = named {
+                **root = crate::spark_dialect::call("named_struct", args);
+                changed = true;
+            }
+        }
+        if let Some(access) = subscript_access(expression).or_else(|| function_field_access(expression)) {
+            *expression = access;
+            changed = true;
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    changed.then(|| statements.iter().map(ToString::to_string).collect::<Vec<_>>().join("; "))
+}
+
 struct CallArgsRewriter {
     changed: bool,
 }
@@ -161,11 +205,6 @@ impl VisitorMut for CallArgsRewriter {
         }
         if let Some(access) = function_field_access(expression) {
             *expression = access;
-            self.changed = true;
-            return ControlFlow::Continue(());
-        }
-        if let Some(refusal) = integer_literal_to_date(expression) {
-            *expression = refusal;
             self.changed = true;
             return ControlFlow::Continue(());
         }
@@ -1753,35 +1792,6 @@ fn generators_from_relations(select: &mut Select) -> bool {
         changed = true;
     }
     changed
-}
-
-/// Spark refuses `CAST(<integer> AS DATE)` / `date(<integer>)` at analysis;
-/// literal forms are recognised here and fail when evaluated.
-fn integer_literal_to_date(expression: &Expr) -> Option<Expr> {
-    let is_integer_literal = |expr: &Expr| {
-        matches!(expr, Expr::Value(value)
-            if matches!(&value.value, Value::Number(text, _) if text.chars().all(|c| c.is_ascii_digit() || c == '-')))
-    };
-    let refused = match expression {
-        Expr::Cast {
-            expr, data_type, ..
-        } => matches!(data_type, sqlparser::ast::DataType::Date) && is_integer_literal(expr),
-        Expr::Function(function) if function.name.to_string().eq_ignore_ascii_case("date") => {
-            matches!(&function.args, FunctionArguments::List(list)
-                if matches!(list.args.as_slice(),
-                    [FunctionArg::Unnamed(FunctionArgExpr::Expr(arg))] if is_integer_literal(arg)))
-        }
-        _ => false,
-    };
-    refused.then(|| {
-        crate::spark_dialect::call(
-            "raise_error",
-            vec![Expr::value(Value::SingleQuotedString(
-                "[DATATYPE_MISMATCH.CAST_WITH_FUNC_SUGGESTION] cannot cast \"INT\" to \"DATE\""
-                    .into(),
-            ))],
-        )
-    })
 }
 
 #[cfg(test)]

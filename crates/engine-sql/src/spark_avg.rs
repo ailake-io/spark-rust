@@ -63,7 +63,7 @@ impl AggregateUDFImpl for SparkAvgFunction {
         // Spark casts string input to DOUBLE.
         if matches!(
             args,
-            [DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View]
+            [DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View | DataType::Timestamp(..)]
         ) {
             return Ok(vec![DataType::Float64]);
         }

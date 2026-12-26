@@ -592,6 +592,28 @@ pub(crate) fn spark_text(expr: &Expr) -> String {
             spark_text(&cast.expr),
             spark_type(cast.field.data_type())
         ),
+        Expr::InList(in_list) => format!(
+            "({} {}IN ({}))",
+            spark_text(&in_list.expr),
+            if in_list.negated { "NOT " } else { "" },
+            in_list.list.iter().map(spark_text).collect::<Vec<_>>().join(", ")
+        ),
+        Expr::Case(case) => {
+            let mut text = String::from("CASE");
+            if let Some(operand) = &case.expr {
+                text += &format!(" {}", spark_text(operand));
+            }
+            for (when, then) in &case.when_then_expr {
+                text += &format!(" WHEN {} THEN {}", spark_text(when), spark_text(then));
+            }
+            if let Some(other) = &case.else_expr {
+                text += &format!(" ELSE {}", spark_text(other));
+            }
+            text + " END"
+        }
+        Expr::BinaryExpr(binary) if binary.op == datafusion::logical_expr::Operator::IsNotDistinctFrom => {
+            format!("({} <=> {})", spark_text(&binary.left), spark_text(&binary.right))
+        }
         Expr::BinaryExpr(binary) => format!(
             "({} {} {})",
             spark_text(&binary.left),
@@ -971,6 +993,29 @@ impl datafusion::logical_expr::planner::ExprPlanner for StringArithmeticPlanner 
                 )),
                 DataType::Date32,
             )));
+        }
+        // Spark analyzes bottom-up: a mistyped comparison operand
+        // (`1 + (dt = 3)`) is reported before this operation.
+        for side in [&expr.left, &expr.right] {
+            let Expr::BinaryExpr(inner) = side else { continue };
+            if !matches!(
+                inner.op,
+                Operator::Eq | Operator::NotEq | Operator::Lt | Operator::LtEq | Operator::Gt | Operator::GtEq
+            ) {
+                continue;
+            }
+            if let (Ok(a), Ok(b)) = (inner.left.get_type(schema), inner.right.get_type(schema)) {
+                if let Some(error) = crate::spark_cast_rules::comparison_mismatch(
+                    &inner.left,
+                    &a,
+                    inner.op,
+                    &inner.right,
+                    &b,
+                    false,
+                ) {
+                    return Err(error);
+                }
+            }
         }
         let (left_cast, right_cast) = operand_types(
             kind,

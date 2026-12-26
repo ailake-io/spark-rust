@@ -119,6 +119,34 @@ impl AnalyzerRule for SparkTemporalStringRule {
                             function.args = function.args.into_iter().map(text).collect();
                             return Ok(Transformed::yes(Expr::ScalarFunction(function)));
                         }
+                        // Functions whose STRING input Spark casts a timestamp to.
+                        Expr::ScalarFunction(mut function)
+                            if (0..function.args.len())
+                                .any(|i| crate::spark_implicit_casts::temporal_as_text(function.func.name(), i)) =>
+                        {
+                            let name = function.func.name().to_owned();
+                            let mut changed = false;
+                            function.args = function
+                                .args
+                                .into_iter()
+                                .enumerate()
+                                .map(|(i, arg)| {
+                                    if crate::spark_implicit_casts::temporal_as_text(&name, i)
+                                        && matches!(arg.get_type(&schema), Ok(DataType::Timestamp(..)))
+                                    {
+                                        changed = true;
+                                        text(arg)
+                                    } else {
+                                        arg
+                                    }
+                                })
+                                .collect();
+                            return Ok(if changed {
+                                Transformed::yes(Expr::ScalarFunction(function))
+                            } else {
+                                Transformed::no(Expr::ScalarFunction(function))
+                            });
+                        }
                         Expr::BinaryExpr(mut binary)
                             if binary.op == datafusion::logical_expr::Operator::StringConcat =>
                         {

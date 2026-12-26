@@ -179,6 +179,10 @@ impl AggregateUDFImpl for TryAvgFunction {
             if interval_avg_kind(data_type).is_some() {
                 return Ok(args.to_vec());
             }
+            // TIMESTAMP: DOUBLE seconds (SparkCastRule casts it so first).
+            if matches!(data_type, DataType::Timestamp(..)) {
+                return Ok(vec![DataType::Float64]);
+            }
         }
         let fields = args
             .iter()
