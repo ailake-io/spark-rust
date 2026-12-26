@@ -3227,6 +3227,25 @@ where
     where
         T: RddSparkValueKey,
     {
+        self.distinct_with_hash(partition_count, RddSparkValueKey::spark_portable_hash)
+    }
+
+    /// Deduplicates and partitions values with the CPython SipHash-1-3 profile.
+    pub fn distinct_with_siphash13(&self, partition_count: usize) -> Result<Self, RddError>
+    where
+        T: RddSparkValueKey,
+    {
+        self.distinct_with_hash(partition_count, RddSparkValueKey::spark_portable_hash_siphash13)
+    }
+
+    fn distinct_with_hash(
+        &self,
+        partition_count: usize,
+        hash_value: fn(&T) -> Option<i64>,
+    ) -> Result<Self, RddError>
+    where
+        T: RddSparkValueKey,
+    {
         HashPartitioner::new(partition_count)?;
         let parent = self.clone();
         let materialized = Arc::new(Mutex::<Option<Result<Vec<Vec<T>>, RddError>>>::new(None));
@@ -3242,8 +3261,9 @@ where
                         let mut seen = HashMap::<i64, Vec<T>>::new();
                         for partition in 0..parent.partition_count {
                             for value in parent.compute_partition(partition)? {
-                                if insert_rdd_value_key(&mut seen, &value)? {
-                                    let target = rdd_value_partition(&value, partition_count)?;
+                                let hash = hash_value(&value).ok_or(RddError::UnsupportedSparkValueKey)?;
+                                if insert_rdd_value_key(&mut seen, hash, &value) {
+                                    let target = hash.rem_euclid(partition_count as i64) as usize;
                                     partitions[target].push(value);
                                 }
                             }
@@ -3265,6 +3285,21 @@ where
 
     /// Retorna os valores presentes nos dois RDDs, removendo duplicatas.
     pub fn intersection(&self, other: &Self) -> Self
+    where
+        T: RddSparkValueKey,
+    {
+        self.intersection_with_hash(other, RddSparkValueKey::spark_portable_hash)
+    }
+
+    /// Intersects and partitions values with the CPython SipHash-1-3 profile.
+    pub fn intersection_with_siphash13(&self, other: &Self) -> Self
+    where
+        T: RddSparkValueKey,
+    {
+        self.intersection_with_hash(other, RddSparkValueKey::spark_portable_hash_siphash13)
+    }
+
+    fn intersection_with_hash(&self, other: &Self, hash_value: fn(&T) -> Option<i64>) -> Self
     where
         T: RddSparkValueKey,
     {
@@ -3290,17 +3325,19 @@ where
                         let mut right_values = HashMap::<i64, Vec<T>>::new();
                         for partition in 0..right.partition_count {
                             for value in right.compute_partition(partition)? {
-                                insert_rdd_value_key(&mut right_values, &value)?;
+                                let hash = hash_value(&value).ok_or(RddError::UnsupportedSparkValueKey)?;
+                                insert_rdd_value_key(&mut right_values, hash, &value);
                             }
                         }
                         let mut output = vec![Vec::new(); partition_count];
                         let mut emitted = HashMap::<i64, Vec<T>>::new();
                         for partition in 0..left.partition_count {
                             for value in left.compute_partition(partition)? {
-                                if contains_rdd_value_key(&right_values, &value)?
-                                    && insert_rdd_value_key(&mut emitted, &value)?
+                                let hash = hash_value(&value).ok_or(RddError::UnsupportedSparkValueKey)?;
+                                if contains_rdd_value_key(&right_values, hash, &value)
+                                    && insert_rdd_value_key(&mut emitted, hash, &value)
                                 {
-                                    let target = rdd_value_partition(&value, partition_count)?;
+                                    let target = hash.rem_euclid(partition_count as i64) as usize;
                                     output[target].push(value);
                                 }
                             }
@@ -3374,6 +3411,23 @@ where
                 Ok(output)
             }),
         })
+    }
+
+    /// Subtracts values and routes the survivors using the CPython SipHash-1-3 profile.
+    pub fn subtract_with_siphash13(
+        &self,
+        other: &Self,
+        partition_count: usize,
+    ) -> Result<Self, RddError>
+    where
+        T: Eq + std::hash::Hash + RddSparkValueKey,
+    {
+        let left = self.map(|value| (value, ()));
+        let right = other.map(|value| (value, ()));
+        Ok(left.subtract_by_key_with_partitioner(
+            &right,
+            PySparkSipHash13Partitioner::new(partition_count)?,
+        )?.keys())
     }
 
     fn compute_partition(&self, partition: usize) -> Result<Vec<T>, RddError> {
@@ -5508,25 +5562,25 @@ fn rdd_value_partition<T: RddSparkValueKey>(
 
 fn contains_rdd_value_key<T: RddSparkValueKey>(
     values: &HashMap<i64, Vec<T>>,
+    hash: i64,
     value: &T,
-) -> Result<bool, RddError> {
-    let hash = rdd_value_hash(value)?;
-    Ok(values
+) -> bool {
+    values
         .get(&hash)
-        .is_some_and(|bucket| bucket.iter().any(|candidate| candidate == value)))
+        .is_some_and(|bucket| bucket.iter().any(|candidate| candidate == value))
 }
 
 fn insert_rdd_value_key<T: RddSparkValueKey>(
     values: &mut HashMap<i64, Vec<T>>,
+    hash: i64,
     value: &T,
-) -> Result<bool, RddError> {
-    let hash = rdd_value_hash(value)?;
+) -> bool {
     let bucket = values.entry(hash).or_default();
     if bucket.iter().any(|candidate| candidate == value) {
-        Ok(false)
+        false
     } else {
         bucket.push(value.clone());
-        Ok(true)
+        true
     }
 }
 

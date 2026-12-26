@@ -127,3 +127,67 @@ fn repartition_and_sort_keeps_the_selected_worker_hash() {
     assert_eq!(buckets[11], [("beta", 2)]);
     assert_eq!(sorted.lookup(&"gamma").unwrap(), [3]);
 }
+
+#[test]
+fn value_shuffles_match_spark_with_cpython_311() {
+    let left = Rdd::parallelize(
+        vec![
+            Some("alpha"),
+            Some("beta"),
+            Some("alpha"),
+            Some("é"),
+            None,
+            Some("gamma"),
+            Some("gamma"),
+        ],
+        5,
+    )
+    .unwrap();
+    let right = Rdd::parallelize(vec![Some("beta"), None, Some("é"), Some("東京")], 8).unwrap();
+
+    let expected = |entries: &[(usize, Vec<Option<&'static str>>)]| {
+        let mut buckets = vec![Vec::new(); 13];
+        for (index, items) in entries {
+            buckets[*index] = items.clone();
+        }
+        buckets
+    };
+    assert_eq!(
+        left.distinct_with_siphash13(13)
+            .unwrap()
+            .collect_partitions()
+            .unwrap(),
+        expected(&[
+            (0, vec![None]),
+            (1, vec![Some("é")]),
+            (8, vec![Some("alpha"), Some("gamma")]),
+            (11, vec![Some("beta")])
+        ]),
+    );
+    assert_eq!(
+        left.intersection_with_siphash13(&right)
+            .collect_partitions()
+            .unwrap(),
+        expected(&[
+            (0, vec![None]),
+            (1, vec![Some("é")]),
+            (11, vec![Some("beta")])
+        ]),
+    );
+    let survivors = vec![Some("alpha"), Some("alpha"), Some("gamma"), Some("gamma")];
+    assert_eq!(
+        left.subtract_with_siphash13(&right, 13)
+            .unwrap()
+            .collect_partitions()
+            .unwrap(),
+        expected(&[(8, survivors.clone())]),
+    );
+    let right_without_null = Rdd::parallelize(vec![Some("beta"), Some("é")], 8).unwrap();
+    assert_eq!(
+        left.subtract_with_siphash13(&right_without_null, 13)
+            .unwrap()
+            .collect_partitions()
+            .unwrap(),
+        expected(&[(0, vec![None]), (8, survivors)]),
+    );
+}
