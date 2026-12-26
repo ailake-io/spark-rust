@@ -120,6 +120,10 @@ impl AnalyzerRule for SparkDecimalArithmeticRule {
             plan.map_expressions(|expr| {
                 let name = names.save(&expr);
                 let rewritten = expr.transform_up(|expr| {
+                    // `try_add(c, 1)`: operands typed as Spark's DECIMALs.
+                    if let Some(call) = try_decimal_call(&expr, &schema)? {
+                        return Ok(Transformed::yes(call));
+                    }
                     let Expr::BinaryExpr(BinaryExpr { left, op, right }) = &expr else {
                         return Ok(Transformed::no(expr));
                     };
@@ -160,6 +164,48 @@ impl AnalyzerRule for SparkDecimalArithmeticRule {
         })
         .map(|transformed| transformed.data)
     }
+}
+
+/// `try_add(c, 1)`: operands typed as Spark's DECIMALs (a literal by its digits).
+fn try_decimal_call(expr: &Expr, schema: &DFSchema) -> Result<Option<Expr>> {
+    let Expr::ScalarFunction(call) = expr else {
+        return Ok(None);
+    };
+    let name = call.func.name();
+    if !matches!(
+        name,
+        "try_add" | "try_subtract" | "try_multiply" | "try_divide" | "try_mod" | "pmod"
+    ) {
+        return Ok(None);
+    }
+    let [left, right] = call.args.as_slice() else {
+        return Ok(None);
+    };
+    let is_decimal = |e: &Expr| matches!(e.get_type(schema), Ok(DataType::Decimal128(..)));
+    // Two DECIMALs keep their types (`try_*` types them itself).
+    let decimals = (is_decimal(left), is_decimal(right));
+    if decimals == (false, false) || (decimals == (true, true) && name != "pmod") {
+        return Ok(None);
+    }
+    let (Some(l), Some(r)) = (operand_decimal(left, schema), operand_decimal(right, schema)) else {
+        return Ok(None);
+    };
+    let args = vec![
+        left.clone().cast_to(&DataType::Decimal128(l.0 as u8, l.1 as i8), schema)?,
+        right.clone().cast_to(&DataType::Decimal128(r.0 as u8, r.1 as i8), schema)?,
+    ];
+    let call = Expr::ScalarFunction(ScalarFunction::new_udf(Arc::clone(&call.func), args));
+    if name != "pmod" {
+        return Ok(Some(call));
+    }
+    // Spark's pmod is a remainder: DECIMAL(min(p1 - s1, p2 - s2) + s, s).
+    let scale = l.1.max(r.1);
+    let (precision, scale) = adjust((l.0 - l.1).min(r.0 - r.1) + scale, scale);
+    let target = DataType::Decimal128(precision as u8, scale as i8);
+    if expr.get_type(schema).ok().as_ref() == Some(&target) {
+        return Ok(None);
+    }
+    Ok(Some(call.cast_to(&target, schema)?))
 }
 
 #[derive(Debug, PartialEq, Eq, Hash)]

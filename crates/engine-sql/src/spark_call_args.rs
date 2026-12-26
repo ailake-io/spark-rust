@@ -168,6 +168,21 @@ impl VisitorMut for CallArgsRewriter {
     }
 
     fn post_visit_expr(&mut self, expression: &mut Expr) -> ControlFlow<Self::Break> {
+        // `NOT s`: a STRING operand is cast when it runs (see `spark_not_operand`).
+        if let Expr::UnaryOp { op: sqlparser::ast::UnaryOperator::Not, expr: inner } = expression {
+            let mut operand = inner.as_ref();
+            while let Expr::Nested(nested) = operand {
+                operand = nested;
+            }
+            if matches!(
+                operand,
+                Expr::Identifier(_) | Expr::CompoundIdentifier(_) | Expr::Function(_) | Expr::Cast { .. }
+            ) {
+                let operand = std::mem::replace(inner.as_mut(), Expr::value(sqlparser::ast::Value::Null));
+                **inner = crate::spark_dialect::call(crate::spark_not_operand::NAME, vec![operand]);
+                self.changed = true;
+            }
+        }
         // `position(a IN b)` is Spark's `locate(a, b)` (the planner's strpos
         // skips Spark's casts of a non-string `b`).
         if let Expr::Position { expr, r#in } = expression {

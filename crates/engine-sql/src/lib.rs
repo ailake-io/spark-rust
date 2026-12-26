@@ -30,6 +30,7 @@ mod decode;
 mod empty_map_rewrite;
 mod encode;
 mod exists_lambda_rewrite;
+mod spark_not_operand;
 mod find_in_set;
 mod first_last;
 mod first_last_window;
@@ -1535,13 +1536,13 @@ impl HigherOrderUDFImpl for SparkZipWithFunction {
                 "zip_with expects two array arguments".into(),
             ));
         }
-        for data_type in arg_types {
+        for (index, data_type) in arg_types.iter().enumerate() {
             if !matches!(
                 data_type,
                 DataType::List(_) | DataType::LargeList(_) | DataType::Null
             ) {
                 return Err(DataFusionError::Plan(format!(
-                    "zip_with expects array arguments, received {data_type}"
+                    "zip_with expects array arguments, received {data_type} as argument {index}"
                 )));
             }
         }
@@ -2104,9 +2105,10 @@ impl HigherOrderUDFImpl for SparkTransformKeysFunction {
                 Some(datafusion::arrow::datatypes::DataType::Map(_, _))
             )
         {
-            return Err(DataFusionError::Plan(
-                "transform_keys expects one map argument".into(),
-            ));
+            return Err(DataFusionError::Plan(format!(
+                "transform_keys expects one map argument, received {}",
+                arg_types.first().map_or_else(String::new, ToString::to_string)
+            )));
         }
         Ok(vec![arg_types[0].clone()])
     }
@@ -2355,9 +2357,10 @@ impl HigherOrderUDFImpl for SparkTransformValuesFunction {
                 Some(datafusion::arrow::datatypes::DataType::Map(_, _))
             )
         {
-            return Err(DataFusionError::Plan(
-                "transform_values expects one map argument".into(),
-            ));
+            return Err(DataFusionError::Plan(format!(
+                "transform_values expects one map argument, received {}",
+                arg_types.first().map_or_else(String::new, ToString::to_string)
+            )));
         }
         Ok(vec![arg_types[0].clone()])
     }
@@ -2560,9 +2563,10 @@ impl HigherOrderUDFImpl for SparkMapFilterFunction {
                 Some(datafusion::arrow::datatypes::DataType::Map(_, _))
             )
         {
-            return Err(DataFusionError::Plan(
-                "map_filter expects one map argument".into(),
-            ));
+            return Err(DataFusionError::Plan(format!(
+                "map_filter expects one map argument, received {}",
+                arg_types.first().map_or_else(String::new, ToString::to_string)
+            )));
         }
         Ok(vec![arg_types[0].clone()])
     }
@@ -2963,6 +2967,37 @@ fn spark_timestamp_precision_type(
     }
 }
 
+/// `to_timestamp(number)`: seconds since the epoch, as CAST(x AS TIMESTAMP)
+/// (no zone shift).
+fn epoch_seconds_timestamp(args: &ScalarFunctionArgs) -> Option<datafusion::common::Result<ColumnarValue>> {
+    use datafusion::arrow::array::{Float64Array, Int64Array};
+    use datafusion::arrow::compute::cast;
+    use datafusion::arrow::datatypes::DataType;
+    let input_type = args.args.first()?.data_type();
+    if args.args.len() != 1 || !input_type.is_numeric() {
+        return None;
+    }
+    Some((|| {
+        let array = args.args[0].to_array(args.number_rows)?;
+        let micros: Int64Array = if input_type.is_integer() {
+            let seconds = cast(&array, &DataType::Int64)?;
+            let seconds = seconds.as_any().downcast_ref::<Int64Array>().expect("Int64");
+            seconds.unary(|s| s.saturating_mul(1_000_000))
+        } else {
+            let seconds = cast(&array, &DataType::Float64)?;
+            let seconds = seconds.as_any().downcast_ref::<Float64Array>().expect("Float64");
+            seconds.unary(|s| (s * 1_000_000.0) as i64)
+        };
+        let result = cast(&micros, args.return_type())?;
+        Ok(match &args.args[0] {
+            ColumnarValue::Scalar(_) => {
+                ColumnarValue::Scalar(datafusion::common::ScalarValue::try_from_array(&result, 0)?)
+            }
+            ColumnarValue::Array(_) => ColumnarValue::Array(result),
+        })
+    })())
+}
+
 impl ScalarUDFImpl for TryToTimestampFunction {
     fn name(&self) -> &str {
         "try_to_timestamp"
@@ -3038,6 +3073,9 @@ impl ScalarUDFImpl for TryToTimestampFunction {
                     "try_to_timestamp format must be a string, got {format_type}"
                 )));
             }
+        }
+        if let Some(result) = epoch_seconds_timestamp(&args) {
+            return result;
         }
         if let Some(result) = spark_datetime_parse::invoke(
             &args,
@@ -3524,7 +3562,6 @@ impl ScalarUDFImpl for SparkNullIfFunction {
         args: ScalarFunctionArgs,
     ) -> datafusion::common::Result<ColumnarValue> {
         use datafusion::arrow::array::{Array, BooleanArray};
-        use datafusion::arrow::compute::cast;
         use datafusion::arrow::compute::kernels::nullif::nullif;
         use datafusion::common::utils::take_function_args;
         use datafusion::logical_expr::type_coercion::binary::comparison_coercion;
@@ -3532,11 +3569,27 @@ impl ScalarUDFImpl for SparkNullIfFunction {
         let [left, right] = take_function_args(self.name(), &args.args)?;
         let left_type = left.data_type();
         let right_type = right.data_type();
-        let compare_type = comparison_coercion(&left_type, &right_type).ok_or_else(|| {
-            DataFusionError::Plan(format!(
-                "nullif arguments {left_type} and {right_type} are not comparable"
-            ))
-        })?;
+        // Spark's ANSI `=` of an integer and a STRING compares as BIGINT; a
+        // STRING that is no number fails.
+        let text = |t: &DataType| matches!(t, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View);
+        let ansi_bigint = args.config_options.execution.enable_ansi_mode
+            && (left_type.is_integer() && text(&right_type) || text(&left_type) && right_type.is_integer());
+        let compare_type = if ansi_bigint {
+            DataType::Int64
+        } else {
+            comparison_coercion(&left_type, &right_type).ok_or_else(|| {
+                DataFusionError::Plan(format!(
+                    "nullif arguments {left_type} and {right_type} are not comparable"
+                ))
+            })?
+        };
+        let options = datafusion::arrow::compute::CastOptions {
+            safe: !ansi_bigint,
+            ..Default::default()
+        };
+        let cast = |array: &dyn Array, to: &DataType| {
+            datafusion::arrow::compute::cast_with_options(array, to, &options)
+        };
         let scalar =
             matches!(left, ColumnarValue::Scalar(_)) && matches!(right, ColumnarValue::Scalar(_));
         let rows = if scalar { 1 } else { args.number_rows };
@@ -4030,27 +4083,8 @@ impl ScalarUDFImpl for SparkToTimestampFunction {
                 )));
             }
         }
-        // A number is seconds since the epoch, as CAST(x AS TIMESTAMP).
-        if args.args.len() == 1 && input_type.is_numeric() {
-            use datafusion::arrow::array::{Float64Array, Int64Array};
-            use datafusion::arrow::compute::cast;
-            let array = args.args[0].to_array(args.number_rows)?;
-            let micros: Int64Array = if input_type.is_integer() {
-                let seconds = cast(&array, &DataType::Int64)?;
-                let seconds = seconds.as_any().downcast_ref::<Int64Array>().expect("Int64");
-                seconds.unary(|s| s.saturating_mul(1_000_000))
-            } else {
-                let seconds = cast(&array, &DataType::Float64)?;
-                let seconds = seconds.as_any().downcast_ref::<Float64Array>().expect("Float64");
-                seconds.unary(|s| (s * 1_000_000.0) as i64)
-            };
-            let result = cast(&micros, args.return_type())?;
-            return Ok(match &args.args[0] {
-                ColumnarValue::Scalar(_) => ColumnarValue::Scalar(
-                    datafusion::common::ScalarValue::try_from_array(&result, 0)?,
-                ),
-                ColumnarValue::Array(_) => ColumnarValue::Array(result),
-            });
+        if let Some(result) = epoch_seconds_timestamp(&args) {
+            return result;
         }
         let ansi_enabled = args.config_options.execution.enable_ansi_mode;
         if let Some(result) = spark_datetime_parse::invoke(
@@ -19062,6 +19096,7 @@ impl NativeSession {
         context.register_udf(ScalarUDF::new_from_impl(
             spark_cast_rules::DecimalCastFunction::new(),
         ));
+        context.register_udf(ScalarUDF::new_from_impl(spark_not_operand::NotOperandFunction::new()));
         context.register_udf(ScalarUDF::new_from_impl(spark_overflow::IntervalFunction::micros()));
         context.register_udf(ScalarUDF::new_from_impl(spark_overflow::IntervalFunction::scale(
             false,

@@ -242,7 +242,7 @@ fn is_numeric(data_type: &DataType) -> bool {
 
 fn is_supported_value(data_type: &DataType) -> bool {
     is_numeric(data_type)
-        || matches!(data_type, DataType::Interval(_))
+        || matches!(data_type, DataType::Interval(_) | DataType::Date32 | DataType::Timestamp(..))
         || matches!(
             data_type,
             DataType::Time32(datafusion::arrow::datatypes::TimeUnit::Second)
@@ -404,6 +404,12 @@ fn numeric_value(value: ScalarValue, interval_basis: Option<IntervalBasis>) -> R
         ScalarValue::Time32Second(Some(value)) | ScalarValue::Time32Millisecond(Some(value)) => {
             return Ok(f64::from(value));
         }
+        // DATE is its day number, TIMESTAMP its epoch count.
+        ScalarValue::Date32(Some(value)) => return Ok(f64::from(value)),
+        ScalarValue::TimestampSecond(Some(value), _)
+        | ScalarValue::TimestampMillisecond(Some(value), _)
+        | ScalarValue::TimestampMicrosecond(Some(value), _)
+        | ScalarValue::TimestampNanosecond(Some(value), _) => return Ok(value as f64),
         ScalarValue::Time64Microsecond(Some(value)) => return Ok(value as f64),
         ScalarValue::Time64Nanosecond(Some(value)) => return Ok(value as f64),
         ScalarValue::IntervalYearMonth(Some(value)) => return Ok(f64::from(value)),
@@ -457,6 +463,8 @@ fn result_value(
     interval_basis: Option<IntervalBasis>,
 ) -> Result<ScalarValue> {
     Ok(match data_type {
+        DataType::Date32 => ScalarValue::Date32(Some(value as i32)),
+        DataType::Timestamp(..) => ScalarValue::Int64(Some(value as i64)).cast_to(data_type)?,
         DataType::Time32(datafusion::arrow::datatypes::TimeUnit::Second) => {
             ScalarValue::Time32Second(Some(value as i32))
         }

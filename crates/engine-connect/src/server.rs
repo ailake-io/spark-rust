@@ -1182,6 +1182,115 @@ fn ml_linalg_udt(fields: &datafusion::arrow::datatypes::Fields) -> Option<(&'sta
     }
 }
 
+/// A struct (at any depth) with repeated field names, like `arrays_zip(a, a)`.
+fn has_duplicate_struct_names(data_type: &ArrowDataType) -> bool {
+    match data_type {
+        ArrowDataType::Struct(fields) => {
+            let names: std::collections::HashSet<&String> = fields.iter().map(|f| f.name()).collect();
+            names.len() < fields.len() || fields.iter().any(|f| has_duplicate_struct_names(f.data_type()))
+        }
+        ArrowDataType::List(item) | ArrowDataType::LargeList(item) => has_duplicate_struct_names(item.data_type()),
+        ArrowDataType::Map(entries, _) => has_duplicate_struct_names(entries.data_type()),
+        _ => false,
+    }
+}
+
+/// Spark's Arrow names for repeated struct fields (`ArrowUtils`
+/// `deduplicateFieldNames`): `a`, `a` become `a_0`, `a_1`. The Connect schema
+/// keeps the real names.
+fn deduplicate_struct_names(
+    array: &datafusion::arrow::array::ArrayRef,
+) -> datafusion::arrow::error::Result<datafusion::arrow::array::ArrayRef> {
+    use datafusion::arrow::array::{Array, AsArray, ListArray, StructArray};
+    use datafusion::arrow::datatypes::{Field, Fields};
+    use std::sync::Arc;
+    Ok(match array.data_type() {
+        ArrowDataType::Struct(fields) => {
+            let array = array.as_struct();
+            let columns = array
+                .columns()
+                .iter()
+                .map(deduplicate_struct_names)
+                .collect::<datafusion::arrow::error::Result<Vec<_>>>()?;
+            let mut seen = std::collections::HashMap::<&String, usize>::new();
+            let fields: Fields = fields
+                .iter()
+                .zip(&columns)
+                .map(|(field, column)| {
+                    let repeated = fields.iter().filter(|f| f.name() == field.name()).count() > 1;
+                    let name = if repeated {
+                        let next = seen.entry(field.name()).or_default();
+                        *next += 1;
+                        format!("{}_{}", field.name(), *next - 1)
+                    } else {
+                        field.name().clone()
+                    };
+                    Arc::new(
+                        Field::new(name, column.data_type().clone(), field.is_nullable())
+                            .with_metadata(field.metadata().clone()),
+                    )
+                })
+                .collect();
+            Arc::new(StructArray::try_new(fields, columns, array.nulls().cloned())?)
+        }
+        ArrowDataType::List(item) => {
+            let list = array.as_list::<i32>();
+            let values = deduplicate_struct_names(list.values())?;
+            let item = Field::new(item.name(), values.data_type().clone(), item.is_nullable())
+                .with_metadata(item.metadata().clone());
+            Arc::new(ListArray::try_new(
+                Arc::new(item),
+                list.offsets().clone(),
+                values,
+                list.nulls().cloned(),
+            )?)
+        }
+        _ => Arc::clone(array),
+    })
+}
+
+/// [`deduplicate_struct_names`] of an Arrow IPC stream's batches.
+fn deduplicate_ipc_struct_names(data: &[u8]) -> datafusion::arrow::error::Result<Vec<u8>> {
+    use datafusion::arrow::datatypes::{Field, Schema};
+    use datafusion::arrow::record_batch::RecordBatch;
+    let reader = datafusion::arrow::ipc::reader::StreamReader::try_new(std::io::Cursor::new(data), None)?;
+    let schema = reader.schema();
+    let batches = reader.collect::<datafusion::arrow::error::Result<Vec<_>>>()?;
+    let renamed = |batch: &RecordBatch| -> datafusion::arrow::error::Result<RecordBatch> {
+        let columns = batch
+            .columns()
+            .iter()
+            .map(deduplicate_struct_names)
+            .collect::<datafusion::arrow::error::Result<Vec<_>>>()?;
+        let fields = schema
+            .fields()
+            .iter()
+            .zip(&columns)
+            .map(|(field, column)| {
+                Field::new(field.name(), column.data_type().clone(), field.is_nullable())
+                    .with_metadata(field.metadata().clone())
+            })
+            .collect::<Vec<_>>();
+        RecordBatch::try_new(
+            std::sync::Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone())),
+            columns,
+        )
+    };
+    let batches = batches.iter().map(renamed).collect::<datafusion::arrow::error::Result<Vec<_>>>()?;
+    let empty = || -> datafusion::arrow::error::Result<RecordBatch> {
+        renamed(&RecordBatch::new_empty(std::sync::Arc::clone(&schema)))
+    };
+    let out_schema = match batches.first() {
+        Some(batch) => batch.schema(),
+        None => empty()?.schema(),
+    };
+    let mut writer = datafusion::arrow::ipc::writer::StreamWriter::try_new(Vec::new(), &out_schema)?;
+    for batch in &batches {
+        writer.write(batch)?;
+    }
+    writer.into_inner()
+}
+
 fn contains_ml_udt(data_type: &ArrowDataType) -> bool {
     match data_type {
         ArrowDataType::Struct(fields) => {
@@ -1708,7 +1817,7 @@ impl SparkConnectServer {
             );
             return Ok(Response::new(tokio_stream::iter(vec![Ok(complete)])));
         }
-        let (chunks, observed_metrics) = match plan.op_type.as_ref() {
+        let (mut chunks, observed_metrics) = match plan.op_type.as_ref() {
             Some(proto::plan::OpType::Command(_)) => unreachable!("command handled above"),
             Some(proto::plan::OpType::Root(root)) if crate::streaming::contains_streaming(root) => {
                 return Err(spark_status(
@@ -1744,7 +1853,18 @@ impl SparkConnectServer {
                 .map(|reader| reader.schema())
         }) {
             let has_udt = schema.fields().iter().any(|field| contains_ml_udt(field.data_type()));
-            if has_udt {
+            let duplicated = schema
+                .fields()
+                .iter()
+                .any(|field| has_duplicate_struct_names(field.data_type()));
+            if duplicated {
+                for (data, _) in chunks.iter_mut() {
+                    if let Ok(renamed) = deduplicate_ipc_struct_names(data) {
+                        *data = renamed;
+                    }
+                }
+            }
+            if has_udt || duplicated {
                 responses.push(Ok(proto::ExecutePlanResponse {
                     session_id: request.session_id.clone(),
                     server_side_session_id: session.server_side_session_id.clone(),

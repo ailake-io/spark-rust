@@ -44,6 +44,10 @@ enum Rule {
     BooleanText,
     /// `slice(ARRAY, INT, INT)`: STRING positions become INT.
     Slice,
+    /// Only BOOLEAN becomes STRING (`to_timestamp(true)` parses "true").
+    OnlyBooleanText,
+    /// Arguments after the first as `NumberText` (`elt(1, ts)`).
+    TailText,
     /// `pmod`, like `%`: STRING is BIGINT next to an integral operand,
     /// DOUBLE otherwise.
     Pmod,
@@ -70,6 +74,8 @@ enum Rule {
     FirstBigint,
     /// A STRING first argument becomes DECIMAL(38, 18) (`to_char('7', '999')`).
     FirstTextToDecimal,
+    /// `make_timestamp`'s seconds: a STRING becomes DECIMAL(16, 6).
+    SecondsDecimal,
     /// `decode(STRING, charset)`: the text becomes BINARY.
     FirstTextToBinary,
     /// A DATE first argument becomes TIMESTAMP (`to_utc_timestamp(dt, tz)`).
@@ -204,6 +210,42 @@ const FUNCTIONS: &[(&str, Rule)] = &[
     ("char", Rule::Keep),
     ("soundex", Rule::Keep),
     ("timestampadd", Rule::Keep),
+    ("date_from_unix_date", Rule::Int),
+    ("array_compact", Rule::Keep),
+    ("array_position", Rule::Keep),
+    ("spark_array_position", Rule::Keep),
+    ("concat", Rule::Keep),
+    ("arrays_zip", Rule::Keep),
+    ("map_from_entries", Rule::Keep),
+    ("str_to_map", Rule::Keep),
+    ("from_json", Rule::Keep),
+    ("get_json_object", Rule::Keep),
+    ("json_array_length", Rule::Keep),
+    ("json_object_keys", Rule::Keep),
+    ("conv", Rule::Keep),
+    ("find_in_set", Rule::Keep),
+    ("space", Rule::Int),
+    ("unix_date", Rule::Keep),
+    ("unix_seconds", Rule::Keep),
+    ("unix_millis", Rule::Keep),
+    ("unix_micros", Rule::Keep),
+    ("to_timestamp", Rule::OnlyBooleanText),
+    ("try_to_timestamp", Rule::OnlyBooleanText),
+    ("elt", Rule::TailText),
+    ("sequence", Rule::Pmod),
+    ("make_timestamp", Rule::SecondsDecimal),
+    ("timestamp_seconds", Rule::Keep),
+    ("timestamp_millis", Rule::Keep),
+    ("timestamp_micros", Rule::Keep),
+    ("array_union", Rule::Keep),
+    ("array_intersect", Rule::Keep),
+    ("array_except", Rule::Keep),
+    ("arrays_overlap", Rule::Keep),
+    ("array_remove", Rule::Keep),
+    ("array_insert", Rule::Keep),
+    ("map_contains_key", Rule::Keep),
+    ("map_concat", Rule::Keep),
+    ("to_json", Rule::Keep),
 ];
 
 fn numeric_like(data_type: &DataType) -> bool {
@@ -243,6 +285,57 @@ fn spark_input(rule: Rule, name: &str, index: usize, args: usize) -> Option<(&'s
             |t| t.is_integer() || matches!(t, DataType::Boolean | DataType::Null),
         ),
         ("array_distinct", 0) => ("\"ARRAY\"", listish),
+        ("array_compact" | "array_position" | "spark_array_position" | "slice", 0) | ("arrays_zip", _) => ("\"ARRAY\"", listish),
+        ("map_from_entries", 0) => ("\"ARRAY\" of pair \"STRUCT\"", |t| match t {
+            DataType::List(item) | DataType::LargeList(item) | DataType::FixedSizeList(item, _) => {
+                matches!(item.data_type(), DataType::Struct(fields) if fields.len() == 2)
+                    || item.data_type() == &DataType::Null
+            }
+            other => other == &DataType::Null,
+        }),
+        ("str_to_map" | "from_json" | "get_json_object" | "json_array_length" | "json_object_keys", 0) => {
+            ("\"STRING\"", |t| is_string(t) || t == &DataType::Null)
+        }
+        (
+            "ascii" | "conv" | "find_in_set" | "lpad" | "rpad" | "luhn_check" | "repeat" | "substring_index",
+            0,
+        ) => ("\"STRING\"", atomic),
+        ("hex", 0) => ("(\"BIGINT\" or \"BINARY\" or \"STRING\")", atomic),
+        ("space", 0) => ("\"INT\"", numeric_like),
+        ("length", 0) => ("(\"STRING\" or \"BINARY\")", atomic),
+        ("concat", _) => (
+            "(\"STRING\" or \"BINARY\" or \"ARRAY\")",
+            |t| !matches!(t, DataType::Map(..) | DataType::Struct(_)),
+        ),
+        ("positive", 0) => (
+            "(\"NUMERIC\" or \"INTERVAL DAY TO SECOND\" or \"INTERVAL YEAR TO MONTH\" or \"INTERVAL\")",
+            |t| numeric_like(t) || matches!(t, DataType::Interval(_) | DataType::Duration(_)),
+        ),
+        ("elt", 1..) => ("\"STRING\" or \"BINARY\"", atomic),
+        ("date_from_unix_date", 0) => ("\"INT\"", numeric_like),
+        ("unix_date", 0) => ("\"DATE\"", |t| matches!(t, DataType::Date32 | DataType::Date64 | DataType::Null)),
+        ("unix_seconds" | "unix_millis" | "unix_micros", 0) => (
+            "(\"(TIMESTAMP OR TIMESTAMP WITHOUT TIME ZONE)\" or \"(TIMESTAMP_LTZ(P) OR TIMESTAMP_NTZ(P) WITH P IN [7, 9])\")",
+            |t| matches!(t, DataType::Timestamp(..) | DataType::Null),
+        ),
+        ("to_date", 0) => ("(\"STRING\" or \"DATE\" or \"TIMESTAMP\" or \"TIMESTAMP_NTZ\")", atomic),
+        ("to_timestamp" | "try_to_timestamp", 0) => (
+            "(\"STRING\" or \"DATE\" or \"TIMESTAMP\" or \"TIMESTAMP_NTZ\" or \"NUMERIC\")",
+            atomic,
+        ),
+        ("make_timestamp", 5) => ("\"DECIMAL(16,6)\"", numeric_like),
+        ("timestamp_seconds", 0) => ("\"NUMERIC\"", |t| t.is_numeric() || t == &DataType::Null),
+        ("timestamp_millis" | "timestamp_micros", 0) => ("\"INTEGRAL\"", |t| t.is_integer() || t == &DataType::Null),
+        ("count_if", 0) => ("\"BOOLEAN\"", |t| is_string(t) || matches!(t, DataType::Boolean | DataType::Null)),
+        ("corr" | "covar_pop" | "covar_samp", _) => ("\"DOUBLE\"", numeric_like),
+        ("try_avg", 0) => (
+            "\"NUMERIC\" or \"ANSI INTERVAL\"",
+            |t| numeric_like(t) || matches!(t, DataType::Timestamp(..) | DataType::Interval(_) | DataType::Duration(_)),
+        ),
+        ("approx_percentile" | "percentile_approx", 0) => (
+            "(\"NUMERIC\" or \"DATE\" or \"TIMESTAMP\" or \"TIMESTAMP_NTZ\" or \"INTERVAL YEAR TO MONTH\" or \"INTERVAL DAY TO SECOND\" or \"TIME\")",
+            |t| numeric_like(t) || is_datetime(t) || matches!(t, DataType::Interval(_) | DataType::Duration(_) | DataType::Time32(_) | DataType::Time64(_)),
+        ),
         ("array_join", 0) => ("\"ARRAY<STRING>\"", listish),
         ("flatten", 0) => ("\"ARRAY\" of \"ARRAY\"", listish),
         ("chr" | "char", 0) => ("\"BIGINT\"", numeric_like),
@@ -297,6 +390,9 @@ fn check_spark_inputs(rule: Rule, name: &str, arg_types: &[DataType]) -> Result<
 }
 
 fn input_type_error(rule: Rule, name: &str, arg_types: &[DataType]) -> Option<String> {
+    if let Some(message) = diff_types_error(name, arg_types) {
+        return Some(message);
+    }
     arg_types.iter().enumerate().find_map(|(index, data_type)| {
         let (required, accepts) = spark_input(rule, name, index, arg_types.len())?;
         if accepts(data_type) {
@@ -312,9 +408,12 @@ fn input_type_error(rule: Rule, name: &str, arg_types: &[DataType]) -> Option<St
             ("log", 1) | ("timestampadd", _) => 1,
             _ => index,
         };
+        // A variadic tail is Spark's `second...` parameter.
+        let ordinal = crate::spark_error_sql::ordinal(shown);
+        let ordinal = if name == "elt" { format!("{ordinal}...") } else { ordinal };
+        let name = name.strip_prefix("spark_").unwrap_or(name);
         Some(format!(
-            "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"{name}(?)\" due to data type mismatch: The {} parameter requires the {required} type, however \"?{index}\" has the type \"{}\". SQLSTATE: 42K09",
-            crate::spark_error_sql::ordinal(shown),
+            "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"{name}(?)\" due to data type mismatch: The {ordinal} parameter requires the {required} type, however \"?{index}\" has the type \"{}\". SQLSTATE: 42K09",
             crate::spark_error_sql::type_sql(data_type)
         ))
     })
@@ -354,6 +453,15 @@ fn decimal_strings(args: &mut ScalarFunctionArgs) -> Result<()> {
                 next - 1
             }
         };
+        let decimal = |arg: &ColumnarValue| {
+            matches!(arg.data_type(), DataType::Decimal128(..) | DataType::Decimal256(..))
+        };
+        // Java's Formatter refuses an integral conversion of Spark's Decimal.
+        if matches!(conversion, 'd' | 'o' | 'x' | 'X') && args.args.get(index).is_some_and(decimal) {
+            return datafusion::common::exec_err!(
+                "[_JVM_EXCEPTION:java.lang.IllegalArgumentException] {conversion} != org.apache.spark.sql.types.Decimal"
+            );
+        }
         if !matches!(conversion, 's' | 'S') {
             continue;
         }
@@ -365,6 +473,59 @@ fn decimal_strings(args: &mut ScalarFunctionArgs) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Spark's refusals that list the argument types (`array_union(1, a)`).
+fn diff_types_error(name: &str, types: &[DataType]) -> Option<String> {
+    let sql = |t: &DataType| format!("\"{}\"", crate::spark_error_sql::type_sql(t));
+    let list = |types: &[&DataType]| types.iter().map(|t| sql(t)).collect::<Vec<_>>().join(", ");
+    let is_map = |t: &DataType| matches!(t, DataType::Map(..) | DataType::Null);
+    let (condition, text) = match (name, types) {
+        ("array_union" | "array_intersect" | "array_except" | "arrays_overlap", [a, b]) if !listish(a) || !listish(b) => (
+            "BINARY_ARRAY_DIFF_TYPES",
+            format!("Input to function `{name}` should have been two \"ARRAY\" with same element type, but it's [{}].", list(&[a, b])),
+        ),
+        ("array_remove", [a, b]) | ("array_insert", [a, _, b]) if !listish(a) => (
+            "ARRAY_FUNCTION_DIFF_TYPES",
+            format!("Input to `{name}` should have been \"ARRAY\" followed by a value with same element type, but it's [{}].", list(&[a, b])),
+        ),
+        ("map_contains_key", [a, b]) if !is_map(a) => (
+            "MAP_FUNCTION_DIFF_TYPES",
+            format!("Input to `{name}` should have been \"MAP\" followed by a value with same key type, but it's [{}].", list(&[a, b])),
+        ),
+        ("map_concat", _) if !types.iter().all(is_map) => (
+            "MAP_CONCAT_DIFF_TYPES",
+            format!("The `map_concat` should all be of type map, but it's [{}].", list(&types.iter().collect::<Vec<_>>())),
+        ),
+        ("collect_set", [DataType::Map(..), ..]) => (
+            "UNSUPPORTED_INPUT_TYPE",
+            "The input of `collect_set` can't be \"MAP\" or \"COLLATED STRING\" type data.".to_owned(),
+        ),
+        ("sequence", [start, stop, ..]) if !sequence_types(start, stop) => (
+            "SEQUENCE_WRONG_INPUT_TYPES",
+            "`sequence` uses the wrong parameter type. The parameter type must conform to:\n1. The start and stop expressions must resolve to the same type.\n2. If start and stop expressions resolve to the (\"TIMESTAMP\" or \"TIMESTAMP_NTZ\" or \"DATE\") type, then the step expression must resolve to the (\"INTERVAL\" or \"INTERVAL YEAR TO MONTH\" or \"INTERVAL DAY TO SECOND\") type.\n3. Otherwise, if start and stop expressions resolve to the \"INTEGRAL\" type, then the step expression must resolve to the same type.".to_owned(),
+        ),
+        ("to_json", [a, ..]) if !matches!(a, DataType::Struct(_) | DataType::Map(..) | DataType::Null) && !listish(a) => (
+            "INVALID_JSON_SCHEMA",
+            format!("Input schema {} must be a struct, an array, a map or a variant.", sql(a)),
+        ),
+        _ => return None,
+    };
+    Some(format!(
+        "[DATATYPE_MISMATCH.{condition}] Cannot resolve \"{name}(?)\" due to data type mismatch: {text} SQLSTATE: 42K09"
+    ))
+}
+
+/// `sequence(start, stop)`: both integral (STRING casts) or both temporal.
+fn sequence_types(start: &DataType, stop: &DataType) -> bool {
+    let integral = |t: &DataType| t.is_integer() || is_string(t) || t == &DataType::Null;
+    let temporal = |t: &DataType| is_datetime(t) || is_string(t) || t == &DataType::Null;
+    integral(start) && integral(stop) || temporal(start) && temporal(stop)
+}
+
+/// A value Spark casts to STRING (no array, map or struct).
+fn atomic(data_type: &DataType) -> bool {
+    !data_type.is_nested()
 }
 
 fn listish(data_type: &DataType) -> bool {
@@ -471,8 +632,11 @@ fn map_type(rule: Rule, index: usize, data_type: &DataType, args: &[DataType]) -
         }
         Rule::DateSlice if index > 0 && is_string(data_type) => DataType::Int32,
         Rule::TextAt(n) if index == n => map_type(Rule::NumberText, index, data_type, args),
+        Rule::OnlyBooleanText if data_type == &DataType::Boolean => DataType::Utf8,
+        Rule::TailText if index > 0 => map_type(Rule::NumberText, index, data_type, args),
         Rule::FirstBigint if index == 0 && numeric_or_text && !data_type.is_integer() => DataType::Int64,
         Rule::FirstTextToDecimal if index == 0 && is_string(data_type) => DataType::Decimal128(38, 18),
+        Rule::SecondsDecimal if index == 5 && is_string(data_type) => DataType::Decimal128(16, 6),
         Rule::FirstTextToBinary if index == 0 && args.len() == 2 && is_string(data_type) => DataType::Binary,
         Rule::FirstDateToTimestamp if index == 0 && matches!(data_type, DataType::Date32 | DataType::Date64) => {
             DataType::Timestamp(datafusion::arrow::datatypes::TimeUnit::Microsecond, None)
@@ -524,10 +688,20 @@ impl ScalarUDFImpl for SparkCoerced {
         &self.signature
     }
 
+    fn with_updated_config(&self, config: &datafusion::config::ConfigOptions) -> Option<ScalarUDF> {
+        let inner = self.inner.inner().with_updated_config(config)?;
+        Some(ScalarUDF::new_from_impl(SparkCoerced {
+            inner,
+            listed: self.listed,
+            rule: self.rule,
+            signature: self.signature.clone(),
+        }))
+    }
+
     fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
         check_spark_inputs(self.rule, self.listed, arg_types)?;
         // Spark's pmod is a binary operator: no DATE, TIMESTAMP or BOOLEAN.
-        if let (Rule::Pmod, [left, right]) = (self.rule, arg_types) {
+        if let (Rule::Pmod, "pmod", [left, right]) = (self.rule, self.listed, arg_types) {
             let refused = |t: &DataType| t == &DataType::Boolean || is_datetime(t);
             if refused(left) || refused(right) {
                 return datafusion::common::plan_err!(
@@ -694,6 +868,12 @@ const AGGREGATES: &[&str] = &[
     "kurtosis",
     "skewness",
     "median",
+    "corr",
+    "covar_pop",
+    "covar_samp",
+    "try_avg",
+    "approx_percentile",
+    "percentile_approx",
 ];
 
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -790,11 +970,13 @@ impl datafusion::logical_expr::AggregateUDFImpl for SparkCoercedAggregate {
 fn wrap_aggregates(context: &datafusion::prelude::SessionContext) {
     use datafusion::execution::FunctionRegistry;
     // Spark's boolean aggregates cast a STRING input to BOOLEAN.
-    let boolean = ["bool_and", "bool_or", "every", "some", "any"];
+    let boolean = ["bool_and", "bool_or", "every", "some", "any", "count_if"];
     for (name, target) in AGGREGATES
         .iter()
         .map(|name| (*name, DataType::Float64))
         .chain(boolean.into_iter().map(|name| (name, DataType::Boolean)))
+        // Checked only: a STRING stays one.
+        .chain(["collect_set"].into_iter().map(|name| (name, DataType::Utf8)))
     {
         let Ok(inner) = context.udaf(name) else {
             continue;

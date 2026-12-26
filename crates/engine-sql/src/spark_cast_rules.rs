@@ -452,6 +452,23 @@ fn rewrite_cast(
             crate::spark_error_sql::type_sql(&target)
         );
     }
+    // ANSI TIMESTAMP -> DECIMAL: Spark's exact seconds (scale 6), which an
+    // overflow names (`1709212272.000000`).
+    if let (true, false, DataType::Timestamp(TimeUnit::Microsecond, _), DataType::Decimal128(p, s)) =
+        (ansi, try_cast, &source, &target)
+    {
+        use datafusion::functions::core::expr_fn::arrow_cast;
+        let micros = arrow_cast(arrow_cast(inner, lit("Int64")), lit("Decimal128(38, 0)"));
+        let seconds = Expr::Cast(Cast::new(
+            Box::new(micros * lit(datafusion::common::ScalarValue::Decimal128(Some(1), 6, 6))),
+            DataType::Decimal128(38, 6),
+        ));
+        let function = datafusion::logical_expr::ScalarUDF::new_from_impl(DecimalCastFunction::new());
+        return Ok(Transformed::yes(Expr::ScalarFunction(ScalarFunction::new_udf(
+            std::sync::Arc::new(function),
+            vec![seconds, lit(i64::from(*p)), lit(i64::from(*s))],
+        ))));
+    }
     if let Some(rewritten) = timestamp_seconds_cast(&inner, &source, &target, try_cast) {
         return Ok(Transformed::yes(rewritten));
     }
@@ -666,6 +683,13 @@ fn rewrite_in_list(
         .chain(&in_list.list)
         .map(|expr| expr.get_type(schema))
         .collect::<Result<Vec<_>>>()?;
+    if complex_mix(&types) {
+        return plan_err!(
+            "[DATATYPE_MISMATCH.DATA_DIFF_TYPES] Cannot resolve \"{}\" due to data type mismatch: Input to `in` should all be the same type, but it's {}. SQLSTATE: 42K09",
+            crate::spark_overflow::spark_text(&Expr::InList(in_list.clone())),
+            shown_types(&types, ", ", "[", "]")
+        );
+    }
     if crate::spark_wider_type::contains_map(&types[0]) {
         return plan_err!(
             "[DATATYPE_MISMATCH.INVALID_ORDERING_TYPE] Cannot resolve \"{}\" due to data type mismatch: The `in` does not support ordering on type \"{}\". SQLSTATE: 42K09",
@@ -801,9 +825,16 @@ pub(crate) fn no_common_type(types: &[DataType], ansi: bool) -> bool {
                     | DataType::Binary
             )
     };
-    types.iter().all(atomic)
-        && types.iter().any(|t| t != &DataType::Null)
-        && crate::spark_wider_type::wider_common(types, ansi, true).is_none()
+    complex_mix(types)
+        || types.iter().all(atomic)
+            && types.iter().any(|t| t != &DataType::Null)
+            && crate::spark_wider_type::wider_common(types, ansi, true).is_none()
+}
+
+/// An ARRAY, MAP or STRUCT next to an atomic value: no common type.
+fn complex_mix(types: &[DataType]) -> bool {
+    types.iter().any(DataType::is_nested)
+        && types.iter().any(|t| !t.is_nested() && t != &DataType::Null)
 }
 
 /// `["DATE", "INT"]` / `("DATE" or "INT")`: Spark's list of input types.
@@ -869,7 +900,7 @@ fn rewrite_extremum(
                         | DataType::Binary
                 )
         };
-        if !types.iter().all(atomic) {
+        if !types.iter().all(atomic) && !complex_mix(&types) {
             return Ok(Transformed::no(Expr::ScalarFunction(function)));
         }
         let name = function.func.name();
@@ -882,7 +913,10 @@ fn rewrite_extremum(
         };
         let shown = types
             .iter()
-            .map(|t| format!("\"{}\"", crate::spark_overflow::spark_type(t)))
+            .map(|t| match t.is_nested() {
+                true => format!("\"{}\"", crate::spark_error_sql::type_sql(t)),
+                false => format!("\"{}\"", crate::spark_overflow::spark_type(t)),
+            })
             .collect::<Vec<_>>()
             .join(", ");
         return plan_err!(

@@ -70,6 +70,9 @@ impl TryArithmeticFunction {
     }
 
     fn result_type(&self, types: &[DataType]) -> Result<DataType> {
+        if let Some(types) = text_operands(types) {
+            return self.result_type(&types);
+        }
         let [left, right] = types else {
             return Err(DataFusionError::Plan(format!(
                 "{} requires exactly 2 arguments, got {}",
@@ -77,15 +80,9 @@ impl TryArithmeticFunction {
                 types.len()
             )));
         };
-        if self.kind != ArithmeticKind::Divide
-            && (*left == DataType::Null || *right == DataType::Null)
-            && (is_decimal(left) || is_decimal(right))
-        {
-            return Ok(if *left == DataType::Null {
-                right.clone()
-            } else {
-                left.clone()
-            });
+        // `try_add(NULL, NULL)`: Spark's NULL operands are DOUBLE.
+        if *left == DataType::Null && *right == DataType::Null {
+            return Ok(DataType::Float64);
         }
 
         if matches!(self.kind, ArithmeticKind::Add | ArithmeticKind::Subtract)
@@ -158,9 +155,11 @@ impl TryArithmeticFunction {
                 || (is_supported_interval(right)
                     && (is_supported_numeric(left) || is_supported_decimal(left)))
         } else if matches!(self.kind, ArithmeticKind::Add | ArithmeticKind::Subtract)
+            && !has_decimal
             && (*left == DataType::Null || *right == DataType::Null)
         {
-            is_supported_interval(if *left == DataType::Null { right } else { left })
+            let other = if *left == DataType::Null { right } else { left };
+            is_supported_interval(other) || is_supported_numeric(other)
         } else if has_decimal {
             (is_supported_numeric(left) || is_decimal(left))
                 && (is_supported_numeric(right) || is_decimal(right))
@@ -173,7 +172,7 @@ impl TryArithmeticFunction {
                 self.kind.name()
             )));
         }
-        if has_decimal && self.kind != ArithmeticKind::Divide {
+        if has_decimal {
             if matches!(left, DataType::Float32 | DataType::Float64)
                 || matches!(right, DataType::Float32 | DataType::Float64)
             {
@@ -272,12 +271,23 @@ impl ScalarUDFImpl for TryArithmeticFunction {
         }))
     }
 
-    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+    fn invoke_with_args(&self, mut args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         let types = args
             .args
             .iter()
             .map(ColumnarValue::data_type)
             .collect::<Vec<_>>();
+        // A STRING operand is its number; one that is not becomes NULL.
+        if let Some(numbers) = text_operands(&types) {
+            let options = datafusion::arrow::compute::CastOptions { safe: true, ..Default::default() };
+            for (index, number) in numbers.iter().enumerate() {
+                if &types[index] != number {
+                    args.args[index] = args.args[index].cast_to(number, Some(&options))?;
+                    args.arg_fields[index] = Arc::new(Field::new(format!("c{index}"), number.clone(), true));
+                }
+            }
+            return self.invoke_with_args(args);
+        }
         let output_type = self.result_type(&types)?;
         let scalar_result = args
             .args
@@ -1032,12 +1042,34 @@ fn is_decimal(data_type: &DataType) -> bool {
     is_supported_decimal(data_type)
 }
 
+/// Spark's types of STRING operands: BIGINT next to an integral one,
+/// DOUBLE otherwise.
+fn text_operands(types: &[DataType]) -> Option<Vec<DataType>> {
+    let text = |t: &DataType| matches!(t, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View);
+    if !types.iter().any(text) {
+        return None;
+    }
+    let integral = types.iter().any(DataType::is_integer);
+    Some(
+        types
+            .iter()
+            .map(|t| match t {
+                t if text(t) && integral => DataType::Int64,
+                t if text(t) => DataType::Float64,
+                other => other.clone(),
+            })
+            .collect(),
+    )
+}
+
 fn decimal_operand(data_type: &DataType) -> Option<(u8, i8)> {
     match data_type {
         DataType::Decimal32(p, s)
         | DataType::Decimal64(p, s)
         | DataType::Decimal128(p, s)
         | DataType::Decimal256(p, s) => Some((*p, *s)),
+        // A NULL literal next to a DECIMAL is DECIMAL(1, 0).
+        DataType::Null => Some((1, 0)),
         DataType::Int8 => Some((3, 0)),
         DataType::Int16 => Some((5, 0)),
         DataType::Int32 => Some((10, 0)),
@@ -1063,7 +1095,10 @@ fn spark_decimal_result_type(kind: ArithmeticKind, p1: u8, s1: i8, p2: u8, s2: i
             integral1.min(integral2) + i32::from(scale),
             i32::from(scale),
         ),
-        ArithmeticKind::Divide => unreachable!("try_divide has a DOUBLE result"),
+        ArithmeticKind::Divide => {
+            let scale = 6.max(i32::from(s1) + i32::from(p2) + 1);
+            (integral1 + i32::from(s2) + scale, scale)
+        }
     };
     let scale = if precision > 38 {
         let integral_digits = precision - scale;
@@ -1124,7 +1159,11 @@ fn invoke_decimal_arithmetic(
                 continue;
             }
             ArithmeticKind::Mod => lhs % rhs,
-            ArithmeticKind::Divide => unreachable!("try_divide uses floating-point arithmetic"),
+            ArithmeticKind::Divide if rhs == BigDecimal::from(0) => {
+                output.push(ScalarValue::try_new_null(&output_type)?);
+                continue;
+            }
+            ArithmeticKind::Divide => lhs / rhs,
         }
         .with_scale_round(i64::from(scale), RoundingMode::HalfUp);
         let (coefficient, _) = result.as_bigint_and_exponent();

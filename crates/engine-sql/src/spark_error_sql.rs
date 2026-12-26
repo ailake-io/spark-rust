@@ -71,7 +71,16 @@ pub fn spark_sql_error(message: &str, sql: &str) -> Option<String> {
     {
         return inline_table_error(sql);
     }
-    let nodes = nodes(sql)?;
+    // `exists(arr, x -> ..)` parses as a call once spelled `array_any_match`
+    // (positions after it shift).
+    let rewritten;
+    let (sql, nodes) = match nodes(sql) {
+        Some(nodes) => (sql, nodes),
+        None => {
+            rewritten = crate::exists_lambda_rewrite::rewrite_exists_lambda(sql)?;
+            (rewritten.as_str(), nodes(&rewritten)?)
+        }
+    };
     [
         comparison_error,
         ordering_error,
@@ -100,6 +109,9 @@ pub fn spark_sql_error(message: &str, sql: &str) -> Option<String> {
         date_part_error,
         nullif_error,
         time_type_error,
+        try_arithmetic_error,
+        string_concat_error,
+        lambda_input_error,
         coercion_input_error,
         raw_logical_error,
         raw_sign_error,
@@ -1009,6 +1021,25 @@ fn cast_error(message: &str, sql: &str, nodes: &Nodes) -> Option<String> {
             .replace("INTEGER", "INT")
     };
     let wanted = squash(&type_sql(&target));
+    // `int(arr)`: Spark names the operand.
+    let mut calls = nodes.exprs.iter().filter_map(|expr| match expr {
+        Expr::Function(function) if CAST_FUNCTIONS.contains(&function_name(function).as_str()) => {
+            match arguments(function)?.as_slice() {
+                [arg] => Some((expr, *arg)),
+                _ => None,
+            }
+        }
+        _ => None,
+    });
+    if let (Some((expr, arg)), None) = (calls.next(), calls.next()) {
+        return Some(format!(
+            "[DATATYPE_MISMATCH.CAST_WITHOUT_SUGGESTION] Cannot resolve \"{}\" due to data type mismatch: cannot cast \"{}\" to \"{}\". SQLSTATE: 42K09{};",
+            spark_name(arg)?,
+            type_sql(&source),
+            type_sql(&target),
+            place(sql, start(sql, expr)?)
+        ));
+    }
     let casts: Vec<(&Expr, &Expr, bool)> = nodes
         .exprs
         .iter()
@@ -1226,7 +1257,7 @@ fn not_error(message: &str, sql: &str, nodes: &Nodes) -> Option<String> {
         message,
         "Unary operator 'NOT' requires a boolean expression, got ",
     )?;
-    let data_type = arrow_type(data_type.lines().next()?)?;
+    let data_type = arrow_type(data_type.lines().next()?.split(". No function").next()?)?;
     if is_text(&data_type) {
         return None;
     }
@@ -1862,6 +1893,133 @@ fn date_part_error(message: &str, sql: &str, nodes: &Nodes) -> Option<String> {
     ))
 }
 
+/// Spark's text of a higher-order function's argument: a lambda is
+/// `lambdafunction(body, params)`.
+fn lambda_arg_text(arg: &Expr) -> Option<String> {
+    match arg {
+        Expr::Lambda(lambda) => {
+            let params: Vec<String> = lambda.params.iter().map(|p| p.name.value.clone()).collect();
+            Some(format!("lambdafunction({}, {})", spark_name(&lambda.body)?, params.join(", ")))
+        }
+        other => spark_name(other),
+    }
+}
+
+/// `transform(i, x -> x)`: Spark's UNEXPECTED_INPUT_TYPE of a higher-order
+/// function's ARRAY or MAP argument.
+fn lambda_input_error(message: &str, sql: &str, nodes: &Nodes) -> Option<String> {
+    let message = message.split("Error during planning: ").last()?;
+    let (head, received) = message.lines().next()?.split_once(", received ")?;
+    let (received, index) = match received.rsplit_once(" as argument ") {
+        Some((received, index)) => (received, index.trim().parse::<usize>().ok()?),
+        None => (received, 0),
+    };
+    let data_type = arrow_type(received)?;
+    let function = head.split_whitespace().next()?;
+    // filter/exists share transform's check.
+    let (names, required): (&[&str], &str) = match function {
+        "transform" | "forall" => {
+            (&["transform", "filter", "exists", "array_any_match", "forall"], "ARRAY")
+        }
+        "aggregate" => (&["aggregate", "reduce"], "ARRAY"),
+        "array_sort" => (&["array_sort"], "ARRAY"),
+        "zip_with" => (&["zip_with"], "ARRAY"),
+        "transform_keys" => (&["transform_keys"], "MAP"),
+        "transform_values" => (&["transform_values"], "MAP"),
+        "map_filter" => (&["map_filter"], "MAP"),
+        _ => return None,
+    };
+    let mut calls = nodes.exprs.iter().filter(|expr| {
+        matches!(expr, Expr::Function(f) if names.iter().any(|n| function_name(f).eq_ignore_ascii_case(n)))
+    });
+    let (Some(expr @ Expr::Function(call)), None) = (calls.next(), calls.next()) else {
+        return None;
+    };
+    // `exists_lambda_rewrite` spells `exists` as `array_any_match`.
+    let name = function_name(call).to_ascii_lowercase().replace("array_any_match", "exists");
+    let args = arguments(call)?;
+    let mut texts = args.iter().map(|arg| lambda_arg_text(arg)).collect::<Option<Vec<_>>>()?;
+    // Spark's default arguments: the identity finish and the ascending order.
+    match (name.as_str(), texts.len()) {
+        ("aggregate" | "reduce", 3) => texts.push("lambdafunction(id, id)".into()),
+        ("array_sort", 1) => texts.push(
+            "lambdafunction((IF(((left IS NULL) AND (right IS NULL)), 0, (IF((left IS NULL), 1, (IF((right IS NULL), -1, (IF((left < right), -1, (IF((left > right), 1, 0)))))))))), left, right)".into(),
+        ),
+        _ => {}
+    }
+    Some(format!(
+        "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"{name}({})\" due to data type mismatch: The {} parameter requires the \"{required}\" type, however \"{}\" has the type \"{}\". SQLSTATE: 42K09{};",
+        texts.join(", "),
+        ordinal(index),
+        texts.get(index)?,
+        type_sql(&data_type),
+        place(sql, start(sql, expr)?)
+    ))
+}
+
+/// `ms || 'x'`: Spark's `concat` refuses a MAP or STRUCT.
+fn string_concat_error(message: &str, sql: &str, nodes: &Nodes) -> Option<String> {
+    let rest = after(message, "Cannot infer common string type for string concat operation ")?;
+    let (left, right) = rest.lines().next()?.rsplit_once(" || ")?;
+    let types = [arrow_type(left)?, arrow_type(right)?];
+    let index = types
+        .iter()
+        .position(|t| matches!(t, DataType::Map(..) | DataType::Struct(_)))?;
+    let mut ops = nodes.exprs.iter().filter(|expr| {
+        matches!(expr, Expr::BinaryOp { op: sqlparser::ast::BinaryOperator::StringConcat, .. })
+    });
+    let (Some(expr @ Expr::BinaryOp { left, right, .. }), None) = (ops.next(), ops.next()) else {
+        return None;
+    };
+    let args = [spark_name(left)?, spark_name(right)?];
+    Some(format!(
+        "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"concat({}, {})\" due to data type mismatch: The {} parameter requires the (\"STRING\" or \"BINARY\" or \"ARRAY\") type, however \"{}\" has the type \"{}\". SQLSTATE: 42K09{};",
+        args[0],
+        args[1],
+        ordinal(index),
+        args[index],
+        type_sql(&types[index]),
+        place(sql, start(sql, expr)?)
+    ))
+}
+
+/// `try_add(ts, 1)`: Spark's refusal of the operator underneath (`(ts + 1)`).
+fn try_arithmetic_error(message: &str, sql: &str, nodes: &Nodes) -> Option<String> {
+    let (function, rest) = message
+        .split_once("Error during planning: ")
+        .map_or(message, |(_, rest)| rest)
+        .split_once(" does not support argument types ")?;
+    let symbol = match function {
+        "try_add" => "+",
+        "try_subtract" => "-",
+        "try_multiply" => "*",
+        "try_divide" => "/",
+        "try_mod" => "%",
+        _ => return None,
+    };
+    let (left, right) = rest.split(" in the current native implementation").next()?.split_once(" and ")?;
+    let (left, right) = (arrow_type(left)?, arrow_type(right)?);
+    let mut calls = nodes
+        .exprs
+        .iter()
+        .filter(|expr| matches!(expr, Expr::Function(f) if function_name(f) == function));
+    let (Some(expr @ Expr::Function(call)), None) = (calls.next(), calls.next()) else {
+        return None;
+    };
+    let args = arguments(call)?;
+    let [a, b] = args.as_slice() else {
+        return None;
+    };
+    Some(format!(
+        "[DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES] Cannot resolve \"({} {symbol} {})\" due to data type mismatch: the left and right operands of the binary operator have incompatible types (\"{}\" and \"{}\"). SQLSTATE: 42K09{};",
+        spark_name(a)?,
+        spark_name(b)?,
+        type_sql(&left),
+        type_sql(&right),
+        place(sql, start(sql, expr)?)
+    ))
+}
+
 /// `median(dt)`: Spark's TIME cast refusal, without the planner's tail.
 fn time_type_error(message: &str, _sql: &str, _nodes: &Nodes) -> Option<String> {
     message
@@ -1955,7 +2113,7 @@ fn function_input_error(message: &str, sql: &str, nodes: &Nodes) -> Option<Strin
         return None;
     }
     let word = between(message, "mismatch: The ", " parameter")?;
-    let index = (0..8).find(|i| ordinal(*i) == word)?;
+    let index = (0..8).find(|i| ordinal(*i) == word.trim_end_matches("..."))?;
     let input = between(message, "however \"", "\" has the type")?;
     // Names of one function (the error may carry either).
     const ALIASES: &[&[&str]] = &[
@@ -1967,6 +2125,7 @@ fn function_input_error(message: &str, sql: &str, nodes: &Nodes) -> Option<Strin
         &["stddev", "stddev_samp", "std"],
         &["variance", "var_samp"],
         &["every", "bool_and"],
+        &["length", "char_length", "character_length", "len"],
         &["any", "some", "bool_or"],
     ];
     let group = ALIASES

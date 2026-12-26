@@ -198,6 +198,8 @@ fn local_to_scalar(
 pub(crate) struct TimestampAddFunction {
     signature: Signature,
     aliases: Vec<String>,
+    /// The session time zone: a DATE or STRING is Spark's TIMESTAMP in it.
+    time_zone: Option<Arc<str>>,
 }
 
 impl TimestampAddFunction {
@@ -205,6 +207,7 @@ impl TimestampAddFunction {
         Self {
             signature: Signature::user_defined(Volatility::Immutable),
             aliases: vec!["timestamp_add".to_string()],
+            time_zone: None,
         }
     }
 }
@@ -222,6 +225,16 @@ impl ScalarUDFImpl for TimestampAddFunction {
         &self.signature
     }
 
+    fn with_updated_config(
+        &self,
+        config: &datafusion::config::ConfigOptions,
+    ) -> Option<datafusion::logical_expr::ScalarUDF> {
+        Some(datafusion::logical_expr::ScalarUDF::new_from_impl(Self {
+            time_zone: config.execution.time_zone.as_ref().map(|zone| Arc::from(zone.as_str())),
+            ..Self::new()
+        }))
+    }
+
     fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
         if arg_types.len() != 3 {
             return Err(DataFusionError::Plan(
@@ -231,7 +244,7 @@ impl ScalarUDFImpl for TimestampAddFunction {
         // Spark casts a STRING to TIMESTAMP.
         let value = match &arg_types[2] {
             DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {
-                DataType::Timestamp(TimeUnit::Microsecond, None)
+                DataType::Timestamp(TimeUnit::Microsecond, self.time_zone.clone())
             }
             other => other.clone(),
         };
@@ -246,7 +259,9 @@ impl ScalarUDFImpl for TimestampAddFunction {
         }
         Ok(match &arg_types[2] {
             DataType::Timestamp(unit, tz) => DataType::Timestamp(unit.clone(), tz.clone()),
-            DataType::Date32 | DataType::Date64 => DataType::Timestamp(TimeUnit::Microsecond, None),
+            DataType::Date32 | DataType::Date64 => {
+                DataType::Timestamp(TimeUnit::Microsecond, self.time_zone.clone())
+            }
             other => {
                 return Err(DataFusionError::Plan(format!(
                     "timestampadd expects a timestamp or date, got {other}"
@@ -307,6 +322,11 @@ impl ScalarUDFImpl for TimestampAddFunction {
                 output.push(ScalarValue::try_from(&output_type)?);
                 continue;
             };
+            // A DATE's midnight is in the session zone.
+            let timezone = timezone.or_else(|| match &output_type {
+                DataType::Timestamp(_, Some(zone)) => Some(zone.to_string()),
+                _ => None,
+            });
             let shifted = add_unit(local, unit, quantity)?;
             output.push(local_to_scalar(shifted, &timezone, &output_type)?);
         }
