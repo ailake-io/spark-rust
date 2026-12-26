@@ -43,7 +43,16 @@ public final class ImageDecodeProvider implements OperationProvider {
      * Whether ImageIO's header says the decoded pixels fit a Java array
      * (4 bytes a pixel): larger images are invalid rows, never decoded.
      */
-    private static boolean jpegCompressedContainer(javax.imageio.ImageReader reader) throws java.io.IOException {
+    /** TIFF and BMP compressions that hold no separate image stream. */
+    private static final java.util.Set<String> PLAIN_COMPRESSIONS = java.util.Set.of(
+            "None", "CCITT RLE", "CCITT T.4", "CCITT T.6", "LZW", "ZLib", "PackBits", "Deflate",
+            "BI_RGB", "BI_RLE8", "BI_RLE4", "BI_BITFIELDS");
+
+    /**
+     * Whether a TIFF or BMP image's compression may embed another codec's
+     * stream (JPEG, PNG, or anything unrecognised): fails closed.
+     */
+    private static boolean embeddedCodec(javax.imageio.ImageReader reader) throws java.io.IOException {
         String format = reader.getFormatName().toLowerCase(java.util.Locale.ROOT);
         if (!format.startsWith("tif") && !format.equals("bmp")) {
             return false;
@@ -52,6 +61,7 @@ public final class ImageDecodeProvider implements OperationProvider {
         if (meta == null || !meta.isStandardMetadataFormatSupported()) {
             return true;
         }
+        String name = null;
         org.w3c.dom.Node node = meta.getAsTree(javax.imageio.metadata.IIOMetadataFormatImpl.standardMetadataFormatName)
                 .getFirstChild();
         for (; node != null; node = node.getNextSibling()) {
@@ -60,13 +70,12 @@ public final class ImageDecodeProvider implements OperationProvider {
             }
             for (org.w3c.dom.Node child = node.getFirstChild(); child != null; child = child.getNextSibling()) {
                 org.w3c.dom.Node value = child.getAttributes() == null ? null : child.getAttributes().getNamedItem("value");
-                if ("CompressionTypeName".equals(child.getNodeName()) && value != null
-                        && value.getNodeValue().toUpperCase(java.util.Locale.ROOT).contains("JPEG")) {
-                    return true;
+                if ("CompressionTypeName".equals(child.getNodeName()) && value != null) {
+                    name = value.getNodeValue();
                 }
             }
         }
-        return false;
+        return name == null || !PLAIN_COMPRESSIONS.contains(name);
     }
 
     private static boolean withinBudget(byte[] encoded) {
@@ -89,11 +98,11 @@ public final class ImageDecodeProvider implements OperationProvider {
             javax.imageio.ImageReader reader = readers.next();
             try {
                 reader.setInput(stream, true, true);
-                // JPEG streams inside TIFF strips/tiles or BMP (BI_JPEG) can
-                // alias data and declare frames other than the container's,
-                // so neither the scan cap nor this budget would bound them:
+                // JPEG/PNG streams inside TIFF strips/tiles or BMP can alias
+                // data and declare frames other than the container's, so
+                // neither the scan cap nor this budget would bound them:
                 // refused (an invalid row) instead of decoded.
-                if (jpegCompressedContainer(reader)) {
+                if (embeddedCodec(reader)) {
                     return false;
                 }
                 // ImageIO's raster plus Spark's BGR copy: about 8 bytes a pixel,
