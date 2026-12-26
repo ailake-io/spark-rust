@@ -4207,8 +4207,18 @@ impl ConnectSession {
     /// their class and (display name, other names): temporary ones, then
     /// those of the current database.
     fn jvm_functions_in(&self, query: &str) -> Vec<(String, String, Vec<String>)> {
-        let lower = query.to_ascii_lowercase();
-        let called = |name: &str| lower.contains(name);
+        // A restricted session never runs user JVM code.
+        if self.restricted {
+            return Vec::new();
+        }
+        let calls = engine_sql::called_functions(query);
+        if calls.is_empty() {
+            return Vec::new();
+        }
+        // Built-ins resolve first (system.builtin is ahead on the search path).
+        let called = |name: &str| {
+            spark_functions::builtin(name).is_none() && calls.iter().any(|c| c == name || c.ends_with(&format!(".{name}")))
+        };
         let mut out = Vec::new();
         if let Ok(temporary) = self.temp_functions.lock() {
             for (name, class_name) in temporary.iter() {
@@ -4223,11 +4233,6 @@ impl ConnectSession {
                 let Some(function) = catalog.function(&database, &name) else { continue };
                 if !called(&name) || sql_functions::is_sql_function(&function.class_name) {
                     continue;
-                }
-                for (kind, path) in &function.resources {
-                    if kind == "jar" {
-                        let _ = jvm_plugin::stage_jar(path);
-                    }
                 }
                 let shadowed = out.iter().any(|(_, shown, _)| *shown == name);
                 let mut aliases = vec![format!("{database}.{name}")];
@@ -4254,6 +4259,12 @@ impl ConnectSession {
             .flat_map(|(_, shown, aliases)| aliases.iter().map(move |a| (a.clone(), shown.clone())))
             .collect();
         for (class_name, shown, aliases) in functions {
+            // Never replace an engine function: only free names or our own.
+            let free = |n: &str| self.sql.aggregate_udf(n).is_none_or(|f| jvm_plugin::is_jvm_aggregate(&f));
+            if !free(&shown) {
+                continue;
+            }
+            let aliases: Vec<String> = aliases.into_iter().filter(|a| free(a)).collect();
             let Ok(jvm_plugin::FunctionClass::Udaf(result)) = jvm_plugin::function_class(&endpoint, &class_name).await
             else {
                 continue;
@@ -4269,6 +4280,14 @@ impl ConnectSession {
             return None;
         }
         engine_sql::name_display_calls(query, &names, self.sql.session_time_zone().as_deref())
+    }
+
+    /// Removes a JVM aggregate function registered as `name`; an engine
+    /// function of that name stays.
+    fn deregister_jvm_aggregate(&self, name: &str) {
+        if self.sql.aggregate_udf(name).is_some_and(|f| jvm_plugin::is_jvm_aggregate(&f)) {
+            self.sql.deregister_aggregate_udf(name);
+        }
     }
 
     /// Spark's NO_HANDLER_FOR_UDAF for a called function whose class is
@@ -7434,7 +7453,7 @@ impl ConnectSession {
                         name.to_ascii_lowercase()
                     )));
                 }
-                self.sql.deregister_aggregate_udf(&name.to_ascii_lowercase());
+                self.deregister_jvm_aggregate(&name.to_ascii_lowercase());
                 empty()
             }
             FunctionStatement::Drop {
@@ -7468,8 +7487,7 @@ impl ConnectSession {
                 self.update_catalog(|catalog| catalog.remove_function(&database, &name).map(|_| ()))?;
                 // ponytail: only this session's JVM function goes; another
                 // session that called it keeps it until it restarts.
-                self.sql
-                    .deregister_aggregate_udf(&format!("spark_catalog.{database}.{}", name.to_ascii_lowercase()));
+                self.deregister_jvm_aggregate(&format!("spark_catalog.{database}.{}", name.to_ascii_lowercase()));
                 empty()
             }
             FunctionStatement::Show {

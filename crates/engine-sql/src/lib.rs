@@ -126,7 +126,7 @@ mod spark_unpivot;
 mod spark_generator_aliases;
 mod spark_sort_by;
 mod spark_sql_functions;
-pub use spark_sql_functions::{SqlFunction, expand_sql_functions, name_display_calls};
+pub use spark_sql_functions::{SqlFunction, called_functions, expand_sql_functions, name_display_calls};
 pub use spark_collation::{
     canonical as canonical_collation, invalid_name as invalid_collation_name, mark_nested_collations,
     unmark_nested_collations,
@@ -20890,6 +20890,11 @@ impl NativeSession {
     /// Removes an aggregate function (and its aliases) registered by name.
     pub fn deregister_aggregate_udf(&self, name: &str) {
         self.context.deregister_udaf(name);
+    }
+
+    /// The aggregate function registered under `name` (or an alias).
+    pub fn aggregate_udf(&self, name: &str) -> Option<Arc<datafusion::logical_expr::AggregateUDF>> {
+        self.context.state().aggregate_functions().get(name).cloned()
     }
 
     /// Spark's `range`, generated lazily per partition while scanning.

@@ -173,6 +173,22 @@ fn function_args(args: &FunctionArguments) -> &[FunctionArg] {
     }
 }
 
+/// The functions `sql` calls, lowercase as written (`f`, `db.f`), without quotes.
+pub fn called_functions(sql: &str) -> Vec<String> {
+    let Some(statements) = crate::spark_names::parse_spark_sql(sql) else {
+        return Vec::new();
+    };
+    let mut names = Vec::new();
+    let _ = sqlparser::ast::visit_expressions(&statements, |expr| {
+        if let Expr::Function(call) = expr {
+            let name = call.name.0.iter().map(|p| p.to_string().replace('`', "")).collect::<Vec<_>>().join(".");
+            names.push(name.to_ascii_lowercase());
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    names
+}
+
 /// `sql` with each unaliased select item that calls one of `names`
 /// (lowercase name as called, display name) named as Spark shows it, the
 /// call written with its display name (`spark_catalog.default.f(id)`);

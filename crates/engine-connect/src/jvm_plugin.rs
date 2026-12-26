@@ -76,10 +76,13 @@ fn start_bridge(endpoint: &str) -> Result<bool, String> {
         .trim_end_matches('/');
     let child = std::process::Command::new(&script)
         .env("SPARK_RUST_PLUGIN_PORT", port)
-        // JARs uploaded with spark.addArtifacts / ADD JAR.
+        // JARs uploaded with spark.addArtifacts / ADD JAR, from the checked
+        // private artifact directory.
         .env(
             "SPARK_RUST_PLUGIN_JAR_DIR",
-            crate::server::artifact_dir().join("jars"),
+            crate::server::private_artifact_root()
+                .map_err(|e| e.message().to_owned())?
+                .join("jars"),
         )
         .stdin(std::process::Stdio::null())
         .spawn()
@@ -133,14 +136,29 @@ pub async fn function_class(endpoint: &str, class_name: &str) -> Result<Function
 pub fn stage_jar(path: &str) -> Result<(), String> {
     let local = path.strip_prefix("file:").unwrap_or(path);
     let source = std::path::Path::new(local);
-    let name = source.file_name().ok_or_else(|| format!("not a jar path: {path}"))?;
-    let dir = crate::server::artifact_dir().join("jars");
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let target = dir.join(name);
+    let name = source
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| format!("not a jar path: {path}"))?;
+    // Same gate as uploaded artifacts: a private directory, no symlinks.
+    let target = crate::server::artifact_path(&format!("jars/{name}")).map_err(|e| e.message().to_owned())?;
     if target.exists() && std::fs::canonicalize(source).ok() == std::fs::canonicalize(&target).ok() {
         return Ok(());
     }
-    std::fs::copy(source, &target).map(|_| ()).map_err(|e| format!("cannot stage {path}: {e}"))
+    // Copy beside it, then rename: the bridge never sees a partial jar.
+    let partial = crate::server::artifact_path(&format!("jars/.{name}.{}.partial", std::process::id()))
+        .map_err(|e| e.message().to_owned())?;
+    std::fs::copy(source, &partial).map_err(|e| format!("cannot stage {path}: {e}"))?;
+    std::fs::rename(&partial, &target).map_err(|e| {
+        let _ = std::fs::remove_file(&partial);
+        format!("cannot stage {path}: {e}")
+    })
+}
+
+/// Whether `udf` is a JVM aggregate function this module registered.
+pub fn is_jvm_aggregate(udf: &datafusion::logical_expr::AggregateUDF) -> bool {
+    let inner: &dyn std::any::Any = udf.inner().as_ref();
+    inner.downcast_ref::<JvmAggregateUdfFunction>().is_some()
 }
 
 /// Describe handshake: fails unless the bridge answers protocol major 1.

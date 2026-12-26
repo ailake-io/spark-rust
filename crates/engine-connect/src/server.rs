@@ -101,7 +101,7 @@ fn current_uid() -> u32 {
 
 /// The artifact root, created private (0700). Refuses a root owned by
 /// another user or writable by others: anything in `jars/` runs in the JVM.
-fn private_artifact_root() -> Result<std::path::PathBuf, Status> {
+pub(crate) fn private_artifact_root() -> Result<std::path::PathBuf, Status> {
     let root = artifact_dir();
     #[cfg(unix)]
     {
@@ -131,7 +131,7 @@ fn private_artifact_root() -> Result<std::path::PathBuf, Status> {
 
 /// Path for artifact `name` (`jars/x.jar`, `pyfiles/y.py`, ...); names with
 /// absolute paths or `..` are refused so uploads stay inside the directory.
-fn artifact_path(name: &str) -> Result<std::path::PathBuf, Status> {
+pub(crate) fn artifact_path(name: &str) -> Result<std::path::PathBuf, Status> {
     use std::path::Component;
     let relative = std::path::Path::new(name);
     if name.is_empty()
