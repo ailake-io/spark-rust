@@ -439,6 +439,9 @@ pub struct ConnectSession {
     catalog: catalog::SharedCatalog,
     /// Versão do catálogo já registrada e nomes registrados por ele nesta sessão.
     catalog_registered: Arc<std::sync::Mutex<(u64, std::collections::HashSet<String>)>>,
+    /// Configs set in this session (`SET k=v`, `spark.conf.set`): listed by
+    /// `SET` and `conf.getAll` after the application's own, as Spark does.
+    user_configs: Arc<RwLock<std::collections::BTreeMap<String, String>>>,
     /// Banco atual (`USE`); nomes sem qualificação resolvem nele.
     current_database: Arc<std::sync::Mutex<String>>,
     /// Views temporárias locais, que têm precedência sobre tabelas do catálogo.
@@ -865,6 +868,7 @@ impl ConnectSession {
             checkpoint_directory: Arc::new(RwLock::new(configured_checkpoint_directory())),
             catalog: catalog::shared_catalog(),
             catalog_registered: Arc::default(),
+            user_configs: Arc::default(),
             current_database: Arc::new(std::sync::Mutex::new(catalog::DEFAULT_DATABASE.to_owned())),
             temp_views: Arc::default(),
             temp_view_details: Arc::default(),
@@ -895,6 +899,7 @@ impl ConnectSession {
             checkpoint_directory: Arc::new(RwLock::new(configured_checkpoint_directory())),
             catalog: catalog::shared_catalog(),
             catalog_registered: Arc::default(),
+            user_configs: Arc::default(),
             current_database: Arc::new(std::sync::Mutex::new(catalog::DEFAULT_DATABASE.to_owned())),
             temp_views: Arc::default(),
             temp_view_details: Arc::default(),
@@ -993,6 +998,9 @@ impl ConnectSession {
     /// database into `target` (a fresh session of the same owner).
     pub async fn copy_session_state_to(&self, target: &ConnectSession) -> Result<(), ConnectError> {
         let poisoned = || ConnectError::UnsupportedPlan("session state lock is poisoned".into());
+        if let (Ok(from), Ok(mut to)) = (self.user_configs.read(), target.user_configs.write()) {
+            to.extend(from.iter().map(|(k, v)| (k.clone(), v.clone())));
+        }
         let views: Vec<String> = self
             .temp_views
             .lock()
@@ -4408,18 +4416,7 @@ impl ConnectSession {
             let mut rows: Vec<(String, String)> = Vec::new();
             match statement {
                 SetSql::Verbose => return self.set_verbose(),
-                SetSql::List => {
-                    for key in [
-                        "spark.sql.ansi.enabled",
-                        "spark.sql.caseSensitive",
-                        "spark.sql.session.timeZone",
-                        "spark.sql.shuffle.partitions",
-                    ] {
-                        if let Some(value) = self.sql.get_spark_config(key) {
-                            rows.push((key.to_owned(), value));
-                        }
-                    }
-                }
+                SetSql::List => rows = self.listed_configs(),
                 SetSql::Get(key) => {
                     let value = self
                         .sql
@@ -4434,11 +4431,21 @@ impl ConnectSession {
                             return Err(ConnectError::Sql(error));
                         }
                     }
+                    self.record_config(&key, Some(&value));
                     rows.push((key, value));
                 }
                 SetSql::Reset(keys) => {
                     let fresh = ConnectSession::new();
+                    let keys = if keys.is_empty() {
+                        // RESET: every config set in the session.
+                        let set: Vec<String> =
+                            self.user_configs.read().map(|c| c.keys().cloned().collect()).unwrap_or_default();
+                        set
+                    } else {
+                        keys
+                    };
                     for key in keys {
+                        self.record_config(&key, None);
                         if let Some(value) = fresh.sql_session().get_spark_config(&key) {
                             self.sql.set_spark_config(&key, &value)?;
                         }
@@ -6284,6 +6291,77 @@ impl ConnectSession {
     /// Registra as tabelas do catálogo compartilhado nesta sessão quando ele muda.
     /// `SET -v`: Spark 4.3.0's public SQL configs (key, current value,
     /// meaning, version), from its own listing.
+    /// Records a config set by the user (listed by `SET` / `conf.getAll`).
+    pub fn record_config(&self, key: &str, value: Option<&str>) {
+        if let Ok(mut configs) = self.user_configs.write() {
+            match value {
+                Some(value) => configs.insert(key.to_owned(), value.to_owned()),
+                None => configs.remove(key),
+            };
+        }
+    }
+
+    pub fn is_config_set(&self, key: &str) -> bool {
+        self.user_configs.read().is_ok_and(|c| c.contains_key(key))
+    }
+
+    /// What Spark's `SET` and `conf.getAll` list: the application's configs
+    /// (the SparkConf of a `local[*]` Connect server) and those set in the
+    /// session, by key. JVM entries show the launcher's values (Java options
+    /// of `spark-class`; `spark.driver.port` is the server's port).
+    pub fn listed_configs(&self) -> Vec<(String, String)> {
+        static START: std::sync::OnceLock<u128> = std::sync::OnceLock::new();
+        let start = *START.get_or_init(|| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis())
+        });
+        let warehouse = self
+            .catalog
+            .lock()
+            .ok()
+            .map(|catalog| format!("file:{}", catalog.database_location("default").display()))
+            .unwrap_or_default();
+        let port = std::env::var("SPARK_RUST_CONNECT_ADDR")
+            .ok()
+            .and_then(|addr| addr.rsplit_once(':').map(|(_, port)| port.to_owned()))
+            .unwrap_or_else(|| "15002".to_owned());
+        let host = std::fs::read_to_string("/proc/sys/kernel/hostname")
+            .map(|h| h.trim().to_owned())
+            .ok()
+            .filter(|h| !h.is_empty())
+            .unwrap_or_else(|| "localhost".to_owned());
+        // Spark 4.3's JavaModuleOptions, as the launcher sets them.
+        const JAVA_OPTIONS: &str = "-Djava.net.preferIPv6Addresses=false -XX:+IgnoreUnrecognizedVMOptions --add-modules=jdk.incubator.vector --add-opens=java.base/java.lang=ALL-UNNAMED --add-opens=java.base/java.lang.invoke=ALL-UNNAMED --add-opens=java.base/java.lang.reflect=ALL-UNNAMED --add-opens=java.base/java.io=ALL-UNNAMED --add-opens=java.base/java.net=ALL-UNNAMED --add-opens=java.base/java.nio=ALL-UNNAMED --add-opens=java.base/java.util=ALL-UNNAMED --add-opens=java.base/java.util.concurrent=ALL-UNNAMED --add-opens=java.base/java.util.concurrent.atomic=ALL-UNNAMED --add-opens=java.base/jdk.internal.ref=ALL-UNNAMED --add-opens=java.base/sun.nio.ch=ALL-UNNAMED --add-opens=java.base/sun.nio.cs=ALL-UNNAMED --add-opens=java.base/sun.security.action=ALL-UNNAMED --add-opens=java.base/sun.util.calendar=ALL-UNNAMED --add-opens=java.security.jgss/sun.security.krb5=ALL-UNNAMED -Dio.netty.tryReflectionSetAccessible=true -Dio.netty.allocator.type=pooled -Dio.netty.handler.ssl.defaultEndpointVerificationAlgorithm=NONE --sun-misc-unsafe-memory-access=allow --enable-native-access=ALL-UNNAMED";
+        let mut configs: std::collections::BTreeMap<String, String> = [
+            ("spark.app.id", format!("local-{start}")),
+            ("spark.app.name", "Spark Connect server".to_owned()),
+            ("spark.app.startTime", start.to_string()),
+            ("spark.app.submitTime", start.to_string()),
+            ("spark.connect.grpc.binding.port", port.clone()),
+            ("spark.driver.extraJavaOptions", JAVA_OPTIONS.to_owned()),
+            ("spark.driver.host", host),
+            ("spark.driver.memory", "1g".to_owned()),
+            ("spark.driver.port", port.clone()),
+            ("spark.executor.extraJavaOptions", JAVA_OPTIONS.to_owned()),
+            ("spark.executor.id", "driver".to_owned()),
+            ("spark.jars", String::new()),
+            ("spark.master", "local[*]".to_owned()),
+            ("spark.sql.artifact.isolation.alwaysApplyClassloader", "true".to_owned()),
+            ("spark.sql.artifact.isolation.enabled", "true".to_owned()),
+            ("spark.sql.warehouse.dir", warehouse),
+            ("spark.submit.deployMode", "client".to_owned()),
+            ("spark.submit.pyFiles", String::new()),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v))
+        .collect();
+        if let Ok(user) = self.user_configs.read() {
+            configs.extend(user.iter().map(|(k, v)| (k.clone(), v.clone())));
+        }
+        configs.into_iter().collect()
+    }
+
     fn set_verbose(&self) -> Result<NativeQuery, ConnectError> {
         use datafusion::arrow::array::StringArray;
         use datafusion::arrow::datatypes::{DataType, Field, Schema};

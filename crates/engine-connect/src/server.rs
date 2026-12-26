@@ -2233,6 +2233,7 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
                         // Spark keeps any key; only SQL configs change engine behaviour,
                         // so an unknown one still fails instead of being ignored.
                         if !pair.key.starts_with("spark.sql.") {
+                            session.connect.record_config(&pair.key, Some(&value));
                             session
                                 .configs
                                 .write()
@@ -2246,6 +2247,7 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
                         }
                         return Err(Status::invalid_argument(error.to_string()));
                     }
+                    session.connect.record_config(&pair.key, Some(&value));
                     session
                         .configs
                         .write()
@@ -2263,7 +2265,7 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
                         .connect
                         .checkpoint_config_value(&key)
                         .map_err(connect_status)?
-                        .or_else(|| configs.get(&key).cloned())
+                        .or_else(|| configs.get(&key).filter(|_| session.connect.is_config_set(&key)).cloned())
                         .or_else(|| session.connect.sql_session().get_spark_config(&key))
                         .or_else(|| match key.as_str() {
                             // Spark Connect defaults; PySpark compresses plans above the threshold.
@@ -2299,7 +2301,7 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
                         .connect
                         .checkpoint_config_value(&pair.key)
                         .map_err(connect_status)?
-                        .or_else(|| configs.get(&pair.key).cloned())
+                        .or_else(|| configs.get(&pair.key).filter(|_| session.connect.is_config_set(&pair.key)).cloned())
                         .or_else(|| session.connect.sql_session().get_spark_config(&pair.key))
                         .or_else(|| pair.value.clone())
                         .unwrap_or_default();
@@ -2319,17 +2321,15 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
                         .connect
                         .checkpoint_config_value(&key)
                         .map_err(connect_status)?
-                        .or_else(|| configs.get(&key).cloned())
+                        .or_else(|| configs.get(&key).filter(|_| session.connect.is_config_set(&key)).cloned())
                         .or_else(|| session.connect.sql_session().get_spark_config(&key))
                         .or_else(|| spark_display_config_default(&key));
                     pairs.push(proto::KeyValue { value, key });
                 }
             }
             proto::config_request::operation::OpType::GetAll(get) => {
-                let configs = session
-                    .configs
-                    .read()
-                    .map_err(|_| Status::internal("config lock is poisoned"))?;
+                // Spark lists the application's configs and those set.
+                let configs = session.connect.listed_configs();
                 pairs.extend(
                     configs
                         .iter()
@@ -2346,6 +2346,7 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
             }
             proto::config_request::operation::OpType::Unset(unset) => {
                 for key in unset.keys {
+                    session.connect.record_config(&key, None);
                     let Some(default_value) = default_spark_config_value(&key) else {
                         // A key with no engine setting returns to unset.
                         session

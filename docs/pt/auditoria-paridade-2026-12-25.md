@@ -37,7 +37,7 @@ Ainda abertos:
 
 | Caso | spark-rust hoje |
 | --- | --- |
-| `SET` sem argumento e `conf.getAll` | o Spark lista as confs da JVM (`spark.app.id`, `spark.driver.*`, ...) e as definidas; nós listamos 4 chaves do motor. Depende do ambiente. |
+| `SET` sem argumento e `conf.getAll` | corrigido: as confs da aplicação (`spark.app.*`, `spark.master`, `spark.sql.warehouse.dir`, `spark.connect.grpc.binding.port`, ...) e as definidas na sessão, por chave; valores de ambiente (id, horários, host) são os nossos. Sem as só-JVM (`spark.driver.port`, `extraJavaOptions`). |
 
 ## SQL: o Spark recusa e o spark-rust aceita, ou classe de erro diferente
 
