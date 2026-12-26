@@ -153,12 +153,10 @@ fn start_bridge(endpoint: &str) -> Result<bool, String> {
         .env("SPARK_RUST_PLUGIN_PORT", port)
         .env("SPARK_RUST_PLUGIN_TOKEN", bridge_token())
         .env("SPARK_RUST_PLUGIN_PARENT_PID", std::process::id().to_string())
-        // Classes uploaded with addArtifact (Scala REPL lambdas).
+        // Per-session class files live under <artifacts>/sessions/<id>/classes.
         .env(
-            "SPARK_RUST_PLUGIN_CLASS_DIR",
-            crate::server::private_artifact_root()
-                .map_err(|e| e.message().to_owned())?
-                .join("classes"),
+            "SPARK_RUST_PLUGIN_ARTIFACT_ROOT",
+            crate::server::private_artifact_root().map_err(|e| e.message().to_owned())?,
         )
         // The Spark Connect JVM client, for Scala foreachBatch functions.
         .env("SPARK_RUST_PLUGIN_CONNECT_CLIENT", connect_client_classpath())

@@ -7287,13 +7287,18 @@ const SCALA_FUNCTION: &str = "__scala__";
 /// this engine (as Spark's StreamingForeachBatchHelper / ForeachWriterTable
 /// call them with the batch).
 async fn run_scala_foreach(
-    _session: &ConnectSession,
+    session: &ConnectSession,
     operation: &str,
     payload: &[u8],
     batch_id: u64,
     batches: &[RecordBatch],
 ) -> Result<(), ConnectError> {
     use base64::Engine as _;
+    if session.is_restricted() {
+        return Err(ConnectError::UnsupportedPlan(
+            "[INSUFFICIENT_PERMISSIONS] Scala streaming functions are not available to this user".into(),
+        ));
+    }
     let url = std::env::var("SPARK_RUST_CONNECT_URL").map_err(|_| {
         ConnectError::UnsupportedPlan("SPARK_RUST_CONNECT_URL is not set; cannot run foreachBatch".into())
     })?;
@@ -7315,6 +7320,8 @@ async fn run_scala_foreach(
         "payload": base64::engine::general_purpose::STANDARD.encode(payload),
         "url": url,
         "batchId": batch_id,
+        // Only this session's uploaded classes (the bridge checks the path).
+        "classDir": session.class_artifact_dir(),
     });
     crate::jvm_plugin::invoke_bridge_aux(
         &crate::jvm_plugin::bridge_endpoint(),

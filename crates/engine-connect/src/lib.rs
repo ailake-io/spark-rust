@@ -491,6 +491,8 @@ pub struct ConnectSession {
     file_view_relations: Arc<std::sync::Mutex<HashMap<String, proto::Relation>>>,
     /// `CREATE TEMPORARY FUNCTION`: lower-case name → class name.
     temp_functions: Arc<std::sync::Mutex<std::collections::BTreeMap<String, String>>>,
+    /// The server-side id the session's uploaded class files are kept under.
+    artifact_session: Arc<std::sync::OnceLock<String>>,
     /// `DECLARE VARIABLE` values by lowercase name (`system.session`).
     session_variables: Arc<std::sync::Mutex<Vec<(String, datafusion::common::ScalarValue)>>>,
     /// Python UDTFs registered by name through Spark Connect.
@@ -886,6 +888,17 @@ impl ConnectSession {
     /// plan.
     ///
     /// [`RestrictedSessionRule`]: engine_platform::uc_catalog::RestrictedSessionRule
+    /// Records the server-side session id (set once, by the server).
+    pub(crate) fn set_artifact_session(&self, id: &str) {
+        let _ = self.artifact_session.set(id.to_owned());
+    }
+
+    /// This session's uploaded class files (`<artifacts>/sessions/<id>/classes`).
+    pub(crate) fn class_artifact_dir(&self) -> Option<std::path::PathBuf> {
+        let id = self.artifact_session.get()?;
+        Some(crate::server::artifact_dir().join("sessions").join(id).join("classes"))
+    }
+
     pub fn for_principal(principal: Option<String>, restricted: bool) -> Self {
         let sql = cluster_or_local_session(principal);
         if restricted {
@@ -913,6 +926,7 @@ impl ConnectSession {
             file_views: Arc::default(),
             file_view_relations: Arc::default(),
             temp_functions: Arc::default(),
+            artifact_session: Arc::default(),
             session_variables: Arc::default(),
             registered_udtf: Arc::default(),
             python_udf_names: Arc::default(),
@@ -944,6 +958,7 @@ impl ConnectSession {
             file_views: Arc::default(),
             file_view_relations: Arc::default(),
             temp_functions: Arc::default(),
+            artifact_session: Arc::default(),
             session_variables: Arc::default(),
             registered_udtf: Arc::default(),
             python_udf_names: Arc::default(),

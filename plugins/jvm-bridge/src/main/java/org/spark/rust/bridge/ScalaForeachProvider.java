@@ -27,8 +27,6 @@ import org.apache.spark.sql.util.ArrowUtils;
  */
 public final class ScalaForeachProvider implements OperationProvider {
     private static final ObjectMapper MAPPER = new ObjectMapper();
-    /** One Connect client session per engine URL. */
-    private static final Map<String, Object> SESSIONS = new ConcurrentHashMap<>();
 
     @Override
     public String operation() {
@@ -40,7 +38,35 @@ public final class ScalaForeachProvider implements OperationProvider {
         throw new IllegalArgumentException("scala_foreach_batch requires config in aux_payload");
     }
 
-    private static volatile ClassLoader clientLoader;
+    /** One client loader per session class directory (bounded). */
+    private static final Map<String, ClassLoader> LOADERS = java.util.Collections.synchronizedMap(
+            new java.util.LinkedHashMap<String, ClassLoader>(16, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<String, ClassLoader> eldest) {
+                    return size() > 64;
+                }
+            });
+
+    /**
+     * The session's class directory, only when it is
+     * {@code <artifact root>/sessions/<uuid>/classes} (else none).
+     */
+    private static String sessionClassDir(JsonNode config) {
+        String dir = config.path("classDir").asText(null);
+        String root = System.getenv("SPARK_RUST_PLUGIN_ARTIFACT_ROOT");
+        if (dir == null || root == null) {
+            return null;
+        }
+        java.nio.file.Path path = java.nio.file.Path.of(dir).normalize();
+        java.nio.file.Path base = java.nio.file.Path.of(root).normalize().resolve("sessions");
+        if (path.getNameCount() != base.getNameCount() + 2
+                || !path.startsWith(base)
+                || !path.getFileName().toString().equals("classes")
+                || !path.getName(base.getNameCount()).toString().matches("[0-9a-f-]{36}")) {
+            throw new IllegalArgumentException("not a session class directory: " + dir);
+        }
+        return path.toString();
+    }
 
     /**
      * The Spark Connect JVM client in a loader of its own: it ships its own
@@ -49,15 +75,13 @@ public final class ScalaForeachProvider implements OperationProvider {
      * JDK, Scala and the bridge; user classes (jars, REPL class files) are
      * resolved here too, so the user's function sees the client's Dataset.
      */
-    static ClassLoader clientLoader() throws Exception {
-        ClassLoader existing = clientLoader;
+    static ClassLoader clientLoader(String classDir) throws Exception {
+        String key = classDir == null ? "" : classDir;
+        ClassLoader existing = LOADERS.get(key);
         if (existing != null) {
             return existing;
         }
         synchronized (ScalaForeachProvider.class) {
-            if (clientLoader != null) {
-                return clientLoader;
-            }
             List<java.net.URL> urls = new java.util.ArrayList<>();
             String client = System.getenv("SPARK_RUST_PLUGIN_CONNECT_CLIENT");
             if (client == null || client.isBlank()) {
@@ -67,14 +91,13 @@ public final class ScalaForeachProvider implements OperationProvider {
             for (String entry : client.split(java.io.File.pathSeparator)) {
                 urls.add(java.nio.file.Path.of(entry).toUri().toURL());
             }
-            String classDir = System.getenv("SPARK_RUST_PLUGIN_CLASS_DIR");
-            if (classDir != null && !classDir.isBlank()) {
+            if (classDir != null) {
                 urls.add(java.nio.file.Path.of(classDir).toUri().toURL());
             }
             for (String jar : JavaScalarUdfProvider.jarDirEntries()) {
                 urls.add(java.nio.file.Path.of(jar).toUri().toURL());
             }
-            clientLoader = new java.net.URLClassLoader(urls.toArray(new java.net.URL[0]), ScalaForeachProvider.class.getClassLoader()) {
+            ClassLoader clientLoader = new java.net.URLClassLoader(urls.toArray(new java.net.URL[0]), ScalaForeachProvider.class.getClassLoader()) {
                 @Override
                 protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
                     for (String shared : new String[] {"java.", "javax.", "jdk.", "sun.", "scala.", "org.spark.rust."}) {
@@ -98,21 +121,17 @@ public final class ScalaForeachProvider implements OperationProvider {
                     }
                 }
             };
+            LOADERS.put(key, clientLoader);
             return clientLoader;
         }
     }
 
+    /** A new Connect session to the engine for one call (closed after it). */
     private static Object session(String url, ClassLoader loader) throws Exception {
-        Object existing = SESSIONS.get(url);
-        if (existing != null) {
-            return existing;
-        }
         Class<?> sessionClass = Class.forName("org.apache.spark.sql.connect.SparkSession", true, loader);
         Object builder = sessionClass.getMethod("builder").invoke(null);
         builder = builder.getClass().getMethod("remote", String.class).invoke(builder, url);
-        Object session = builder.getClass().getMethod("create").invoke(builder);
-        SESSIONS.put(url, session);
-        return session;
+        return builder.getClass().getMethod("create").invoke(builder);
     }
 
     /** A bridge-side value as the client loader's: rows become the client's Rows. */
@@ -178,10 +197,11 @@ public final class ScalaForeachProvider implements OperationProvider {
     @Override
     public byte[] invoke(String operation, byte[] arrowIpc, byte[] auxPayload) throws Exception {
         JsonNode config = MAPPER.readTree(auxPayload);
-        ClassLoader loader = clientLoader();
+        ClassLoader loader = clientLoader(sessionClassDir(config));
         Thread thread = Thread.currentThread();
         ClassLoader previous = thread.getContextClassLoader();
         thread.setContextClassLoader(loader);
+        Object session = null;
         try {
             Object packet = ScalaUdfProvider.deserializePayload(
                     loader, Base64.getDecoder().decode(config.path("payload").asText()));
@@ -192,7 +212,7 @@ public final class ScalaForeachProvider implements OperationProvider {
                     : kind.equals("org.apache.spark.sql.connect.common.UdfPacket")
                             ? packet.getClass().getMethod("function").invoke(packet)
                             : packet;
-            Object session = session(config.path("url").asText(), loader);
+            session = session(config.path("url").asText(), loader);
             Object df = dataFrame(session, arrowIpc, loader);
             long batchId = config.path("batchId").asLong();
             if (operation.startsWith("scala_foreach_writer:")) {
@@ -222,6 +242,13 @@ public final class ScalaForeachProvider implements OperationProvider {
             throw new RuntimeException("[_JVM_EXCEPTION:" + classes + "] "
                     + (cause.getMessage() == null ? cause.getClass().getName() : cause.getMessage()));
         } finally {
+            if (session != null) {
+                try {
+                    session.getClass().getMethod("close").invoke(session);
+                } catch (Exception ignored) {
+                    // the batch's result stands
+                }
+            }
             thread.setContextClassLoader(previous);
         }
     }

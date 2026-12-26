@@ -168,14 +168,21 @@ struct ArtifactUpload {
 }
 
 impl ArtifactUpload {
-    fn new(name: String) -> Result<Self, Status> {
+    /// `session` is the server-side id of the uploading session: class files
+    /// (`classes/...`, a Scala REPL's) are kept per session, so one
+    /// session's classes never load in another's functions.
+    fn new(name: String, session: &str) -> Result<Self, Status> {
         let sink = if let Some(hash) = name.strip_prefix("cache/") {
             crate::local_relation_cache::validate_hash(hash)
                 .map_err(|error| Status::invalid_argument(error.to_string()))?;
             ArtifactSink::Cache(Vec::new())
         } else {
+            let stored = match name.strip_prefix("classes/") {
+                Some(rest) => format!("sessions/{session}/classes/{rest}"),
+                None => name.clone(),
+            };
             ArtifactSink::File(
-                std::fs::File::create(artifact_path(&name)?)
+                std::fs::File::create(artifact_path(&stored)?)
                     .map_err(|error| Status::internal(error.to_string()))?,
             )
         };
@@ -415,6 +422,7 @@ impl SparkConnectServer {
         {
             configs.insert("spark.sql.session.timeZone".into(), timezone);
         }
+        connect.set_artifact_session(&server_side_session_id);
         let created = Arc::new(SessionState {
             connect,
             server_side_session_id,
@@ -2591,7 +2599,7 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
             match message.payload {
                 Some(Payload::Batch(batch)) => {
                     for artifact in batch.artifacts {
-                        let mut upload = ArtifactUpload::new(artifact.name)?;
+                        let mut upload = ArtifactUpload::new(artifact.name, &session.server_side_session_id)?;
                         if let Some(data) = artifact.data.as_ref() {
                             upload.write(data)?;
                         }
@@ -2602,7 +2610,7 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
                     if let Some(upload) = chunked.take() {
                         summaries.push(upload.finish(&session.connect)?);
                     }
-                    let mut upload = ArtifactUpload::new(begin.name)?;
+                    let mut upload = ArtifactUpload::new(begin.name, &session.server_side_session_id)?;
                     if let Some(data) = begin.initial_chunk.as_ref() {
                         upload.write(data)?;
                     }

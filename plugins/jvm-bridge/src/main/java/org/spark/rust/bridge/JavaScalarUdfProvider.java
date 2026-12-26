@@ -76,11 +76,6 @@ public final class JavaScalarUdfProvider implements OperationProvider {
                 }
             }
             entries.addAll(jars);
-            // Class files uploaded with addArtifact (Scala REPL lambdas).
-            String classDir = System.getenv("SPARK_RUST_PLUGIN_CLASS_DIR");
-            if (classDir != null && !classDir.isBlank()) {
-                entries.add(classDir.endsWith("/") ? classDir : classDir + "/");
-            }
             for (String entry : entries) {
                 try {
                     urls.add(Path.of(entry).toUri().toURL());
