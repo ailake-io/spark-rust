@@ -665,7 +665,22 @@ impl ConnectSession {
                     let absolute = std::fs::canonicalize(&local)
                         .map(|p| p.to_string_lossy().into_owned())
                         .unwrap_or(local);
-                    let uri = format!("file:{absolute}");
+                    let uri = if kind == "jar" {
+                        // Spark serves jars from the driver: spark://host:port/jars/name.
+                        let name = absolute.rsplit('/').next().unwrap_or(&absolute);
+                        let host = std::fs::read_to_string("/proc/sys/kernel/hostname")
+                            .map(|h| h.trim().to_owned())
+                            .ok()
+                            .filter(|h| !h.is_empty())
+                            .unwrap_or_else(|| "localhost".to_owned());
+                        let port = std::env::var("SPARK_RUST_CONNECT_ADDR")
+                            .ok()
+                            .and_then(|addr| addr.rsplit_once(':').map(|(_, port)| port.to_owned()))
+                            .unwrap_or_else(|| "15002".to_owned());
+                        format!("spark://{host}:{port}/jars/{name}")
+                    } else {
+                        format!("file:{absolute}")
+                    };
                     if let Ok(mut resources) = RESOURCES.lock() {
                         if !resources.iter().any(|(k, u)| *k == kind && *u == uri) {
                             resources.push((kind.clone(), uri));
@@ -688,7 +703,14 @@ impl ConnectSession {
                     .map(|resources| {
                         resources
                             .iter()
-                            .filter(|(k, uri)| k == kind && (wanted.is_empty() || wanted.contains(uri)))
+                            .filter(|(k, uri)| {
+                                // LIST JAR matches by file name, as Spark does.
+                                let name = |u: &str| u.rsplit(['/', ':']).next().unwrap_or(u).to_owned();
+                                k == kind
+                                    && (wanted.is_empty()
+                                        || wanted.contains(uri)
+                                        || (kind == "jar" && wanted.iter().any(|w| name(w) == name(uri))))
+                            })
                             .map(|(_, uri)| vec![uri.clone()])
                             .collect()
                     })
