@@ -15,7 +15,7 @@ use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::ScalarValue;
 use std::collections::HashMap;
 use std::io::{Cursor, Write};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::Arc;
 
 const SQL_GROUPED_MAP_PANDAS_UDF: i32 = 201;
@@ -478,120 +478,270 @@ pub(super) async fn execute(
         .collect::<Result<Vec<_>, _>>()?;
     // As Spark's FlatMapGroupsInPandasExec: rows sorted by key (DataFusion's
     // sort spills), then each run of equal keys goes to a Python worker.
-    let key_names = (0..grouping.len()).map(|index| format!("__spark_rust_group_key_{index}")).collect::<Vec<_>>();
-    let keyed = input
-        .with_columns(key_names.iter().cloned().zip(grouping).collect())
-        .map_err(ConnectError::Sql)?;
-    let sorted = keyed
-        .sort(
-            key_names
-                .iter()
-                .map(|name| datafusion::logical_expr::SortExpr::new(datafusion::prelude::ident(name), true, true))
-                .collect(),
-        )
-        .map_err(ConnectError::Sql)?;
+    let (sorted, key_types) = sorted_by_key(&input, grouping, None)?;
     let streams = sorted.execute_stream_partitioned().await?;
-    let pool = GroupPool {
-        function_name: function.function_name.clone(),
-        command: python.command.clone(),
-        python_version: python.python_ver.clone(),
-        eval_type: python.eval_type,
-        schema_ipc: encode_schema(&output_schema)?,
-        input_schema,
-        output_schema: Arc::clone(&output_schema),
-        batch_rows: crate::python_map_partitions::max_records_per_batch(session),
-        output: crate::python_map_partitions::OutputBudget::new(),
-    };
+    let pool = GroupPool::new(
+        session,
+        PYTHON_GROUP_MAP_SCRIPT,
+        Layout::Group,
+        function.function_name.clone(),
+        python,
+        vec![Arc::clone(&input_schema)],
+        Arc::clone(&output_schema),
+    )?;
     let runtime = tokio::runtime::Handle::current();
-    let output_batches = tokio::task::spawn_blocking(move || pool.run(streams, &runtime))
-        .await
-        .map_err(|error| ConnectError::UnsupportedPlan(format!("GroupMap workers panicked: {error}")))??;
+    let output_batches = tokio::task::spawn_blocking(move || {
+        let groups = SortedGroups::new(streams, input_schema, &key_types, runtime)?;
+        pool.run(groups.map(|group| group.map(|(_, key, rows)| (key, vec![rows]))))
+    })
+    .await
+    .map_err(|error| ConnectError::UnsupportedPlan(format!("GroupMap workers panicked: {error}")))??;
     session
         .sql
         .read_batches(output_schema, vec![output_batches])
         .map_err(ConnectError::Sql)
 }
 
-/// Runs one grouped-map function over key-sorted input on a pool of
-/// Python processes, each taking many groups.
-struct GroupPool {
+/// `input` with its grouping keys appended and sorted by them; the key
+/// types. Float keys are normalized as Spark's NormalizeFloatingNumbers
+/// does (-0.0 is 0.0, every NaN one NaN), so equal keys sort together.
+/// `cast_to` gives the key types of the other side of a cogroup.
+// ponytail: floats nested in struct or array keys are not normalized.
+pub(super) fn sorted_by_key(
+    input: &NativeQuery,
+    grouping: Vec<engine_sql::Expr>,
+    cast_to: Option<&[DataType]>,
+) -> Result<(NativeQuery, Vec<DataType>), ConnectError> {
+    use datafusion::logical_expr::{cast, lit, when};
+    use datafusion::prelude::ident;
+    let names = (0..grouping.len()).map(|index| format!("__spark_rust_group_key_{index}")).collect::<Vec<_>>();
+    let keys = grouping
+        .into_iter()
+        .enumerate()
+        .map(|(index, expression)| match cast_to.and_then(|types| types.get(index)) {
+            Some(data_type) => cast(expression, data_type.clone()),
+            None => expression,
+        });
+    let keyed = input.with_columns(names.iter().cloned().zip(keys).collect()).map_err(ConnectError::Sql)?;
+    let schema = keyed.arrow_schema();
+    let key_types = schema.fields()[schema.fields().len() - names.len()..]
+        .iter()
+        .map(|field| field.data_type().clone())
+        .collect::<Vec<_>>();
+    let normalized = names
+        .iter()
+        .zip(&key_types)
+        .filter_map(|(name, data_type)| {
+            let (nan, zero) = match data_type {
+                DataType::Float32 => (lit(f32::NAN), lit(0.0_f32)),
+                DataType::Float64 => (lit(f64::NAN), lit(0.0_f64)),
+                _ => return None,
+            };
+            let key = ident(name);
+            let normalized = when(datafusion::functions::math::expr_fn::isnan(key.clone()), nan)
+                .when(key.clone().eq(zero.clone()), zero)
+                .otherwise(key);
+            Some(normalized.map(|expression| (name.clone(), expression)))
+        })
+        .collect::<datafusion::common::Result<Vec<_>>>()
+        .map_err(ConnectError::Sql)?;
+    let keyed = if normalized.is_empty() {
+        keyed
+    } else {
+        keyed.with_columns(normalized).map_err(ConnectError::Sql)?
+    };
+    let sorted = keyed
+        .sort(names.iter().map(|name| datafusion::logical_expr::SortExpr::new(ident(name), true, true)).collect())
+        .map_err(ConnectError::Sql)?;
+    Ok((sorted, key_types))
+}
+
+/// One group from [`SortedGroups`]: its key in Arrow's row format (which
+/// orders as the sort did), its key values and its rows.
+pub(super) type SortedGroup = (datafusion::arrow::row::OwnedRow, Vec<ScalarValue>, Vec<RecordBatch>);
+
+/// The runs of equal keys in key-sorted streams whose trailing columns are
+/// the keys ([`sorted_by_key`]), as the streams go.
+pub(super) struct SortedGroups {
+    streams: std::vec::IntoIter<datafusion::physical_plan::SendableRecordBatchStream>,
+    current: Option<datafusion::physical_plan::SendableRecordBatchStream>,
+    runtime: tokio::runtime::Handle,
+    schema: SchemaRef,
+    converter: datafusion::arrow::row::RowConverter,
+    pieces: std::collections::VecDeque<SortedGroup>,
+    pending: Option<SortedGroup>,
+}
+
+impl SortedGroups {
+    /// `schema`: the rows without their key columns.
+    pub(super) fn new(
+        streams: Vec<datafusion::physical_plan::SendableRecordBatchStream>,
+        schema: SchemaRef,
+        key_types: &[DataType],
+        runtime: tokio::runtime::Handle,
+    ) -> Result<Self, ConnectError> {
+        let converter = datafusion::arrow::row::RowConverter::new(
+            key_types.iter().map(|data_type| datafusion::arrow::row::SortField::new(data_type.clone())).collect(),
+        )?;
+        Ok(Self {
+            streams: streams.into_iter(),
+            current: None,
+            runtime,
+            schema,
+            converter,
+            pieces: Default::default(),
+            pending: None,
+        })
+    }
+
+    /// Splits the next batch into runs of equal keys; `false` at the end.
+    fn pull(&mut self) -> Result<bool, ConnectError> {
+        use futures::StreamExt;
+        loop {
+            let Some(stream) = self.current.as_mut() else {
+                match self.streams.next() {
+                    Some(stream) => self.current = Some(stream),
+                    None => return Ok(false),
+                }
+                continue;
+            };
+            let Some(batch) = self.runtime.block_on(stream.next()) else {
+                self.current = None;
+                continue;
+            };
+            let batch = batch?;
+            if batch.num_rows() == 0 {
+                continue;
+            }
+            let columns = self.schema.fields().len();
+            let keys = &batch.columns()[columns..];
+            let rows = RecordBatch::try_new(Arc::clone(&self.schema), batch.columns()[..columns].to_vec())?;
+            let encoded = self.converter.convert_columns(keys)?;
+            for range in datafusion::arrow::compute::partition(keys)?.ranges() {
+                let values = keys
+                    .iter()
+                    .map(|column| ScalarValue::try_from_array(column, range.start))
+                    .collect::<datafusion::common::Result<Vec<_>>>()?;
+                self.pieces.push_back((
+                    encoded.row(range.start).owned(),
+                    values,
+                    vec![rows.slice(range.start, range.end - range.start)],
+                ));
+            }
+            return Ok(true);
+        }
+    }
+}
+
+impl Iterator for SortedGroups {
+    type Item = Result<SortedGroup, ConnectError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if let Some(piece) = self.pieces.pop_front() {
+                // A run may continue in the next batch.
+                match self.pending.as_mut() {
+                    Some(pending) if pending.0 == piece.0 => pending.2.extend(piece.2),
+                    _ => {
+                        if let Some(done) = self.pending.replace(piece) {
+                            return Some(Ok(done));
+                        }
+                    }
+                }
+                continue;
+            }
+            match self.pull() {
+                Ok(true) => {}
+                Ok(false) => return self.pending.take().map(Ok),
+                Err(error) => return Some(Err(error)),
+            }
+        }
+    }
+}
+
+/// The frames a worker script reads per group.
+#[derive(Clone, Copy)]
+pub(super) enum Layout {
+    /// rows, key, output schema, state.
+    Group,
+    /// left rows, right rows, key, output schema.
+    Cogroup,
+}
+
+/// Runs one grouped or cogrouped map function on a pool of Python
+/// processes, each taking many groups.
+pub(super) struct GroupPool {
+    script: &'static str,
+    layout: Layout,
     function_name: String,
     command: Vec<u8>,
     python_version: String,
     eval_type: i32,
     schema_ipc: Vec<u8>,
-    input_schema: SchemaRef,
+    input_schemas: Vec<SchemaRef>,
     output_schema: SchemaRef,
     batch_rows: Option<usize>,
     output: crate::python_map_partitions::OutputBudget,
 }
 
-/// One group: its index in key order, rows and key.
-type GroupJob = (usize, Vec<RecordBatch>, GroupKey);
+/// One group: its index in key order, the rows of each input and its key.
+type GroupJob = (usize, Vec<Vec<RecordBatch>>, Vec<ScalarValue>);
 
 impl GroupPool {
+    pub(super) fn new(
+        session: &ConnectSession,
+        script: &'static str,
+        layout: Layout,
+        function_name: String,
+        python: &proto::PythonUdf,
+        input_schemas: Vec<SchemaRef>,
+        output_schema: SchemaRef,
+    ) -> Result<Self, ConnectError> {
+        Ok(Self {
+            script,
+            layout,
+            function_name,
+            command: python.command.clone(),
+            python_version: python.python_ver.clone(),
+            eval_type: python.eval_type,
+            schema_ipc: encode_schema(&output_schema)?,
+            input_schemas,
+            output_schema,
+            batch_rows: crate::python_map_partitions::max_records_per_batch(session),
+            output: crate::python_map_partitions::OutputBudget::new(),
+        })
+    }
+
     /// Output batches in key order.
-    fn run(
+    pub(super) fn run(
         &self,
-        streams: Vec<datafusion::physical_plan::SendableRecordBatchStream>,
-        runtime: &tokio::runtime::Handle,
+        groups: impl Iterator<Item = Result<(Vec<ScalarValue>, Vec<Vec<RecordBatch>>), ConnectError>>,
     ) -> Result<Vec<RecordBatch>, ConnectError> {
-        use futures::StreamExt;
         let workers = crate::python_map_partitions::python_worker_concurrency();
-        let columns = self.input_schema.fields().len();
         std::thread::scope(|scope| {
             let mut senders: Vec<std::sync::mpsc::SyncSender<GroupJob>> = Vec::new();
             let mut handles = Vec::new();
-            let mut send = |job: GroupJob, senders: &mut Vec<std::sync::mpsc::SyncSender<GroupJob>>| -> bool {
-                let slot = job.0 % workers;
+            let mut produced = Ok(());
+            for (index, group) in groups.enumerate() {
+                let (key, sides) = match group {
+                    Ok(group) => group,
+                    Err(error) => {
+                        produced = Err(error);
+                        break;
+                    }
+                };
+                let slot = index % workers;
                 if slot == senders.len() {
                     // Workers start as groups arrive: no group, no process.
                     let (sender, receiver) = std::sync::mpsc::sync_channel::<GroupJob>(2);
                     senders.push(sender);
                     handles.push(scope.spawn(move || self.worker(receiver)));
                 }
-                senders[slot].send(job).is_ok()
-            };
-            let mut produce = || -> Result<(), ConnectError> {
-                let mut next_index = 0_usize;
-                let mut current: Option<(GroupKey, Vec<RecordBatch>)> = None;
-                for mut stream in streams {
-                    while let Some(batch) = runtime.block_on(stream.next()) {
-                        let batch = batch?;
-                        if batch.num_rows() == 0 {
-                            continue;
-                        }
-                        let keys = &batch.columns()[columns..];
-                        let ranges = datafusion::arrow::compute::partition(keys)?.ranges();
-                        let rows = batch.project(&(0..columns).collect::<Vec<_>>())?;
-                        let rows = RecordBatch::try_new(Arc::clone(&self.input_schema), rows.columns().to_vec())?;
-                        for range in ranges {
-                            let key = GroupKey(
-                                keys.iter()
-                                    .map(|column| ScalarValue::try_from_array(column, range.start).map(normalize_group_key))
-                                    .collect::<datafusion::common::Result<Vec<_>>>()?,
-                            );
-                            let slice = rows.slice(range.start, range.end - range.start);
-                            match current.as_mut() {
-                                Some((current_key, batches)) if *current_key == key => batches.push(slice),
-                                _ => {
-                                    if let Some((key, batches)) = current.replace((key, vec![slice])) {
-                                        if !send((next_index, batches, key), &mut senders) {
-                                            return Ok(());
-                                        }
-                                        next_index += 1;
-                                    }
-                                }
-                            }
-                        }
-                    }
+                if senders[slot].send((index, sides, key)).is_err() {
+                    // That worker failed; its error is reported below.
+                    break;
                 }
-                if let Some((key, batches)) = current {
-                    send((next_index, batches, key), &mut senders);
-                }
-                Ok(())
-            };
-            let produced = produce();
+            }
             drop(senders);
             let mut outputs = Vec::new();
             let mut failure = None;
@@ -611,6 +761,25 @@ impl GroupPool {
         })
     }
 
+    /// Writes one group's frames.
+    fn write_group(&self, stdin: &mut impl Write, sides: &[Vec<RecordBatch>], key: &[ScalarValue]) -> Result<(), String> {
+        let mut frames = Vec::with_capacity(4);
+        for (schema, rows) in self.input_schemas.iter().zip(sides) {
+            let rows = self.split(schema, rows).map_err(|error| error.to_string())?;
+            frames.push(encode_batches(schema, &rows).map_err(|error| error.to_string())?);
+        }
+        let key = encode_group_key(key).map_err(|error| error.to_string())?;
+        match self.layout {
+            Layout::Group => frames.extend([key, self.schema_ipc.clone(), Vec::new()]),
+            Layout::Cogroup => frames.extend([key, self.schema_ipc.clone()]),
+        }
+        stdin.write_all(b"G").map_err(|error| error.to_string())?;
+        for frame in &frames {
+            write_frame(stdin, frame).map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    }
+
     /// One Python process: feeds it the groups it receives, returns each
     /// group's output with the group's index.
     fn worker(&self, groups: std::sync::mpsc::Receiver<GroupJob>) -> Result<Vec<(usize, Vec<RecordBatch>)>, ConnectError> {
@@ -620,7 +789,7 @@ impl GroupPool {
             std::env::var_os("SPARK_RUST_PYTHON_EXECUTABLE").unwrap_or_else(|| "python3".into());
         let mut child = crate::python_udf::worker_command(&executable)
             .arg("-c")
-            .arg(PYTHON_GROUP_MAP_SCRIPT)
+            .arg(self.script)
             .arg(&self.python_version)
             .arg(self.eval_type.to_string())
             .arg(self.output.remaining().to_string())
@@ -628,30 +797,20 @@ impl GroupPool {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .map_err(|error| failed(format!("could not start Python GroupMap worker for {name}: {error}")))?;
-        let stdin = child.stdin.take().ok_or_else(|| failed("Python GroupMap worker has no stdin".into()))?;
-        let stdout = child.stdout.take().ok_or_else(|| failed("Python GroupMap worker has no stdout".into()))?;
-        let mut stderr = child.stderr.take().ok_or_else(|| failed("Python GroupMap worker has no stderr".into()))?;
+            .map_err(|error| failed(format!("could not start Python worker for {name}: {error}")))?;
+        let stdin = child.stdin.take().ok_or_else(|| failed("Python worker has no stdin".into()))?;
+        let stdout = child.stdout.take().ok_or_else(|| failed("Python worker has no stdout".into()))?;
+        let mut stderr = child.stderr.take().ok_or_else(|| failed("Python worker has no stderr".into()))?;
         let (fed, outputs, stderr_text, killed) = std::thread::scope(|scope| {
             let feeder = scope.spawn(move || -> Result<Vec<usize>, String> {
                 let mut stdin = std::io::BufWriter::with_capacity(1 << 20, stdin);
                 let mut order = Vec::new();
-                let io = |error: std::io::Error| error.to_string();
-                write_hex(&mut stdin, &self.command).and_then(|()| stdin.write_all(b"\n")).map_err(io)?;
-                for (index, batches, key) in groups {
-                    let batches = self.split(&batches).map_err(|error| error.to_string())?;
-                    let input_ipc = encode_batches(&self.input_schema, &batches).map_err(|error| error.to_string())?;
-                    let key_ipc = encode_group_key(&key.0).map_err(|error| error.to_string())?;
-                    stdin
-                        .write_all(b"G")
-                        .and_then(|()| write_frame(&mut stdin, &input_ipc))
-                        .and_then(|()| write_frame(&mut stdin, &key_ipc))
-                        .and_then(|()| write_frame(&mut stdin, &self.schema_ipc))
-                        .and_then(|()| write_frame(&mut stdin, b""))
-                        .map_err(io)?;
+                write_hex(&mut stdin, &self.command).and_then(|()| stdin.write_all(b"\n")).map_err(|error| error.to_string())?;
+                for (index, sides, key) in groups {
+                    self.write_group(&mut stdin, &sides, &key)?;
                     order.push(index);
                 }
-                stdin.write_all(b"E").and_then(|()| stdin.flush()).map_err(io)?;
+                stdin.write_all(b"E").and_then(|()| stdin.flush()).map_err(|error| error.to_string())?;
                 Ok(order)
             });
             let errors = scope.spawn(move || {
@@ -668,17 +827,18 @@ impl GroupPool {
         });
         let status = child
             .wait()
-            .map_err(|error| failed(format!("could not wait for Python GroupMap worker {name}: {error}")))?;
-        if killed {
-            return Err(outputs.err().unwrap_or_else(|| failed("Python GroupMap worker stopped".into())));
+            .map_err(|error| failed(format!("could not wait for Python worker {name}: {error}")))?;
+        // A worker that raised may still be exiting when its stream breaks.
+        if killed && crate::python_udf::python_exception(&stderr_text).is_none() {
+            return Err(outputs.err().unwrap_or_else(|| failed("Python worker stopped".into())));
         }
         if !status.success() {
-            return Err(failed(crate::python_udf::python_exception(&stderr_text).unwrap_or_else(|| format!("Python GroupMap worker {name} failed: {}", stderr_text.trim()))));
+            return Err(failed(crate::python_udf::python_exception(&stderr_text).unwrap_or_else(|| format!("Python worker {name} failed: {}", stderr_text.trim()))));
         }
-        let order = fed.map_err(|error| failed(format!("could not write Python GroupMap input for {name}: {error}")))?;
+        let order = fed.map_err(|error| failed(format!("could not write Python worker input for {name}: {error}")))?;
         let outputs = outputs?;
         if order.len() != outputs.len() {
-            return Err(failed(format!("Python GroupMap worker {name} answered {} of {} groups", outputs.len(), order.len())));
+            return Err(failed(format!("Python worker {name} answered {} of {} groups", outputs.len(), order.len())));
         }
         Ok(order.into_iter().zip(outputs).collect())
     }
@@ -693,7 +853,7 @@ impl GroupPool {
             match stdout.read_exact(&mut header) {
                 Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(outputs),
-                Err(error) => return Err(ConnectError::UnsupportedPlan(format!("could not read Python GroupMap output: {error}"))),
+                Err(error) => return Err(ConnectError::UnsupportedPlan(format!("could not read Python worker output: {error}"))),
             }
             let length = u64::from_be_bytes(header);
             if length > self.output.remaining() as u64 {
@@ -704,9 +864,9 @@ impl GroupPool {
             (&mut stdout)
                 .take(length)
                 .read_to_end(&mut payload)
-                .map_err(|error| ConnectError::UnsupportedPlan(format!("could not read Python GroupMap output: {error}")))?;
+                .map_err(|error| ConnectError::UnsupportedPlan(format!("could not read Python worker output: {error}")))?;
             if payload.len() as u64 != length {
-                return Err(ConnectError::UnsupportedPlan("truncated Python GroupMap output frame".into()));
+                return Err(ConnectError::UnsupportedPlan("truncated Python worker output frame".into()));
             }
             let batches = decode_group(&self.function_name, &self.output_schema, &payload)?;
             self.output.spend(batches.iter().map(RecordBatch::get_array_memory_size).sum())?;
@@ -715,8 +875,8 @@ impl GroupPool {
     }
 
     /// A group's rows as maxRecordsPerBatch-row batches (one if unlimited).
-    fn split(&self, batches: &[RecordBatch]) -> Result<Vec<RecordBatch>, ConnectError> {
-        let whole = datafusion::arrow::compute::concat_batches(&self.input_schema, batches)?;
+    fn split(&self, schema: &SchemaRef, batches: &[RecordBatch]) -> Result<Vec<RecordBatch>, ConnectError> {
+        let whole = datafusion::arrow::compute::concat_batches(schema, batches)?;
         let Some(limit) = self.batch_rows else {
             return Ok(vec![whole]);
         };

@@ -8,8 +8,8 @@ use datafusion::arrow::datatypes::{DataType, Schema, SchemaRef};
 use datafusion::arrow::ipc::reader::StreamReader;
 use datafusion::arrow::ipc::writer::StreamWriter;
 use datafusion::arrow::record_batch::RecordBatch;
-use std::io::{Cursor, Write};
-use std::process::{Command, Stdio};
+use std::io::Write;
+use std::process::Stdio;
 use std::sync::Arc;
 
 const MAP_PANDAS_ITER_UDF: i32 = 205;
@@ -436,7 +436,8 @@ impl Worker {
         let status = child
             .wait()
             .map_err(|error| failed(format!("could not wait for Python mapInBatch worker {name}: {error}")))?;
-        if killed {
+        // A worker that raised may still be exiting when its stream breaks.
+        if killed && crate::python_udf::python_exception(&stderr_text).is_none() {
             return output_result;
         }
         if !status.success() {
