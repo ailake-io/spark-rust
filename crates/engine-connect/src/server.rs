@@ -2513,7 +2513,15 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
                             warnings.push(error.to_string());
                             continue;
                         }
-                        return Err(Status::invalid_argument(error.to_string()));
+                        // SQLConf value checks: Spark's IllegalArgumentException.
+                        let text = error.to_string();
+                        if let Some(start) = text.find("[INVALID_CONF_VALUE.") {
+                            return Err(connect_status(crate::ConnectError::UnsupportedPlan(format!(
+                                "[_JVM_EXCEPTION:java.lang.IllegalArgumentException] {}",
+                                &text[start..]
+                            ))));
+                        }
+                        return Err(Status::invalid_argument(text));
                     }
                     session.connect.record_config(&pair.key, Some(&value));
                     session

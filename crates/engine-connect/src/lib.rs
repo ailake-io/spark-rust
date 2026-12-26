@@ -9385,9 +9385,9 @@ impl ConnectSession {
             .as_deref()
             .unwrap_or("parquet")
             .to_ascii_lowercase();
-        if !["parquet", "csv", "json", "text", "orc"].contains(&source.as_str()) {
+        if !["parquet", "csv", "json", "text", "orc", "avro"].contains(&source.as_str()) {
             return Err(ConnectError::UnsupportedPlan(format!(
-                "native table writer supports parquet, csv, json, text and orc; got {source:?}"
+                "native table writer supports parquet, csv, json, text, orc and avro; got {source:?}"
             )));
         }
         let explicit_location = write_options
@@ -10322,12 +10322,12 @@ impl ConnectSession {
         if let Some(error) = data_source_not_found(write.source.as_deref().unwrap_or("parquet")) {
             return Err(error);
         }
-        if !["parquet", "csv", "json", "text", "orc", "delta", "iceberg", "xml"]
+        if !["parquet", "csv", "json", "text", "orc", "avro", "delta", "iceberg", "xml"]
             .iter()
             .any(|supported| format == *supported)
         {
             return Err(ConnectError::UnsupportedPlan(format!(
-                "native file writer supports parquet, csv, json, text, orc, xml, delta, and iceberg; got {format:?}"
+                "native file writer supports parquet, csv, json, text, orc, avro, xml, delta, and iceberg; got {format:?}"
             )));
         }
 
@@ -10543,6 +10543,23 @@ impl ConnectSession {
             ConnectError::UnsupportedPlan("WriteOperation has no input relation".into())
         })?;
         let query = self.plan_relation(input).await?;
+        // InsertIntoHadoopFsRelationCommand: checkColumnNameDuplication.
+        if format != "delta" && format != "iceberg" {
+            let case_sensitive = self
+                .sql
+                .get_spark_config("spark.sql.caseSensitive")
+                .is_some_and(|value| value.eq_ignore_ascii_case("true"));
+            let mut seen = std::collections::HashSet::new();
+            for field in query.schema().fields() {
+                let name = engine_sql::spark_output_name(field.name());
+                let name = if case_sensitive { name.to_owned() } else { name.to_lowercase() };
+                if !seen.insert(name.clone()) {
+                    return Err(ConnectError::UnsupportedPlan(format!(
+                        "{JVM_EXCEPTION_PREFIX}org.apache.spark.sql.AnalysisException] [COLUMN_ALREADY_EXISTS] The column `{name}` already exists. Choose another name or rename the existing column. SQLSTATE: 42711"
+                    )));
+                }
+            }
+        }
         // Only Parquet stores GEOMETRY/GEOGRAPHY.
         if format != "parquet" && format != "delta" {
             let geo = query.schema().fields().iter().find(|field| {
@@ -10599,6 +10616,53 @@ impl ConnectSession {
             let success = path_obj.join("_SUCCESS");
             std::fs::write(&success, []).map_err(io)?;
             engine_sql::write_hadoop_crc(&success).map_err(ConnectError::Sql)?;
+            return Ok(());
+        }
+        if format == "avro" {
+            let option = |name: &str| {
+                write_options
+                    .iter()
+                    .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                    .map(|(_, value)| value.clone())
+            };
+            let level = |name: &str, default: i64| {
+                self.sql
+                    .get_spark_config(name)
+                    .and_then(|value| value.trim().parse::<i64>().ok())
+                    .unwrap_or(default)
+            };
+            let avro_schema = match (option("avroSchema"), option("avroSchemaUrl")) {
+                (Some(schema), _) => Some(schema),
+                (None, Some(url)) => {
+                    let file = url.strip_prefix("file://").or_else(|| url.strip_prefix("file:")).unwrap_or(&url);
+                    Some(std::fs::read_to_string(file).map_err(|error| {
+                        ConnectError::UnsupportedPlan(format!(
+                            "{JVM_EXCEPTION_PREFIX}java.io.FileNotFoundException] File {url} does not exist ({error})"
+                        ))
+                    })?)
+                }
+                (None, None) => None,
+            };
+            let options = engine_sql::avro_writer::AvroWriteOptions {
+                codec: option("compression")
+                    .or_else(|| self.sql.get_spark_config("spark.sql.avro.compression.codec"))
+                    .unwrap_or_else(|| engine_sql::avro_writer::DEFAULT_AVRO_CODEC.to_owned()),
+                deflate_level: level("spark.sql.avro.deflate.level", -1) as i32,
+                xz_level: level("spark.sql.avro.xz.level", 6) as u32,
+                zstd_level: level("spark.sql.avro.zstandard.level", 3) as i32,
+                record_name: option("recordName").unwrap_or_else(|| "topLevelRecord".to_owned()),
+                record_namespace: option("recordNamespace").unwrap_or_default(),
+                avro_schema,
+                positional: option("positionalFieldMatching")
+                    .is_some_and(|value| value.trim().eq_ignore_ascii_case("true")),
+                case_sensitive: self
+                    .sql
+                    .get_spark_config("spark.sql.caseSensitive")
+                    .is_some_and(|value| value.trim().eq_ignore_ascii_case("true")),
+            };
+            query
+                .write_avro(local_path, &write.partitioning_columns, options)
+                .await?;
             return Ok(());
         }
         let explicit_nulls = format == "json"
@@ -21965,6 +22029,7 @@ fn client_safe_batches(
     // NOT_IMPLEMENTED); a calendar interval stays MonthDayNano, which the
     // client refuses exactly as with Spark.
     let mut calendar = std::collections::HashSet::new();
+    let mut year_months = std::collections::HashSet::new();
     for (index, field) in schema.fields().iter().enumerate() {
         if !matches!(
             field.data_type(),
@@ -21992,10 +22057,11 @@ fn client_safe_batches(
             .get(engine_sql::SPARK_INTERVAL_TYPE_METADATA)
             .is_some_and(|kind| kind.starts_with("year") || kind == "month");
         let _ = rest;
+        // Sent as Arrow YEAR_MONTH (months), as Spark does: the client
+        // refuses to collect it (NOT_IMPLEMENTED) on its own.
         if year_month {
-            return Err(ConnectError::UnsupportedPlan(
-                "[NOT_IMPLEMENTED] Collecting a year-month interval value in Spark Connect is not implemented.".into(),
-            ));
+            year_months.insert(index);
+            continue;
         }
         if months {
             calendar.insert(index);
@@ -22009,6 +22075,11 @@ fn client_safe_batches(
             .map(|(index, field)| {
                 if calendar.contains(&index) {
                     return (**field).clone();
+                }
+                if year_months.contains(&index) {
+                    return (**field).clone().with_data_type(ArrowDataType::Interval(
+                        datafusion::arrow::datatypes::IntervalUnit::YearMonth,
+                    ));
                 }
                 (**field)
                     .clone()
@@ -22033,6 +22104,17 @@ fn client_safe_batches(
                 let column = batch.column(index);
                 if column.data_type() == field.data_type() {
                     Ok(column.clone())
+                } else if let (Some(intervals), true) = (
+                    column
+                        .as_any()
+                        .downcast_ref::<datafusion::arrow::array::IntervalMonthDayNanoArray>(),
+                    year_months.contains(&index),
+                ) {
+                    let months = intervals
+                        .iter()
+                        .map(|value| value.map(|value| value.months))
+                        .collect::<datafusion::arrow::array::IntervalYearMonthArray>();
+                    Ok(Arc::new(months) as datafusion::arrow::array::ArrayRef)
                 } else if let Some(intervals) = column.as_any().downcast_ref::<
                     datafusion::arrow::array::IntervalMonthDayNanoArray,
                 >() {

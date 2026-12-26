@@ -56,6 +56,7 @@ mod months_between_rule;
 mod null_predicates;
 mod orc_reader;
 pub mod orc_writer;
+pub mod avro_writer;
 mod overlay;
 mod pad;
 mod parse_url;
@@ -153,6 +154,14 @@ const RETAINED_SPARK_CONFIGS: &[&str] = &[
     "spark.sql.pyspark.legacy.inferArrayTypeFromFirstElement.enabled",
     "spark.sql.pyspark.legacy.inferMapTypeFromFirstPair.enabled",
     "spark.sql.execution.arrow.useLargeVarTypes",
+    "spark.sql.avro.compression.codec",
+    "spark.sql.avro.deflate.level",
+    "spark.sql.avro.xz.level",
+    "spark.sql.avro.zstandard.level",
+    "spark.sql.avro.zstandard.bufferPool.enabled",
+    "spark.sql.avro.datetimeRebaseModeInWrite",
+    "spark.sql.avro.filterPushdown.enabled",
+    "spark.sql.orc.compression.codec",
 ];
 
 /// `sql` with its string literals at their final values (Spark's escapes
@@ -20035,6 +20044,14 @@ impl NativeSession {
             // when building local relations and registering UDFs.
             "spark.sql.session.localRelationCacheThreshold" => Some("1048576".to_string()),
             "spark.sql.shuffle.partitions" => Some("200".to_string()),
+            "spark.sql.avro.compression.codec" => Some("snappy".to_string()),
+            "spark.sql.avro.deflate.level" => Some("-1".to_string()),
+            "spark.sql.avro.xz.level" => Some("6".to_string()),
+            "spark.sql.avro.zstandard.level" => Some("3".to_string()),
+            "spark.sql.avro.zstandard.bufferPool.enabled" => Some("false".to_string()),
+            "spark.sql.avro.datetimeRebaseModeInWrite" => Some("CORRECTED".to_string()),
+            "spark.sql.avro.filterPushdown.enabled" => Some("true".to_string()),
+            "spark.sql.orc.compression.codec" => Some("zstd".to_string()),
             "spark.sql.adaptive.enabled" | "spark.sql.adaptive.coalescePartitions.enabled" => {
                 Some("true".to_string())
             }
@@ -20228,6 +20245,73 @@ impl NativeSession {
                 | "spark.sql.execution.arrow.useLargeVarTypes"
         ) {
             return Ok(());
+        }
+        // File writer knobs the Avro/ORC writers read back (SQLConf checks).
+        let invalid = |kind: &str, detail: &str| {
+            DataFusionError::Configuration(format!(
+                "[INVALID_CONF_VALUE.{kind}] The value '{value}' in the config \"{key}\" is invalid. {detail} SQLSTATE: 22022"
+            ))
+        };
+        let int = || {
+            value
+                .trim()
+                .parse::<i64>()
+                .map_err(|_| invalid("TYPE_MISMATCH", "It should be a/an 'int' value."))
+        };
+        match key {
+            "spark.sql.avro.compression.codec" => {
+                return match value {
+                    "bzip2" | "deflate" | "uncompressed" | "xz" | "snappy" | "zstandard" => Ok(()),
+                    _ => Err(invalid(
+                        "OUT_OF_RANGE_OF_OPTIONS",
+                        "It should be one of 'bzip2, deflate, uncompressed, xz, snappy, zstandard'.",
+                    )),
+                };
+            }
+            "spark.sql.avro.deflate.level" => {
+                return match int()? {
+                    -1 | 1..=9 => Ok(()),
+                    _ => Err(invalid(
+                        "OUT_OF_RANGE_OF_OPTIONS",
+                        "It should be one of '8, 4, 9, 5, 2, 7, -1, 3, 6, 1'.",
+                    )),
+                };
+            }
+            "spark.sql.avro.xz.level" => {
+                return match int()? {
+                    1..=9 => Ok(()),
+                    _ => Err(invalid(
+                        "REQUIREMENT",
+                        "The value must be in the range of from 1 to 9 inclusive.",
+                    )),
+                };
+            }
+            "spark.sql.avro.zstandard.level" => return int().map(|_| ()),
+            "spark.sql.avro.zstandard.bufferPool.enabled" | "spark.sql.avro.filterPushdown.enabled" => {
+                return match value.trim().to_ascii_lowercase().as_str() {
+                    "true" | "false" => Ok(()),
+                    _ => Err(invalid("TYPE_MISMATCH", "Valid values are 'true' or 'false'.")),
+                };
+            }
+            "spark.sql.avro.datetimeRebaseModeInWrite" => {
+                return match value.to_ascii_uppercase().as_str() {
+                    "EXCEPTION" | "LEGACY" | "CORRECTED" => Ok(()),
+                    _ => Err(invalid(
+                        "OUT_OF_RANGE_OF_OPTIONS",
+                        "It should be one of 'EXCEPTION, LEGACY, CORRECTED'.",
+                    )),
+                };
+            }
+            "spark.sql.orc.compression.codec" => {
+                return match value.to_ascii_lowercase().as_str() {
+                    "brotli" | "uncompressed" | "lz4" | "lzo" | "snappy" | "zlib" | "none" | "zstd" => Ok(()),
+                    _ => Err(invalid(
+                        "OUT_OF_RANGE_OF_OPTIONS",
+                        "It should be one of 'brotli, uncompressed, lz4, lzo, snappy, zlib, none, zstd'.",
+                    )),
+                };
+            }
+            _ => {}
         }
         if key == "spark.sql.caseSensitive" {
             let enabled = match value.to_ascii_lowercase().as_str() {
@@ -21810,14 +21894,36 @@ impl NativeSession {
         path: &str,
         schema: Option<SchemaRef>,
     ) -> Result<NativeQuery> {
-        let mut options = AvroReadOptions::default();
-        if let Some(schema) = schema.as_deref() {
+        let listing = self.listing_path(path).await?;
+        let given = schema.is_some();
+        let (schema, partitions) = self.hive_partitions(&listing, schema).await?;
+        let mut options = AvroReadOptions::default().table_partition_cols(partitions);
+        if let Some(schema) = schema.as_ref() {
             options = options.schema(schema);
         }
-        self.context
-            .read_avro(&self.listing_path(path).await?, options)
-            .await
-            .map(NativeQuery)
+        let frame = self.context.read_avro(&listing, options).await?;
+        // ANSI intervals Spark stored as int/long with a catalyst type prop.
+        let intervals = if given || spark_object_store::is_object_store_path(path) {
+            Vec::new()
+        } else {
+            avro_writer::catalyst_intervals(path)
+        };
+        if intervals.is_empty() {
+            return Ok(NativeQuery(frame));
+        }
+        let columns = frame
+            .schema()
+            .fields()
+            .iter()
+            .map(|field| {
+                let column = datafusion::prelude::ident(field.name());
+                match intervals.iter().find(|(name, _)| name == field.name()) {
+                    Some((name, qualifier)) => avro_writer::interval_udf(qualifier).call(vec![column]).alias(name),
+                    None => column,
+                }
+            })
+            .collect::<Vec<_>>();
+        frame.select(columns).map(NativeQuery)
     }
 
     /// Lê uma tabela do catálogo da sessão como plano colunar preguiçoso.
@@ -23467,73 +23573,9 @@ impl NativeQuery {
         partition_by: &[String],
         codec: &str,
     ) -> Result<()> {
-        use datafusion::arrow::array::{Array, AsArray, UInt32Array};
         let (_, extension) = orc_writer::orc_codec(codec)?;
-        let schema = self.arrow_schema();
         let batches = self.collect().await?;
-        let key_indices = partition_by
-            .iter()
-            .map(|name| {
-                schema
-                    .fields()
-                    .iter()
-                    .position(|f| f.name().eq_ignore_ascii_case(name))
-                    .ok_or_else(|| {
-                        DataFusionError::Plan(format!("partition column {name:?} not found"))
-                    })
-            })
-            .collect::<Result<Vec<_>>>()?;
-        // Escaping turns '/' into %2F; '.'/'..' alone would still climb.
-        if let Some(name) = partition_by
-            .iter()
-            .find(|name| name.is_empty() || *name == "." || *name == "..")
-        {
-            return Err(DataFusionError::Plan(format!(
-                "invalid partition column name {name:?}"
-            )));
-        }
-        let data_indices = (0..schema.fields().len())
-            .filter(|i| !key_indices.contains(i))
-            .collect::<Vec<_>>();
-        let data_schema = Arc::new(schema.project(&data_indices)?);
-        let mut groups: std::collections::BTreeMap<String, Vec<RecordBatch>> =
-            Default::default();
-        for batch in &batches {
-            let keys = key_indices
-                .iter()
-                .map(|&i| datafusion::arrow::compute::cast(batch.column(i), &DataType::Utf8))
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            let mut rows: std::collections::BTreeMap<String, Vec<u32>> = Default::default();
-            for row in 0..batch.num_rows() {
-                let dir = key_indices
-                    .iter()
-                    .zip(&keys)
-                    .map(|(&i, key)| {
-                        let value = if key.is_null(row) {
-                            "__HIVE_DEFAULT_PARTITION__".to_string()
-                        } else {
-                            spark_escape_path_name(key.as_string::<i32>().value(row))
-                        };
-                        format!("{}={value}", spark_escape_path_name(schema.field(i).name()))
-                    })
-                    .collect::<Vec<_>>()
-                    .join("/");
-                rows.entry(dir).or_default().push(row as u32);
-            }
-            let data = batch.project(&data_indices)?;
-            for (dir, rows) in rows {
-                let indices = UInt32Array::from(rows);
-                let columns = data
-                    .columns()
-                    .iter()
-                    .map(|c| datafusion::arrow::compute::take(c, &indices, None))
-                    .collect::<std::result::Result<Vec<_>, _>>()?;
-                groups
-                    .entry(dir)
-                    .or_default()
-                    .push(RecordBatch::try_new(data_schema.clone(), columns)?);
-            }
-        }
+        let (data_schema, groups) = partition_groups(&self.arrow_schema(), &batches, partition_by)?;
         let job = uuid_v4_string();
         for (dir, batches) in groups {
             let dir = root.join(dir);
@@ -23542,6 +23584,84 @@ impl NativeQuery {
             })?;
             let file = dir.join(format!("part-00000-{job}.c000{extension}.orc"));
             orc_writer::write_orc_file_with(&file.to_string_lossy(), data_schema.clone(), &batches, codec)?;
+        }
+        Ok(())
+    }
+
+    /// Spark's Avro write: one `part-NNNNN-<job>-c000<codec>.avro` per
+    /// non-empty partition (`part-00000` when all are empty), or with
+    /// `partitionBy` one `col=value/part-00000-<job>.c000<codec>.avro` per
+    /// group; local output gets Hadoop's `.crc` files and `_SUCCESS`.
+    pub async fn write_avro(
+        &self,
+        path: &str,
+        partition_by: &[String],
+        options: avro_writer::AvroWriteOptions,
+    ) -> Result<()> {
+        let remote = spark_object_store::is_object_store_path(path);
+        let root = if remote { path } else { path.strip_prefix("file://").unwrap_or(path) };
+        let root = root.trim_end_matches('/');
+        let job = uuid_v4_string();
+        let output = spark_names::spark_output_schema(&self.arrow_schema());
+        let (schema, files) = if partition_by.is_empty() {
+            let schema = output;
+            let partitions = self.0.clone().collect_partitioned().await?;
+            let mut files = Vec::new();
+            for (index, batches) in partitions.into_iter().enumerate() {
+                let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+                if rows == 0 {
+                    continue;
+                }
+                files.push((format!("part-{index:05}-{job}-c000"), batches));
+            }
+            if files.is_empty() {
+                files.push((format!("part-00000-{job}-c000"), Vec::new()));
+            }
+            (schema, files)
+        } else {
+            let batches = self.collect().await?;
+            let (schema, groups) = partition_groups(&output, &batches, partition_by)?;
+            let files = groups
+                .into_iter()
+                .map(|(dir, batches)| (format!("{dir}/part-00000-{job}.c000"), batches))
+                .collect::<Vec<_>>();
+            (schema, files)
+        };
+        let writer = avro_writer::AvroWriter::new(&schema, options)?;
+        let runtime = self.0.task_ctx().runtime_env();
+        if !remote {
+            std::fs::create_dir_all(root)
+                .map_err(|e| DataFusionError::Execution(format!("cannot create {root}: {e}")))?;
+        }
+        for (name, batches) in files {
+            let target = format!("{root}/{name}{}.avro", writer.extension());
+            let bytes = writer.encode_file(&schema, &batches).map_err(|cause| {
+                let shown = if remote { target.clone() } else { format!("file:{target}") };
+                DataFusionError::Execution(format!(
+                    "[_JVM_EXCEPTION:org.apache.spark.SparkException] [TASK_WRITE_FAILED] Task failed while writing rows to {shown}. SQLSTATE: 58030\nCaused by: org.apache.spark.sql.avro.IncompatibleSchemaException: {cause}"
+                ))
+            })?;
+            if remote {
+                spark_object_store::put(&runtime, &target, bytes).await?;
+                continue;
+            }
+            let file = std::path::Path::new(&target);
+            if let Some(parent) = file.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    DataFusionError::Execution(format!("cannot create {}: {e}", parent.display()))
+                })?;
+            }
+            std::fs::write(file, bytes)
+                .map_err(|e| DataFusionError::Execution(format!("cannot write {target}: {e}")))?;
+            write_hadoop_crc(file)?;
+        }
+        let success = format!("{root}/_SUCCESS");
+        if remote {
+            spark_object_store::put(&runtime, &success, Vec::new()).await?;
+        } else {
+            std::fs::write(&success, [])
+                .map_err(|e| DataFusionError::Execution(format!("cannot write {success}: {e}")))?;
+            write_hadoop_crc(std::path::Path::new(&success))?;
         }
         Ok(())
     }
@@ -24217,6 +24337,81 @@ impl NativeGroupedData {
 /// `expr` typed as nullable (Spark's partition columns, for one).
 pub fn spark_nullable_expr(expr: Expr) -> Expr {
     spark_cast_rules::spark_nullable(expr)
+}
+
+/// Rows grouped by their `partitionBy` values into `col=value/...`
+/// directory names (NULL as `__HIVE_DEFAULT_PARTITION__`), each group
+/// without the partition columns.
+fn partition_groups(
+    schema: &SchemaRef,
+    batches: &[RecordBatch],
+    partition_by: &[String],
+) -> Result<(SchemaRef, std::collections::BTreeMap<String, Vec<RecordBatch>>)> {
+    use datafusion::arrow::array::{Array, AsArray, UInt32Array};
+    let key_indices = partition_by
+        .iter()
+        .map(|name| {
+            schema
+                .fields()
+                .iter()
+                .position(|f| f.name().eq_ignore_ascii_case(name))
+                .ok_or_else(|| {
+                    DataFusionError::Plan(format!("partition column {name:?} not found"))
+                })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    // Escaping turns '/' into %2F; '.'/'..' alone would still climb.
+    if let Some(name) = partition_by
+        .iter()
+        .find(|name| name.is_empty() || *name == "." || *name == "..")
+    {
+        return Err(DataFusionError::Plan(format!(
+            "invalid partition column name {name:?}"
+        )));
+    }
+    let data_indices = (0..schema.fields().len())
+        .filter(|i| !key_indices.contains(i))
+        .collect::<Vec<_>>();
+    let data_schema = Arc::new(schema.project(&data_indices)?);
+    let mut groups: std::collections::BTreeMap<String, Vec<RecordBatch>> =
+        Default::default();
+    for batch in batches {
+        let keys = key_indices
+            .iter()
+            .map(|&i| datafusion::arrow::compute::cast(batch.column(i), &DataType::Utf8))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let mut rows: std::collections::BTreeMap<String, Vec<u32>> = Default::default();
+        for row in 0..batch.num_rows() {
+            let dir = key_indices
+                .iter()
+                .zip(&keys)
+                .map(|(&i, key)| {
+                    let value = if key.is_null(row) {
+                        "__HIVE_DEFAULT_PARTITION__".to_string()
+                    } else {
+                        spark_escape_path_name(key.as_string::<i32>().value(row))
+                    };
+                    format!("{}={value}", spark_escape_path_name(schema.field(i).name()))
+                })
+                .collect::<Vec<_>>()
+                .join("/");
+            rows.entry(dir).or_default().push(row as u32);
+        }
+        let data = batch.project(&data_indices)?;
+        for (dir, rows) in rows {
+            let indices = UInt32Array::from(rows);
+            let columns = data
+                .columns()
+                .iter()
+                .map(|c| datafusion::arrow::compute::take(c, &indices, None))
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            groups
+                .entry(dir)
+                .or_default()
+                .push(RecordBatch::try_new(data_schema.clone(), columns)?);
+        }
+    }
+    Ok((data_schema, groups))
 }
 
 pub fn spark_escape_path_name(value: &str) -> String {
