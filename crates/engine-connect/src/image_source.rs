@@ -58,7 +58,11 @@ fn origin(path: &str) -> String {
 // ponytail: all JPEGs cross the bridge; route only the non-exact kinds if
 // image reading throughput matters.
 fn needs_jvm(bytes: &[u8], native: &Result<engine_ml::ImageData, engine_ml::ImageSchemaError>) -> bool {
-    native.is_err() || bytes.starts_with(&[0xff, 0xd8])
+    // A JPEG whose dimensions cannot be read is invalid, never forwarded.
+    if bytes.starts_with(&[0xff, 0xd8]) {
+        return engine_ml::jpeg_dimensions(bytes).is_ok();
+    }
+    native.is_err()
 }
 
 /// Whether the header announces more pixel bytes than a Java array holds

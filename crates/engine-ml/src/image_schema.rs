@@ -228,11 +228,17 @@ pub fn read_png(origin: Option<String>, bytes: &[u8]) -> Result<ImageData, Image
             )));
         }
     };
-    let mut decoder = flate2::read::ZlibDecoder::new(&idat[..]);
+    // Inflate no more than the IHDR's exact filtered size (no zlib bomb).
+    let expected = png_raw_len(width, height, in_channels, bit_depth, interlaced == 1);
+    if expected > i32::MAX as u64 {
+        return Err(ImageSchemaError::InvalidDimensions { width, height });
+    }
     let mut raw = Vec::new();
-    decoder
+    flate2::read::ZlibDecoder::new(&idat[..])
+        .take(expected + 1)
         .read_to_end(&mut raw)
         .map_err(|e| ImageSchemaError::Corrupt(format!("IDAT inflate failed: {e}")))?;
+    raw.truncate(expected as usize);
     let width_usize = width as usize;
     let height_usize = height as usize;
     let bytes_per_sample = (bit_depth / 8) as usize;
@@ -506,6 +512,11 @@ pub fn jpeg_dimensions(bytes: &[u8]) -> Result<(i32, i32, i32), ImageSchemaError
                 "expected JPEG marker at offset {pos}"
             )));
         }
+        // 0xFF fill bytes may precede a marker (as the decoder allows).
+        if bytes[pos + 1] == 0xff {
+            pos += 1;
+            continue;
+        }
         let marker = bytes[pos + 1];
         // Standalone markers without a length field.
         if marker == 0xd8 || (0xd0..=0xd9).contains(&marker) {
@@ -534,6 +545,26 @@ pub fn jpeg_dimensions(bytes: &[u8]) -> Result<(i32, i32, i32), ImageSchemaError
     Err(ImageSchemaError::Corrupt(
         "no JPEG start-of-frame found".to_string(),
     ))
+}
+
+/// The filtered (pre-unfilter) byte length of a PNG's image data: one
+/// filter byte per row, per Adam7 pass when interlaced.
+fn png_raw_len(width: i32, height: i32, channels: usize, bit_depth: u8, interlaced: bool) -> u64 {
+    let (width, height) = (width.max(0) as u64, height.max(0) as u64);
+    let row = |w: u64| (w * channels as u64 * bit_depth as u64).div_ceil(8) + 1;
+    if !interlaced {
+        return height.saturating_mul(row(width));
+    }
+    const PASSES: [(u64, u64, u64, u64); 7] =
+        [(0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8), (2, 0, 4, 4), (0, 2, 2, 4), (1, 0, 2, 2), (0, 1, 1, 2)];
+    PASSES
+        .iter()
+        .filter(|&&(x0, y0, _, _)| width > x0 && height > y0)
+        .map(|&(x0, y0, dx, dy)| {
+            let (pw, ph) = ((width - x0).div_ceil(dx), (height - y0).div_ceil(dy));
+            ph.saturating_mul(row(pw))
+        })
+        .fold(0u64, u64::saturating_add)
 }
 
 /// Refuses images whose decoded buffers would exceed a Java array (2 GiB),
@@ -1143,6 +1174,7 @@ pub fn decode_jpeg(origin: Option<String>, bytes: &[u8]) -> Result<ImageData, Im
     let mut restart_interval: usize = 0;
     let mut adobe_transform: Option<u8> = None;
     let mut sof: Option<(i32, i32, Vec<JpegComponent>, bool)> = None;
+    let mut scanned = false;
     let mut pos = 2_usize;
     loop {
         if pos >= bytes.len() {
@@ -1264,7 +1296,13 @@ pub fn decode_jpeg(origin: Option<String>, bytes: &[u8]) -> Result<ImageData, Im
                 let height = i32::from(u16::from_be_bytes(segment[1..3].try_into().unwrap()));
                 let width = i32::from(u16::from_be_bytes(segment[3..5].try_into().unwrap()));
                 let count = segment[5] as usize;
-                check_pixel_budget(width, height, count.max(4) as u64)?;
+                if !matches!(count, 1 | 3 | 4) {
+                    return Err(ImageSchemaError::UnsupportedFormat(format!("JPEG with {count} components")));
+                }
+                // Peak memory: per component i32 coefficients and an 8-bit
+                // plane over block-rounded sizes (sampling up to 4x), plus
+                // the 4-byte output pixels.
+                check_pixel_budget(width.saturating_add(32), height.saturating_add(32), count as u64 * 5 + 4)?;
                 if segment.len() < 6 + count * 3 {
                     return Err(ImageSchemaError::Corrupt(
                         "short SOF components".to_string(),
@@ -1409,6 +1447,7 @@ pub fn decode_jpeg(origin: Option<String>, bytes: &[u8]) -> Result<ImageData, Im
                     }
                 }
                 sof = Some((width, height, comps, progressive));
+                scanned = true;
                 pos = next_pos;
                 continue;
             }
@@ -1421,6 +1460,9 @@ pub fn decode_jpeg(origin: Option<String>, bytes: &[u8]) -> Result<ImageData, Im
             "JPEG ended before start of scan".to_string(),
         ));
     };
+    if !scanned {
+        return Err(ImageSchemaError::Corrupt("JPEG has no scan".to_string()));
+    }
     finish_image(comps, &quant_tables, width, height, adobe_transform, origin)
 }
 

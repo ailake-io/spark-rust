@@ -39,6 +39,30 @@ public final class ImageDecodeProvider implements OperationProvider {
         return "image_decode:";
     }
 
+    /**
+     * Whether ImageIO's header says the decoded pixels fit a Java array
+     * (4 bytes a pixel): larger images are invalid rows, never decoded.
+     */
+    private static boolean withinBudget(byte[] encoded) {
+        try (javax.imageio.stream.ImageInputStream stream =
+                javax.imageio.ImageIO.createImageInputStream(new ByteArrayInputStream(encoded))) {
+            java.util.Iterator<javax.imageio.ImageReader> readers = javax.imageio.ImageIO.getImageReaders(stream);
+            if (!readers.hasNext()) {
+                return true; // not an image ImageIO knows: decode returns no row
+            }
+            javax.imageio.ImageReader reader = readers.next();
+            try {
+                reader.setInput(stream, true, true);
+                long pixels = (long) reader.getWidth(0) * reader.getHeight(0);
+                return pixels * 4 <= Integer.MAX_VALUE;
+            } finally {
+                reader.dispose();
+            }
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
     @Override
     public byte[] invoke(String operation, byte[] arrowIpc) throws Exception {
         System.setProperty("java.awt.headless", "true");
@@ -65,7 +89,9 @@ public final class ImageDecodeProvider implements OperationProvider {
                     for (int i = 0; i < rows; i++) {
                         String origin = origins.isNull(i) ? null : new String(origins.get(i), java.nio.charset.StandardCharsets.UTF_8);
                         byte[] encoded = data.isNull(i) ? new byte[0] : data.get(i);
-                        scala.Option<Row> decoded = ImageSchema$.MODULE$.decode(origin, encoded);
+                        scala.Option<Row> decoded = withinBudget(encoded)
+                                ? ImageSchema$.MODULE$.decode(origin, encoded)
+                                : scala.Option.empty();
                         boolean valid = decoded.isDefined();
                         ((BitVector) out.getVector(0)).setSafe(i, valid ? 1 : 0);
                         if (valid) {
