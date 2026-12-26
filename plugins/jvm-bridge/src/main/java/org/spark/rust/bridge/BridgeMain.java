@@ -48,8 +48,16 @@ public final class BridgeMain {
 
     /** Refuses calls without the engine's token (constant-time comparison). */
     private static final class TokenCheck implements io.grpc.ServerInterceptor {
-        static final io.grpc.Metadata.Key<String> KEY =
-                io.grpc.Metadata.Key.of("x-spark-rust-plugin-token", io.grpc.Metadata.ASCII_STRING_MARSHALLER);
+        static final io.grpc.Metadata.Key<String> MAC =
+                io.grpc.Metadata.Key.of("x-spark-rust-plugin-mac", io.grpc.Metadata.ASCII_STRING_MARSHALLER);
+        /** Nonces already used by the engine: a captured MAC cannot be replayed. */
+        private final java.util.Map<String, Boolean> seen = java.util.Collections.synchronizedMap(
+                new java.util.LinkedHashMap<String, Boolean>() {
+                    @Override
+                    protected boolean removeEldestEntry(java.util.Map.Entry<String, Boolean> eldest) {
+                        return size() > 100_000;
+                    }
+                });
         private final byte[] expected;
 
         TokenCheck(String token) {
@@ -63,7 +71,7 @@ public final class BridgeMain {
         static final io.grpc.Metadata.Key<String> PROOF =
                 io.grpc.Metadata.Key.of("x-spark-rust-plugin-proof", io.grpc.Metadata.ASCII_STRING_MARSHALLER);
 
-        /** hex(HMAC-SHA256(token, nonce)): proves this bridge holds the token. */
+        /** hex(HMAC-SHA256(token, text)). */
         private String proof(String nonce) {
             try {
                 javax.crypto.Mac mac = javax.crypto.Mac.getInstance("HmacSHA256");
@@ -88,7 +96,7 @@ public final class BridgeMain {
                 if (expected == null || nonce == null) {
                     return next.startCall(call, headers);
                 }
-                String answer = proof(nonce);
+                String answer = proof("bridge|" + nonce);
                 return next.startCall(new io.grpc.ForwardingServerCall.SimpleForwardingServerCall<Q, R>(call) {
                     @Override
                     public void sendHeaders(io.grpc.Metadata responseHeaders) {
@@ -98,9 +106,15 @@ public final class BridgeMain {
                 }, headers);
             }
             if (expected != null) {
-                String given = headers.get(KEY);
+                // The engine proves it holds the token with a one-time MAC.
+                String nonce = headers.get(NONCE);
+                String given = headers.get(MAC);
+                boolean fresh = nonce != null && nonce.length() >= 32 && seen.putIfAbsent(nonce, Boolean.TRUE) == null;
                 byte[] actual = given == null ? new byte[0] : given.getBytes(java.nio.charset.StandardCharsets.UTF_8);
-                if (!java.security.MessageDigest.isEqual(expected, actual)) {
+                byte[] wanted = fresh
+                        ? proof("engine|" + nonce).getBytes(java.nio.charset.StandardCharsets.UTF_8)
+                        : new byte[] {1};
+                if (!fresh || !java.security.MessageDigest.isEqual(wanted, actual)) {
                     call.close(io.grpc.Status.UNAUTHENTICATED.withDescription("bad plugin token"), new io.grpc.Metadata());
                     return new io.grpc.ServerCall.Listener<Q>() {};
                 }

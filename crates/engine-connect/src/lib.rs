@@ -25,6 +25,7 @@ mod sql_script;
 mod table_stats;
 mod temp_view_using;
 mod image_source;
+mod libsvm_source;
 mod ml_command;
 mod local_relation_cache;
 mod python_cogroup_map;
@@ -11482,7 +11483,7 @@ impl ConnectSession {
             if structured
                 && matches!(
                     format.to_ascii_lowercase().as_str(),
-                    "parquet" | "csv" | "json" | "text" | "orc" | "avro" | "binaryfile" | "xml" | "image"
+                    "parquet" | "csv" | "json" | "text" | "orc" | "avro" | "binaryfile" | "xml" | "image" | "libsvm"
                 )
             {
                 file_selection::check_directory_structure(path)
@@ -12038,6 +12039,14 @@ impl ConnectSession {
                     .map(|(key, value)| (key.to_ascii_lowercase(), value.as_str()))
                     .collect::<HashMap<_, _>>();
                 let (schema, partitions) = image_source::read(path, &options).await?;
+                Ok(self.sql.read_batches(schema, partitions)?)
+            }
+            "libsvm" => {
+                let options = options
+                    .iter()
+                    .map(|(key, value)| (key.to_ascii_lowercase(), value.as_str()))
+                    .collect::<HashMap<_, _>>();
+                let (schema, partitions) = libsvm_source::read(path, &options)?;
                 Ok(self.sql.read_batches(schema, partitions)?)
             }
             "binaryfile" => {

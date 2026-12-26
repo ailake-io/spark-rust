@@ -60,8 +60,11 @@ parametrizadas, o provider cujo `operation()` é o prefixo mais longo.
 
 O bridge executa código do usuário (`reflect`, UDFs Java/Scala, drivers
 JDBC). Ele escuta só em `127.0.0.1` (mude com `SPARK_RUST_PLUGIN_BIND`) e
-recusa (`UNAUTHENTICATED`) toda chamada sem o cabeçalho
-`x-spark-rust-plugin-token` igual a `SPARK_RUST_PLUGIN_TOKEN`. O motor gera
+recusa (`UNAUTHENTICATED`) toda chamada sem prova do token
+`SPARK_RUST_PLUGIN_TOKEN`: o token nunca trafega; o motor manda um nonce
+novo e `HMAC(token, "engine|" + nonce)` (nonce repetido é recusado) e, em
+cada conexão, só envia dados depois que o bridge responde ao `Describe` com
+`HMAC(token, "bridge|" + nonce)`. O motor gera
 um token aleatório por processo e o passa ao bridge que inicia; ao rodar o
 bridge à mão, defina o mesmo `SPARK_RUST_PLUGIN_TOKEN` nos dois. Sessões
 restritas nunca chamam `reflect` nem JDBC.

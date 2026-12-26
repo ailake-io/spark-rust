@@ -61,6 +61,22 @@ fn needs_jvm(bytes: &[u8], native: &Result<engine_ml::ImageData, engine_ml::Imag
     native.is_err() || bytes.starts_with(&[0xff, 0xd8])
 }
 
+/// Whether the header announces more pixel bytes than a Java array holds
+/// (Spark's decoder fails there too): such a file is an invalid row and
+/// is never decoded, natively or by the bridge.
+fn too_large(bytes: &[u8]) -> bool {
+    let size = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") && bytes.len() >= 24 {
+        let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]) as u64;
+        let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]) as u64;
+        Some((width, height))
+    } else if bytes.starts_with(&[0xff, 0xd8]) {
+        engine_ml::jpeg_dimensions(bytes).ok().map(|(w, h, _)| (w.max(0) as u64, h.max(0) as u64))
+    } else {
+        None
+    };
+    size.is_some_and(|(width, height)| width.saturating_mul(height).saturating_mul(4) > i32::MAX as u64)
+}
+
 fn bridge_configured() -> bool {
     std::env::var_os("SPARK_RUST_PLUGIN_HOME").is_some() || std::env::var_os("SPARK_RUST_PLUGIN_ADDR").is_some()
 }
@@ -143,6 +159,10 @@ pub(crate) async fn read(
             let mut for_jvm = Vec::new();
             for (row, origin) in origins.iter().enumerate() {
                 let bytes = contents.value(row);
+                if too_large(bytes) {
+                    decoded.push(Decoded::invalid());
+                    continue;
+                }
                 let native = engine_ml::read_image(Some(origin.clone()), bytes);
                 if jvm && needs_jvm(bytes, &native) {
                     for_jvm.push(row);
