@@ -3712,4 +3712,13 @@ fn jpeg_decode_matches_spark_imageio_bytes() {
         cases += 1;
     }
     assert_eq!(cases, 31);
+    // A scan bomb (the same scan repeated) is refused, not decoded 101 times.
+    let jpg = std::fs::read(format!("{dir}/s444.jpg")).unwrap();
+    let sos = jpg.windows(2).position(|w| w == [0xff, 0xda]).unwrap();
+    let mut bomb = jpg[..sos].to_vec();
+    for _ in 0..101 {
+        bomb.extend_from_slice(&jpg[sos..jpg.len() - 2]);
+    }
+    bomb.extend_from_slice(&[0xff, 0xd9]);
+    assert!(engine_ml::read_image(None, &bomb).is_err());
 }

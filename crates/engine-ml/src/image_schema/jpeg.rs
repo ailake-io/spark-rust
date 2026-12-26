@@ -613,6 +613,8 @@ fn ycc_to_bgr(y: &[u8], cb: &[u8], cr: &[u8], out: &mut Vec<u8>) {
 
 // ---------------------------------------------------------------- parse
 
+const MAX_SCANS: usize = 100;
+
 pub(super) fn decode(origin: Option<String>, bytes: &[u8]) -> Result<ImageData, ImageSchemaError> {
     if !bytes.starts_with(&[0xff, 0xd8]) {
         return Err(corrupt("missing JPEG SOI"));
@@ -624,7 +626,7 @@ pub(super) fn decode(origin: Option<String>, bytes: &[u8]) -> Result<ImageData, 
     let (mut jfif, mut exif) = (false, false);
     let mut adobe: Option<u8> = None;
     let mut frame: Option<Frame> = None;
-    let mut scanned = false;
+    let mut scans = 0usize;
     let mut pos = 2usize;
     while pos < bytes.len() {
         if bytes[pos] != 0xff {
@@ -780,6 +782,13 @@ pub(super) fn decode(origin: Option<String>, bytes: &[u8]) -> Result<ImageData, 
                 let Some(frame) = frame.as_mut() else {
                     return Err(corrupt("SOS before SOF"));
                 };
+                // Each scan walks the whole frame even without entropy data:
+                // bound the work (libjpeg-turbo's max_scans). Real files use
+                // a few dozen; refused files go to the JVM decoder.
+                scans += 1;
+                if scans > MAX_SCANS {
+                    return Err(ImageSchemaError::UnsupportedFormat(format!("JPEG with more than {MAX_SCANS} scans")));
+                }
                 let n = usize::from(*segment.first().ok_or_else(|| corrupt("short SOS"))?);
                 if n == 0 || n > 4 || n > frame.comps.len() || segment.len() < 4 + n * 2 {
                     return Err(corrupt("bad SOS"));
@@ -822,7 +831,6 @@ pub(super) fn decode(origin: Option<String>, bytes: &[u8]) -> Result<ImageData, 
                 let start = pos + length;
                 let mut bits = Bits { data: bytes, pos: start, buffer: 0, count: 0 };
                 decode_scan(frame, &scan, &dc_tables, &ac_tables, restart_interval, &mut bits)?;
-                scanned = true;
                 pos = Bits::scan_end(bytes, bits.pos.max(start));
                 continue;
             }
@@ -833,7 +841,7 @@ pub(super) fn decode(origin: Option<String>, bytes: &[u8]) -> Result<ImageData, 
     let Some(frame) = frame else {
         return Err(corrupt("JPEG ended before start of frame"));
     };
-    if !scanned {
+    if scans == 0 {
         return Err(corrupt("JPEG ended before start of scan"));
     }
     finish(frame, &quant, jfif, exif, adobe, origin)
