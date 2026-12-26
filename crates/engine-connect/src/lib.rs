@@ -6807,6 +6807,14 @@ impl ConnectSession {
             let text = table.options.get("viewText").cloned().unwrap_or_default();
             return Box::pin(self.run_sql(&text)).await;
         }
+        if table.provider == "jdbc" {
+            let source = proto::read::DataSource {
+                format: Some("jdbc".into()),
+                options: table.options.clone().into_iter().collect(),
+                ..Default::default()
+            };
+            return self.read_jdbc(&source).await;
+        }
         let schema = parse_spark_schema(&table.schema_ddl)?;
         let data_fields = schema
             .fields()
@@ -7737,6 +7745,9 @@ impl ConnectSession {
         if create.query.is_none() && create.options.contains_key("path") {
             return self.create_table_over_location(create).await;
         }
+        if create.query.is_none() && create.format.eq_ignore_ascii_case("jdbc") {
+            return self.create_jdbc_table(create).await;
+        }
         // `CREATE TABLE t (...) USING fmt [AS SELECT ...]` without LOCATION:
         // a managed table, written like `saveAsTable`.
         let create_options = create.ordered_options();
@@ -7929,6 +7940,94 @@ impl ConnectSession {
             Arc::new(datafusion::arrow::datatypes::Schema::empty()),
             vec![Vec::new()],
         )?)
+    }
+
+    /// `CREATE TABLE t [(cols)] USING jdbc OPTIONS (...)`: a catalog table
+    /// over a JDBC table, its schema resolved through the JVM bridge as
+    /// Spark's JDBC relation does; reads and inserts go to the database.
+    async fn create_jdbc_table(&self, create: ManagedCreateTable) -> Result<NativeQuery, ConnectError> {
+        let empty = || -> Result<NativeQuery, ConnectError> {
+            Ok(self.sql.read_batches(Arc::new(datafusion::arrow::datatypes::Schema::empty()), vec![Vec::new()])?)
+        };
+        let (database, bare) = catalog::parse_table_identifier(&create.name, &self.current_database()?)?;
+        if self.catalog_table(&database, &bare)?.is_some() {
+            if create.if_not_exists {
+                return empty();
+            }
+            if !create.replace {
+                return Err(ConnectError::UnsupportedPlan(format!(
+                    "[TABLE_OR_VIEW_ALREADY_EXISTS] Cannot create table or view `spark_catalog`.`{database}`.`{bare}` because it already exists.\nChoose a different name, drop or replace the existing object, or add the IF NOT EXISTS clause to tolerate pre-existing objects. SQLSTATE: 42P07"
+                )));
+            }
+        }
+        let source = proto::read::DataSource {
+            format: Some("jdbc".into()),
+            options: create.options.clone(),
+            ..Default::default()
+        };
+        let actual = self.read_jdbc_with(&source, true).await?.arrow_schema();
+        let actual_ddl = schema_fields_to_ddl(actual.fields())?;
+        if !create.columns.is_empty() {
+            let declared = create
+                .columns
+                .iter()
+                .map(|(name, data_type)| format!("{} {data_type}", quote_sql_identifier(name)))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let declared = parse_spark_schema(&declared)?;
+            let same = declared.fields().len() == actual.fields().len()
+                && declared.fields().iter().zip(actual.fields()).all(|(d, a)| {
+                    d.name().eq_ignore_ascii_case(a.name()) && d.data_type() == a.data_type()
+                });
+            if !same {
+                // Spark's StructType.toDDL.
+                let shown = |schema: &datafusion::arrow::datatypes::Schema| {
+                    schema
+                        .fields()
+                        .iter()
+                        .map(|field| {
+                            let name = field.name();
+                            let plain = name.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                                && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+                            let name = if plain { name.clone() } else { format!("`{}`", name.replace('`', "``")) };
+                            format!(
+                                "{name} {}{}",
+                                engine_sql::spark_type_sql(field.data_type()),
+                                if field.is_nullable() { "" } else { " NOT NULL" }
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join(",")
+                };
+                return Err(ConnectError::UnsupportedPlan(format!(
+                    "[USER_SPECIFIED_AND_ACTUAL_SCHEMA_MISMATCH] The user-specified schema doesn't match the actual schema:\nuser-specified: {}, actual: {}. If you're using\nDataFrameReader.schema API or creating a table, please do not specify the schema.\nOr if you're scanning an existed table, please drop it and re-create it. SQLSTATE: 42K03",
+                    shown(&declared),
+                    shown(&actual)
+                )));
+            }
+        }
+        let location = self
+            .catalog
+            .lock()
+            .map_err(|_| ConnectError::UnsupportedPlan("catalog lock is poisoned".into()))?
+            .database_location(&database)
+            .join(&bare);
+        let table = catalog::CatalogTable {
+            database,
+            name: bare,
+            provider: "jdbc".into(),
+            location,
+            managed: true,
+            schema_ddl: actual_ddl,
+            partition_columns: Vec::new(),
+            option_order: create.option_order.clone(),
+            options: create.options.into_iter().collect(),
+            properties: create.properties.into_iter().collect(),
+            bucket_spec: None,
+        };
+        self.update_catalog(|catalog| catalog.put(table))?;
+        self.sync_catalog_tables().await?;
+        empty()
     }
 
     /// `CREATE [OR REPLACE] VIEW`: stored in the shared catalog (listed as VIEW).
@@ -9784,7 +9883,8 @@ impl ConnectSession {
         };
         // An object-store location always appends: no local directory to test
         // (treating it as absent overwrote the existing data).
-        let exists = catalog::is_remote(&table.location) || table.location.exists();
+        // A JDBC table's rows live in the database: inserts append (or overwrite).
+        let exists = table.provider == "jdbc" || catalog::is_remote(&table.location) || table.location.exists();
         self.execute_write_operation(&proto::WriteOperation {
             input: Some(relation),
             source: Some(table.provider.clone()),
@@ -11132,8 +11232,18 @@ impl ConnectSession {
         &self,
         source: &proto::read::DataSource,
     ) -> Result<NativeQuery, ConnectError> {
+        self.read_jdbc_with(source, false).await
+    }
+
+    /// The JDBC source's rows, or (`schema_only`) its resolved schema alone.
+    async fn read_jdbc_with(
+        &self,
+        source: &proto::read::DataSource,
+        schema_only: bool,
+    ) -> Result<NativeQuery, ConnectError> {
         let mut config = self.jdbc_config(source.options.clone().into_iter().collect());
         config["predicates"] = serde_json::json!(source.predicates);
+        config["schemaOnly"] = serde_json::json!(schema_only);
         let endpoint = jvm_plugin::bridge_endpoint();
         jvm_plugin::check_bridge(&endpoint).await.map_err(|error| {
             ConnectError::UnsupportedPlan(format!("JVM bridge unavailable at {endpoint}: {error}"))
@@ -19227,7 +19337,11 @@ fn parse_managed_create_table(sql: &str) -> Option<Result<ManagedCreateTable, St
         .iter()
         .any(|(key, _)| key.eq_ignore_ascii_case("path"));
     if create.temporary
-        || (create.columns.is_empty() && create.query.is_none() && location.is_none() && !option_path)
+        || (create.columns.is_empty()
+            && create.query.is_none()
+            && location.is_none()
+            && !option_path
+            && !format.eq_ignore_ascii_case("jdbc"))
     {
         return None;
     }

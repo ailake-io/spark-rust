@@ -1574,6 +1574,22 @@ pub(crate) fn show_create_table(
         .filter(|(key, _)| !key.eq_ignore_ascii_case("path"))
         .map(|(key, value)| (key.clone(), value.clone()))
         .collect::<BTreeMap<_, _>>();
+    // Spark's redaction (spark.redaction.regex, spark.sql.redaction.options.regex):
+    // a key or value that names a secret or a url.
+    let options = options
+        .into_iter()
+        .map(|(key, value)| {
+            let secret = |text: &str| {
+                let lower = text.to_ascii_lowercase();
+                ["secret", "password", "token", "accesskey", "access.key", "url"].iter().any(|w| lower.contains(w))
+            };
+            if secret(&key) || secret(&value) {
+                (key, "*********(redacted)".to_owned())
+            } else {
+                (key, value)
+            }
+        })
+        .collect::<BTreeMap<_, _>>();
     if !options.is_empty() {
         out.push_str("OPTIONS ");
         out.push_str(&concat_by_multi_lines(&quote_pairs(&options)));

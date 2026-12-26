@@ -162,13 +162,15 @@ public final class JdbcBridgeProvider implements OperationProvider {
         String timeZone = config.path("timeZone").asText("UTC");
         StructType schema = JDBCRelation$.MODULE$.getSchema(resolver(caseSensitive), options);
         List<JDBCPartition> partitions = new ArrayList<>();
+        // schemaOnly: the resolved schema and no rows (CREATE TABLE ... USING jdbc).
+        boolean schemaOnly = config.path("schemaOnly").asBoolean(false);
         JsonNode predicates = config.get("predicates");
         if (predicates != null && predicates.isArray() && predicates.size() > 0) {
             int index = 0;
             for (JsonNode predicate : predicates) {
                 partitions.add(new JDBCPartition(predicate.asText(), index++));
             }
-        } else {
+        } else if (!schemaOnly) {
             for (Partition p : JDBCRelation$.MODULE$.columnPartition(
                     schema, resolver(caseSensitive), timeZone, options)) {
                 partitions.add((JDBCPartition) p);
