@@ -3281,11 +3281,11 @@ mod tests {
             data: data.to_vec(),
             crc: i64::from(crc32fast::hash(data)) + if valid { 0 } else { 1 },
         };
-        let mut bad = super::ArtifactUpload::new(name.clone()).unwrap();
+        let mut bad = super::ArtifactUpload::new(name.clone(), "test").unwrap();
         bad.write(&chunk(bytes, false)).unwrap();
         assert!(!bad.finish(&session).unwrap().is_crc_successful);
         assert!(!session.local_relation_artifacts.contains(&hash));
-        let mut upload = super::ArtifactUpload::new(name.clone()).unwrap();
+        let mut upload = super::ArtifactUpload::new(name.clone(), "test").unwrap();
         upload.write(&chunk(&bytes[..5], true)).unwrap();
         upload.write(&chunk(&bytes[5..], true)).unwrap();
         assert!(upload.finish(&session).unwrap().is_crc_successful);
@@ -3295,10 +3295,10 @@ mod tests {
                 .local_relation_artifacts
                 .contains(&hash)
         );
-        let mut bad_hash = super::ArtifactUpload::new(name).unwrap();
+        let mut bad_hash = super::ArtifactUpload::new(name, "test").unwrap();
         bad_hash.write(&chunk(b"different", true)).unwrap();
         assert!(bad_hash.finish(&session).is_err());
-        assert!(super::ArtifactUpload::new("cache/../escape".into()).is_err());
+        assert!(super::ArtifactUpload::new("cache/../escape".into(), "test").is_err());
     }
 
     fn config_request(operation: proto::config_request::operation::OpType) -> proto::ConfigRequest {

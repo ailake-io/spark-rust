@@ -815,6 +815,24 @@ fn restricted_sql_ok(sql: &str) -> bool {
     let Ok(statements) = Parser::parse_sql(&HiveDialect {}, sql) else {
         return false;
     };
+    // `` format.`path` `` tables read files directly (some formats into
+    // memory, past the analyzer rule's scan check).
+    const FILE_SOURCES: &[&str] = &[
+        "parquet", "csv", "json", "text", "orc", "avro", "xml", "binaryfile", "image", "libsvm", "delta", "iceberg",
+        "file", "hive",
+    ];
+    let path_table = std::cell::Cell::new(false);
+    let walked = engine_sql::spark_input_file::rewrite_tables(sql, |parts| {
+        if let [format, _] = parts {
+            if FILE_SOURCES.contains(&format.to_ascii_lowercase().as_str()) {
+                path_table.set(true);
+            }
+        }
+        None
+    });
+    if walked.is_err() || path_table.get() {
+        return false;
+    }
     match statements.as_slice() {
         [Statement::Query(query)] => !has_select_into(query),
         [Statement::Insert(insert)] => {
@@ -6732,6 +6750,12 @@ impl ConnectSession {
     }
 
     async fn sync_catalog_tables(&self) -> Result<(), ConnectError> {
+        // A restricted session reads only Unity Catalog tables: the
+        // session catalog's file tables are never registered for it (some
+        // formats read eagerly, past the restricted analyzer's scan check).
+        if self.restricted {
+            return Ok(());
+        }
         let poisoned = || ConnectError::UnsupportedPlan("catalog lock is poisoned".into());
         let (first_sync, version, tables) = {
             let catalog = self.catalog.lock().map_err(|_| poisoned())?;
@@ -11740,6 +11764,10 @@ impl ConnectSession {
         options: &HashMap<String, String>,
         schema: Option<&str>,
     ) -> Result<NativeQuery, ConnectError> {
+        // Every format funnels here; several read eagerly into memory.
+        if self.restricted {
+            return Err(restricted_error("reading files"));
+        }
         // Spark checks the path first: `[PATH_NOT_FOUND]` (globs excluded).
         let not_found = || {
             let shown = if engine_sql::is_object_store_path(path) || path.starts_with("file:") {
@@ -24874,6 +24902,26 @@ mod restricted_sql_tests {
             Err(error) => error.to_string(),
         };
         assert!(error.to_string().contains("INSUFFICIENT_PERMISSIONS"), "{error}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn restricted_sessions_cannot_read_eager_file_formats() {
+        let dir = std::env::temp_dir().join(format!("spark-rust-restricted-eager-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), "secret\n").unwrap();
+        let session = super::ConnectSession::for_principal(None, true);
+        for format in ["text", "orc", "avro", "json", "csv"] {
+            let query = format!("SELECT * FROM {format}.`{}`", dir.display());
+            let error = match session.run_sql_unmapped(&query).await {
+                Ok(query) => match query.collect().await {
+                    Ok(rows) => panic!("{format} read {} batches", rows.len()),
+                    Err(error) => error.to_string(),
+                },
+                Err(error) => error.to_string(),
+            };
+            assert!(error.contains("INSUFFICIENT_PERMISSIONS"), "{format}: {error}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
