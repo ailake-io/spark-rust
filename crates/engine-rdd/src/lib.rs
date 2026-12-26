@@ -2382,7 +2382,21 @@ where
         T: fmt::Display,
         P: AsRef<Path>,
     {
-        let path = path.as_ref();
+        self.save_as_text_file_with_compression(path.as_ref(), false)
+    }
+
+    /// Writes one gzip stream per local partition, using Spark's part filenames.
+    pub fn save_as_text_file_gzip<P: AsRef<Path>>(&self, path: P) -> Result<(), RddError>
+    where
+        T: fmt::Display,
+    {
+        self.save_as_text_file_with_compression(path.as_ref(), true)
+    }
+
+    fn save_as_text_file_with_compression(&self, path: &Path, gzip: bool) -> Result<(), RddError>
+    where
+        T: fmt::Display,
+    {
         if let Some(parent) = path
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
@@ -2392,16 +2406,24 @@ where
         std::fs::create_dir(path).map_err(|error| RddError::Io(error.to_string()))?;
         let result = (|| {
             for partition in 0..self.partition_count {
-                let file_path = path.join(format!("part-{partition:05}"));
+                let suffix = if gzip { ".gz" } else { "" };
+                let file_path = path.join(format!("part-{partition:05}{suffix}"));
                 let file = std::fs::File::create(file_path)
                     .map_err(|error| RddError::Io(error.to_string()))?;
-                let mut writer = BufWriter::new(file);
-                for value in self.compute_partition(partition)? {
-                    writeln!(writer, "{value}").map_err(|error| RddError::Io(error.to_string()))?;
-                }
-                writer
-                    .flush()
-                    .map_err(|error| RddError::Io(error.to_string()))?;
+                let writer = BufWriter::new(file);
+                let mut writer = if gzip {
+                    let mut compressed = flate2::write::GzEncoder::new(
+                        writer,
+                        flate2::Compression::default(),
+                    );
+                    self.write_text_partition(partition, &mut compressed)?;
+                    compressed.finish().map_err(|error| RddError::Io(error.to_string()))?
+                } else {
+                    let mut writer = writer;
+                    self.write_text_partition(partition, &mut writer)?;
+                    writer
+                };
+                writer.flush().map_err(|error| RddError::Io(error.to_string()))?;
             }
             std::fs::File::create(path.join("_SUCCESS"))
                 .map_err(|error| RddError::Io(error.to_string()))?;
@@ -2411,6 +2433,20 @@ where
             let _ = std::fs::remove_dir_all(path);
         }
         result
+    }
+
+    fn write_text_partition(
+        &self,
+        partition: usize,
+        writer: &mut impl Write,
+    ) -> Result<(), RddError>
+    where
+        T: fmt::Display,
+    {
+        for value in self.compute_partition(partition)? {
+            writeln!(writer, "{value}").map_err(|error| RddError::Io(error.to_string()))?;
+        }
+        Ok(())
     }
 
     /// Grava um SequenceFile local que PySpark `pickleFile` consegue ler para
