@@ -89,6 +89,8 @@ KMeans com seed: inicialização do Spark portada (`takeSample` com java.util.Ra
 
 ## Escala (resultado igual, execução diferente)
 
+`EXPLAIN` / `df.explain(mode)`: todos os modos funcionam com os mesmos títulos de seção do Spark; o plano mostra os operadores que o spark-rust de fato executa (nomes do DataFusion), não os do Spark. `codegen` mostra o plano físico (não há código Java gerado). Decisão: manter, porque nada lê o texto do plano e um plano com nomes do Spark descreveria uma execução que não acontece.
+
 Ordem das linhas sem `ORDER BY`: mesmas linhas do Spark, ordem própria e estável entre execuções. Leitura de arquivos em ordem de caminho (diretório de partição, depois nome do arquivo) e, dentro do arquivo, na ordem gravada; o Spark ordena os arquivos por tamanho decrescente sobre a listagem do sistema de arquivos, o que não é estável entre máquinas. Conferido em leitura de tabela particionada e parquet, `filter`, `limit`, `union`, `groupBy`, `distinct`, `join`, `repartition`, janela, `dropDuplicates` e `sample` (6–8 execuções seguidas, mesma ordem).
 
 Sem mudança desde a revisão de 2026-12-22: estado de `session_window` e agregações não decomponíveis guarda linhas; Python (`mapInPandas`/RDD) em subprocessos do servidor; ML coleta no driver; GraphX só local; LATERAL correlacionado com limites configuráveis.
