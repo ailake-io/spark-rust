@@ -204,8 +204,19 @@ pub fn spark_runtime_fragment(message: &str, sql: &str) -> Option<(usize, usize)
             }))
             .collect::<Vec<_>>();
         if found.is_empty() {
-            // A column's value: the one call or operator taking a column.
-            column_cast_origins(&nodes).into_iter().filter_map(span).collect()
+            // A column's value: the one call or operator taking a column
+            // (calls taking text as it is cast nothing).
+            let origins = column_cast_origins(&nodes);
+            let casting: Vec<&Expr> = origins
+                .iter()
+                .copied()
+                .filter(|expr| match expr {
+                    Expr::Function(function) => !TEXT_NATIVE.contains(&function_name(function).as_str()),
+                    _ => true,
+                })
+                .collect();
+            let origins = if casting.is_empty() { origins } else { casting };
+            origins.into_iter().filter_map(span).collect()
         } else {
             found
         }
@@ -252,6 +263,17 @@ pub fn spark_runtime_fragment(message: &str, sql: &str) -> Option<(usize, usize)
         _ => None,
     }
 }
+
+/// Functions that take a STRING argument as it is (no implicit cast).
+const TEXT_NATIVE: &[&str] = &[
+    "upper", "lower", "ucase", "lcase", "length", "char_length", "character_length", "len", "concat",
+    "concat_ws", "substring", "substr", "trim", "ltrim", "rtrim", "btrim", "lpad", "rpad", "replace",
+    "reverse", "initcap", "split", "regexp_replace", "regexp_extract", "translate", "instr", "locate",
+    "position", "left", "right", "contains", "startswith", "endswith", "like", "rlike", "coalesce",
+    "nvl", "ifnull", "count", "first", "last", "min", "max", "collect_list", "collect_set", "md5",
+    "sha1", "sha2", "crc32", "hash", "xxhash64", "base64", "ascii", "string", "typeof", "isnull",
+    "isnotnull", "octet_length", "bit_length", "repeat", "format_string", "printf", "lcase",
+];
 
 /// The calls and arithmetic/comparison operators taking a column directly
 /// (where Spark's implicit cast of a column value has its origin).

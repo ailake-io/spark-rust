@@ -1257,6 +1257,9 @@ fn rename_dates(plan: LogicalPlan) -> Result<(LogicalPlan, Vec<(String, String)>
                 };
                 let mut name = alias.name.clone();
                 date_names(named, &schema, &mut name);
+                if name.contains('[') {
+                    struct_field_names(named, &schema, &mut name);
+                }
                 if name == alias.name {
                     exprs.push(expr.clone());
                     continue;
@@ -1285,6 +1288,63 @@ fn rename_dates(plan: LogicalPlan) -> Result<(LogicalPlan, Vec<(String, String)>
         }
         other => Ok((other, Vec::new())),
     }
+}
+
+/// Spark names a struct field read by subscript as a field (`st['x']` is
+/// `st.x`, `n[0]['y']` is `n[0].y`); the SQL names come from the text, before
+/// types are known. Rewrites each such `base[key]` found in `name`.
+fn struct_field_names(expr: &Expr, schema: &datafusion::common::DFSchema, name: &mut String) {
+    // The texts the SQL names may spell an access chain with (subscripts,
+    // fields, a leading qualifier) and Spark's text; whether it is a struct
+    // field read by a string key.
+    fn texts(expr: &Expr, schema: &datafusion::common::DFSchema) -> Option<(Vec<String>, String, bool)> {
+        match expr {
+            Expr::Column(column) => {
+                let mut written = vec![column.name.clone()];
+                if let Some(relation) = &column.relation {
+                    written.push(format!("{}.{}", relation.table(), column.name));
+                }
+                Some((written, column.name.clone(), false))
+            }
+            Expr::ScalarFunction(function)
+                if matches!(function.func.name(), "spark_extract_value" | "get_field") && function.args.len() == 2 =>
+            {
+                let key = match &function.args[1] {
+                    Expr::Cast(cast) => cast.expr.as_ref(),
+                    other => other,
+                };
+                let Expr::Literal(key, _) = key else { return None };
+                use datafusion::common::ScalarValue as V;
+                let (text, field) = match key {
+                    V::Utf8(Some(k)) | V::Utf8View(Some(k)) | V::LargeUtf8(Some(k)) => (k.clone(), true),
+                    other if !other.is_null() => (other.to_string(), false),
+                    _ => return None,
+                };
+                let (written, spark, _) = texts(&function.args[0], schema)?;
+                let structured = matches!(function.args[0].get_type(schema).ok()?, DataType::Struct(_));
+                let field = structured && field;
+                let mut out: Vec<String> = written.iter().map(|w| format!("{w}[{text}]")).collect();
+                if field {
+                    out.extend(written.iter().map(|w| format!("{w}.{text}")));
+                }
+                let spark = if field { format!("{spark}.{text}") } else { format!("{spark}[{text}]") };
+                Some((out, spark, field))
+            }
+            _ => None,
+        }
+    }
+    // Outermost first: its text covers the inner accesses.
+    let _ = expr.apply(|e| {
+        if let Some((written, spark, true)) = texts(e, schema) {
+            // Longest spelling first (`t.q.a[b]` before `q.a[b]`).
+            let mut written = written;
+            written.sort_by_key(|w| std::cmp::Reverse(w.len()));
+            if let Some(found) = written.iter().find(|w| *w != &spark && w.contains('[') && name.contains(w.as_str())) {
+                *name = name.replace(found.as_str(), &spark);
+            }
+        }
+        Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
+    });
 }
 
 /// `expr`'s name text with date arithmetic spelled as Spark's calls,

@@ -1073,7 +1073,9 @@ pub(crate) fn spark_name(expr: &Expr) -> Option<String> {
                     // or of an element (`n[0].y`).
                     sqlparser::ast::AccessExpr::Dot(Expr::Identifier(field))
                         if matches!(root.as_ref(), Expr::Function(_) | Expr::Struct { .. })
-                            || text.ends_with(']') =>
+                            || text.ends_with(']')
+                            // `q.a['b']`: a field path mixed with subscripts.
+                            || access_chain.iter().any(|a| matches!(a, sqlparser::ast::AccessExpr::Subscript(_))) =>
                     {
                         text.push('.');
                         text.push_str(&field.value);
