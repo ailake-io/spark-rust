@@ -3733,4 +3733,13 @@ fn jpeg_decode_matches_spark_imageio_bytes() {
     }
     bomb.extend_from_slice(&[0xff, 0xd9]);
     assert!(matches!(engine_ml::read_image(None, &bomb), Err(engine_ml::ImageSchemaError::ResourceLimit(_))));
+    // And when a reserved marker's length would skip over the scans.
+    let scan = jpg.windows(2).position(|w| w == [0xff, 0xda]).unwrap();
+    let mut hidden = jpg[..scan].to_vec();
+    hidden.extend_from_slice(&[0xff, 0x02, 0xff, 0xff]);
+    for _ in 0..101 {
+        hidden.extend_from_slice(&jpg[scan..jpg.len() - 2]);
+    }
+    hidden.extend_from_slice(&[0xff, 0xd9]);
+    assert!(matches!(engine_ml::read_image(None, &hidden), Err(engine_ml::ImageSchemaError::ResourceLimit(_))));
 }

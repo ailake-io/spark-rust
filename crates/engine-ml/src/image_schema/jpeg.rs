@@ -619,25 +619,11 @@ fn ycc_to_bgr(y: &[u8], cb: &[u8], cr: &[u8], out: &mut Vec<u8>) {
 /// ImageIO would grind through it and the bridge must not either.
 const MAX_SCANS: usize = 100;
 
-/// SOS markers in the stream: a marker-only pass, entropy data skipped.
+/// SOS markers, counted conservatively as every FF DA pair: entropy data
+/// cannot hold one (FF is stuffed), so no segment length can hide a scan
+/// from this count; only metadata quoting FF DA could inflate it.
 fn count_scans(bytes: &[u8]) -> usize {
-    let (mut pos, mut scans) = (2usize, 0usize);
-    while pos + 3 < bytes.len() {
-        if bytes[pos] != 0xff || matches!(bytes[pos + 1], 0xff | 0x00 | 0x01 | 0xd0..=0xd8) {
-            pos += 1;
-            continue;
-        }
-        if bytes[pos + 1] == 0xd9 {
-            break;
-        }
-        let length = usize::from(u16::from_be_bytes([bytes[pos + 2], bytes[pos + 3]])).max(2);
-        pos += 2 + length;
-        if bytes[pos - length - 1] == 0xda {
-            scans += 1;
-            pos = Bits::scan_end(bytes, pos);
-        }
-    }
-    scans
+    bytes.windows(2).filter(|pair| pair == &[0xff, 0xda]).count()
 }
 
 pub(super) fn decode(origin: Option<String>, bytes: &[u8]) -> Result<ImageData, ImageSchemaError> {

@@ -44,6 +44,16 @@ public final class ImageDecodeProvider implements OperationProvider {
      * (4 bytes a pixel): larger images are invalid rows, never decoded.
      */
     private static boolean withinBudget(byte[] encoded) {
+        // Every JPEG scan walks the whole frame: more than 100 (counted as
+        // FF DA pairs, which entropy data cannot hold) is a scan bomb.
+        if (encoded.length > 1 && (encoded[0] & 0xff) == 0xff && (encoded[1] & 0xff) == 0xd8) {
+            int scans = 0;
+            for (int i = 0; i + 1 < encoded.length; i++) {
+                if ((encoded[i] & 0xff) == 0xff && (encoded[i + 1] & 0xff) == 0xda && ++scans > 100) {
+                    return false;
+                }
+            }
+        }
         try (javax.imageio.stream.ImageInputStream stream =
                 javax.imageio.ImageIO.createImageInputStream(new ByteArrayInputStream(encoded))) {
             java.util.Iterator<javax.imageio.ImageReader> readers = javax.imageio.ImageIO.getImageReaders(stream);
