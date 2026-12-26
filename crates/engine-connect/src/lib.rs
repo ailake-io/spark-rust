@@ -934,6 +934,7 @@ impl ConnectSession {
             let rule =
                 engine_platform::uc_catalog::RestrictedSessionRule::new(&sql.state_snapshot());
             sql.add_analyzer_rule(Arc::new(rule));
+            sql.deny_file_tables();
         }
         Self {
             sql,
@@ -24911,8 +24912,16 @@ mod restricted_sql_tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("a.txt"), "secret\n").unwrap();
         let session = super::ConnectSession::for_principal(None, true);
-        for format in ["text", "orc", "avro", "json", "csv"] {
-            let query = format!("SELECT * FROM {format}.`{}`", dir.display());
+        let file = dir.join("a.txt");
+        let queries = ["text", "orc", "avro", "json", "csv"]
+            .iter()
+            .map(|format| (format.to_string(), format!("SELECT * FROM {format}.`{}`", dir.display())))
+            .chain([
+                ("bare".to_string(), format!("SELECT * FROM `{}`", file.display())),
+                ("insert".to_string(), format!("INSERT INTO t SELECT * FROM text.`{}`", dir.display())),
+                ("escape".to_string(), format!("SELECT '\\'' x FROM text.`{}`", dir.display())),
+            ]);
+        for (format, query) in queries {
             let error = match session.run_sql_unmapped(&query).await {
                 Ok(query) => match query.collect().await {
                     Ok(rows) => panic!("{format} read {} batches", rows.len()),

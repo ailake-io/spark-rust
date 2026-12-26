@@ -490,13 +490,25 @@ pub(crate) async fn register_file_tables(
     }
     // SQL this parser rejects has no file tables it could rewrite; later
     // stages handle (or report) it.
+    let denied = || {
+        datafusion::common::DataFusionError::Plan(
+            "[INSUFFICIENT_PERMISSIONS] reading files is not available to this user; ask an administrator".into(),
+        )
+    };
     let Ok(mut statements) = Parser::parse_sql(&crate::spark_dialect::SparkDialect, sql) else {
+        // Unparsed SQL could still name a file the later stages read.
+        if session.file_tables_denied() {
+            return Err(denied());
+        }
         return Ok(None);
     };
     let mut collector = Collector::default();
     let _ = statements.visit(&mut collector);
     if collector.found.is_empty() {
         return Ok(None);
+    }
+    if session.file_tables_denied() {
+        return Err(denied());
     }
     let file_expressions = crate::spark_input_file::mentions(sql);
     let mut tagged = Vec::new();
