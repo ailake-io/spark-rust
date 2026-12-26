@@ -119,13 +119,56 @@ pub fn substitute_session_variables(
     variables: &[(String, ScalarValue)],
     zone: Option<&str>,
 ) -> Option<String> {
-    struct Alias<'a>(&'a [(String, ScalarValue)], bool);
-    impl VisitorMut for Alias<'_> {
+    substitute_session_variables_over(sql, variables, zone, &[])
+}
+
+/// The relations a query reads (`FROM`/`JOIN` tables and subqueries), as
+/// SQL text, for [`substitute_session_variables_over`]'s columns.
+pub fn query_relations(sql: &str) -> Vec<String> {
+    struct Relations(Vec<String>);
+    impl sqlparser::ast::Visitor for Relations {
+        type Break = ();
+        fn pre_visit_table_factor(&mut self, factor: &sqlparser::ast::TableFactor) -> ControlFlow<()> {
+            use sqlparser::ast::TableFactor;
+            match factor {
+                // Tables and table functions (`range(3)`), alias included.
+                TableFactor::Table { .. } => self.0.push(factor.to_string()),
+                TableFactor::Derived { lateral: false, subquery, .. } => self.0.push(format!("({subquery})")),
+                _ => {}
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let Ok(statements) = Parser::parse_sql(&SparkDialect, sql) else {
+        return Vec::new();
+    };
+    let mut relations = Relations(Vec::new());
+    let _ = sqlparser::ast::Visit::visit(&statements, &mut relations);
+    relations.0
+}
+
+/// [`substitute_session_variables`] where a bare name that is one of
+/// `columns` (lowercase) stays the column, as Spark resolves it; a
+/// qualified `session.v` is always the variable.
+// ponytail: columns of any relation of the query, not per scope.
+pub fn substitute_session_variables_over(
+    sql: &str,
+    variables: &[(String, ScalarValue)],
+    zone: Option<&str>,
+    columns: &[String],
+) -> Option<String> {
+    let variable_name = |expr: &Expr| {
+        let found = variable_name(expr)?;
+        let column = matches!(expr, Expr::Identifier(_)) && columns.iter().any(|c| c.eq_ignore_ascii_case(&found.0));
+        (!column).then_some(found)
+    };
+    struct Alias<'a, F: Fn(&Expr) -> Option<(String, String)>>(&'a [(String, ScalarValue)], bool, F);
+    impl<F: Fn(&Expr) -> Option<(String, String)>> VisitorMut for Alias<'_, F> {
         type Break = ();
         fn pre_visit_select(&mut self, select: &mut sqlparser::ast::Select) -> ControlFlow<()> {
             for item in &mut select.projection {
                 if let SelectItem::UnnamedExpr(expr) = item {
-                    if let Some((name, written)) = variable_name(expr) {
+                    if let Some((name, written)) = (self.2)(expr) {
                         if self.0.iter().any(|(n, _)| *n == name) {
                             *item = SelectItem::ExprWithAlias {
                                 expr: expr.clone(),
@@ -138,7 +181,7 @@ pub fn substitute_session_variables(
             ControlFlow::Continue(())
         }
         fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
-            if let Some((name, _)) = variable_name(expr) {
+            if let Some((name, _)) = (self.2)(expr) {
                 if let Some((_, value)) = self.0.iter().find(|(n, _)| *n == name) {
                     *expr = Expr::Identifier(Ident::with_quote('`', placeholder(&name, value)));
                     self.1 = true;
@@ -170,7 +213,7 @@ pub fn substitute_session_variables(
         }
     }
     let mut statements: Vec<Statement> = Parser::parse_sql(&SparkDialect, sql).ok()?;
-    let mut alias = Alias(variables, false);
+    let mut alias = Alias(variables, false, variable_name);
     let _ = VisitMut::visit(&mut statements, &mut alias);
     if !alias.1 {
         return None;

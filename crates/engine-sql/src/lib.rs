@@ -164,7 +164,10 @@ mod spark_rejected_syntax;
 pub use spark_rejected_syntax::spark_rejected_syntax;
 mod spark_variant_colon;
 mod spark_session_variables;
-pub use spark_session_variables::{literal_sql as spark_literal_sql, substitute_session_variables};
+pub use spark_session_variables::{
+    literal_sql as spark_literal_sql, query_relations, substitute_session_variables,
+    substitute_session_variables_over,
+};
 pub use spark_error_sql::type_sql as spark_type_sql;
 pub use spark_cast_rules::spark_logical_operands;
 mod spark_identifier_clause;

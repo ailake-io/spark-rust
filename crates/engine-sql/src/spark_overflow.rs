@@ -1321,6 +1321,10 @@ fn struct_field_names(expr: &Expr, schema: &datafusion::common::DFSchema, name: 
                     _ => return None,
                 };
                 let (written, spark, _) = texts(&function.args[0], schema)?;
+                // Each struct step doubles the spellings: bound the chain.
+                if written.len() > 32 {
+                    return None;
+                }
                 let structured = matches!(function.args[0].get_type(schema).ok()?, DataType::Struct(_));
                 let field = structured && field;
                 let mut out: Vec<String> = written.iter().map(|w| format!("{w}[{text}]")).collect();

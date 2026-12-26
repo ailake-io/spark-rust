@@ -149,11 +149,10 @@ impl ConnectSession {
         Ok(self.select_row(select).await?.and_then(|row| row.into_iter().next()))
     }
 
-    /// `query` with its session variable references replaced by values.
-    // ponytail: a bare name is taken as the variable even where a column of
-    // the same name exists (Spark prefers the column); resolve against the
-    // plan's columns if that collision matters.
-    pub(crate) fn substitute_session_variables(&self, query: &str) -> Option<String> {
+    /// `query` with its session variable references replaced by values; a
+    /// bare name that is a column of a relation the query reads stays the
+    /// column, as Spark resolves it.
+    pub(crate) async fn substitute_session_variables(&self, query: &str) -> Option<String> {
         let variables = self.variables();
         if variables.is_empty() {
             return None;
@@ -166,7 +165,19 @@ impl ConnectSession {
         if used.is_empty() {
             return None;
         }
-        engine_sql::substitute_session_variables(query, &used, self.sql.session_time_zone().as_deref())
+        let mut columns = Vec::new();
+        for relation in engine_sql::query_relations(query) {
+            // A relation that itself needs a variable plans with none: no columns.
+            if let Ok(planned) = self.sql.sql(&format!("SELECT * FROM {relation}")).await {
+                columns.extend(planned.schema().fields().iter().map(|f| f.name().to_ascii_lowercase()));
+            }
+        }
+        engine_sql::substitute_session_variables_over(
+            query,
+            &used,
+            self.sql.session_time_zone().as_deref(),
+            &columns,
+        )
     }
 
     /// The single row of `select`'s values.

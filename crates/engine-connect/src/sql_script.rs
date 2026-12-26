@@ -551,12 +551,113 @@ fn is_query(sql: &str) -> bool {
     matches!(head.as_str(), "select" | "with" | "values" | "table" | "from") || head.starts_with('(')
 }
 
+/// Every statement and condition text of a script (`true`: a condition).
+fn script_texts<'a>(node: &'a Node, out: &mut Vec<(&'a Text, bool)>) {
+    let list = |nodes: &'a [Node], out: &mut Vec<(&'a Text, bool)>| {
+        for node in nodes {
+            script_texts(node, out);
+        }
+    };
+    match node {
+        Node::Statement(text) => out.push((text, false)),
+        Node::Declare { .. } | Node::Leave(_) | Node::Iterate(_) => {}
+        Node::Block { body, handlers, .. } => {
+            list(body, out);
+            for handler in handlers {
+                script_texts(&handler.body, out);
+            }
+        }
+        Node::If { branches, otherwise } => {
+            for (condition, body) in branches {
+                out.push((condition, true));
+                list(body, out);
+            }
+            list(otherwise, out);
+        }
+        Node::While { condition, body, .. } => {
+            out.push((condition, true));
+            list(body, out);
+        }
+        Node::Repeat { body, until, .. } => {
+            list(body, out);
+            out.push((until, true));
+        }
+        Node::Loop { body, .. } => list(body, out),
+        Node::For { query, body, .. } => {
+            out.push((query, false));
+            list(body, out);
+        }
+    }
+}
+
+/// A statement cut short: Spark, parsing the whole script, stops at the
+/// token after it (the `;`).
+fn after_statement_error(script: &str, text: &Text) -> Option<ConnectError> {
+    let end = offset_of(script, text.at) + text.sql.len();
+    let rest = script.get(end..)?;
+    let start = end + rest.len() - rest.trim_start().len();
+    let first = script[start..].chars().next()?;
+    let token: String = if first.is_alphanumeric() || first == '_' {
+        script[start..].chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect()
+    } else {
+        first.to_string()
+    };
+    let before = &script[..start];
+    let line = before.matches('\n').count() + 1;
+    let pos = before.rsplit('\n').next().unwrap_or_default().chars().count();
+    Some(ConnectError::UnsupportedPlan(format!(
+        "[PARSE_SYNTAX_ERROR] Syntax error at or near '{token}'. SQLSTATE: 42601 (line {line}, pos {pos})"
+    )))
+}
+
+/// Spark's script grammar has no `SET VAR`: its syntax error.
+fn set_var_error(text: &Text) -> Option<ConnectError> {
+    let sql = &text.sql;
+    let lower = sql.to_ascii_lowercase();
+    let words: Vec<&str> = lower.split_whitespace().take(2).collect();
+    if words.first() != Some(&"set") || !matches!(words.get(1), Some(&"var") | Some(&"variable")) {
+        return None;
+    }
+    let name_at = lower.find(words[1]).unwrap_or(0) + words[1].len();
+    let offset = name_at + sql[name_at..].len() - sql[name_at..].trim_start().len();
+    let token = sql[offset..].split(|c: char| !c.is_alphanumeric() && c != '_').next().unwrap_or_default();
+    Some(ConnectError::UnsupportedPlan(format!(
+        "[PARSE_SYNTAX_ERROR] Syntax error at or near '{token}': extra input '{token}'. SQLSTATE: 42601 (line {}, pos {})",
+        text.at.line,
+        text.at.column.saturating_sub(1) as usize + sql[..offset].chars().count()
+    )))
+}
+
 impl ConnectSession {
     /// Runs `query` when it is a SQL script.
     pub(crate) async fn run_sql_script(&self, query: &str) -> Result<Option<NativeQuery>, ConnectError> {
         let Some(script) = parse_script(query)? else {
             return Ok(None);
         };
+        // Spark refuses a script with a syntax error before running any of it.
+        let mut texts = Vec::new();
+        script_texts(&script, &mut texts);
+        for (text, condition) in texts {
+            if let Some(error) = set_var_error(text) {
+                return Err(error);
+            }
+            let sql = without_row_names(&text.sql, &[]);
+            let sql = if condition { format!("SELECT {sql}") } else { sql };
+            if !condition && !is_query(&sql) {
+                continue;
+            }
+            if let Err(error) = self.sql.sql(&sql).await {
+                let message = engine_sql::user_error_message(&error);
+                if message.starts_with("[PARSE_SYNTAX_ERROR]") {
+                    if message.contains("at or near end of input") {
+                        if let Some(error) = after_statement_error(query, text) {
+                            return Err(error);
+                        }
+                    }
+                    return Err(in_script(ConnectError::Sql(error), text.at));
+                }
+            }
+        }
         let mut run = Run::default();
         let result = self.exec(&script, &mut run).await;
         // Locals never outlive the script, even when it fails.
@@ -605,16 +706,8 @@ impl ConnectSession {
         let lower = sql.to_ascii_lowercase();
         let words: Vec<&str> = lower.split_whitespace().take(3).collect();
         if words.first() == Some(&"set") {
-            if matches!(words.get(1), Some(&"var") | Some(&"variable")) {
-                // Spark's script grammar has no SET VAR.
-                let name_at = sql.to_ascii_lowercase().find(words[1]).unwrap_or(0) + words[1].len();
-                let offset = name_at + sql[name_at..].len() - sql[name_at..].trim_start().len();
-                let token = sql[offset..].split(|c: char| !c.is_alphanumeric() && c != '_').next().unwrap_or_default();
-                return Err(ConnectError::UnsupportedPlan(format!(
-                    "[PARSE_SYNTAX_ERROR] Syntax error at or near '{token}': extra input '{token}'. SQLSTATE: 42601 (line {}, pos {})",
-                    text.at.line,
-                    text.at.column.saturating_sub(1) as usize + sql[..offset].chars().count()
-                )));
+            if let Some(error) = set_var_error(text) {
+                return Err(error);
             }
             if lower.contains('=') {
                 sql = format!("SET VAR {}", sql.trim_start()[3..].trim_start());

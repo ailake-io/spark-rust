@@ -4193,7 +4193,7 @@ impl ConnectSession {
         if let Some(message) = engine_sql::spark_rejected_syntax(query) {
             return Err(ConnectError::UnsupportedPlan(message));
         }
-        let substituted = self.substitute_session_variables(query);
+        let substituted = self.substitute_session_variables(query).await;
         let query = substituted.as_deref().unwrap_or(query);
         match self.run_sql_unmapped(query).await {
             Err(error) => Err(self.user_function_error(error, query)),
