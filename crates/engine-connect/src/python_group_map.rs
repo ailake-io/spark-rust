@@ -500,6 +500,7 @@ pub(super) async fn execute(
         input_schema,
         output_schema: Arc::clone(&output_schema),
         batch_rows: crate::python_map_partitions::max_records_per_batch(session),
+        output: crate::python_map_partitions::OutputBudget::new(),
     };
     let runtime = tokio::runtime::Handle::current();
     let output_batches = tokio::task::spawn_blocking(move || pool.run(streams, &runtime))
@@ -522,6 +523,7 @@ struct GroupPool {
     input_schema: SchemaRef,
     output_schema: SchemaRef,
     batch_rows: Option<usize>,
+    output: crate::python_map_partitions::OutputBudget,
 }
 
 /// One group: its index in key order, rows and key.
@@ -621,7 +623,7 @@ impl GroupPool {
             .arg(PYTHON_GROUP_MAP_SCRIPT)
             .arg(&self.python_version)
             .arg(self.eval_type.to_string())
-            .arg(u64::MAX.to_string())
+            .arg(self.output.remaining().to_string())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -630,7 +632,7 @@ impl GroupPool {
         let stdin = child.stdin.take().ok_or_else(|| failed("Python GroupMap worker has no stdin".into()))?;
         let stdout = child.stdout.take().ok_or_else(|| failed("Python GroupMap worker has no stdout".into()))?;
         let mut stderr = child.stderr.take().ok_or_else(|| failed("Python GroupMap worker has no stderr".into()))?;
-        let (fed, outputs, stderr_text) = std::thread::scope(|scope| {
+        let (fed, outputs, stderr_text, killed) = std::thread::scope(|scope| {
             let feeder = scope.spawn(move || -> Result<Vec<usize>, String> {
                 let mut stdin = std::io::BufWriter::with_capacity(1 << 20, stdin);
                 let mut order = Vec::new();
@@ -658,12 +660,18 @@ impl GroupPool {
                 text
             });
             let outputs = self.read_outputs(stdout);
+            // Unread output would block the worker, and the feeder with it;
+            // a worker killed here failed for this reason.
+            let killed = outputs.is_err() && matches!(child.try_wait(), Ok(None)) && child.kill().is_ok();
             let fed = feeder.join().unwrap_or_else(|_| Err("input thread panicked".into()));
-            (fed, outputs, errors.join().unwrap_or_default())
+            (fed, outputs, errors.join().unwrap_or_default(), killed)
         });
         let status = child
             .wait()
             .map_err(|error| failed(format!("could not wait for Python GroupMap worker {name}: {error}")))?;
+        if killed {
+            return Err(outputs.err().unwrap_or_else(|| failed("Python GroupMap worker stopped".into())));
+        }
         if !status.success() {
             return Err(failed(crate::python_udf::python_exception(&stderr_text).unwrap_or_else(|| format!("Python GroupMap worker {name} failed: {}", stderr_text.trim()))));
         }
@@ -687,13 +695,22 @@ impl GroupPool {
                 Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(outputs),
                 Err(error) => return Err(ConnectError::UnsupportedPlan(format!("could not read Python GroupMap output: {error}"))),
             }
-            let length = usize::try_from(u64::from_be_bytes(header))
-                .map_err(|_| ConnectError::UnsupportedPlan("Python GroupMap output frame is too large".into()))?;
-            let mut payload = vec![0_u8; length];
-            stdout
-                .read_exact(&mut payload)
+            let length = u64::from_be_bytes(header);
+            if length > self.output.remaining() as u64 {
+                self.output.spend(usize::try_from(length).unwrap_or(usize::MAX))?;
+            }
+            // Read what arrives, not what the header claims.
+            let mut payload = Vec::new();
+            (&mut stdout)
+                .take(length)
+                .read_to_end(&mut payload)
                 .map_err(|error| ConnectError::UnsupportedPlan(format!("could not read Python GroupMap output: {error}")))?;
-            outputs.push(decode_group(&self.function_name, &self.output_schema, &payload)?);
+            if payload.len() as u64 != length {
+                return Err(ConnectError::UnsupportedPlan("truncated Python GroupMap output frame".into()));
+            }
+            let batches = decode_group(&self.function_name, &self.output_schema, &payload)?;
+            self.output.spend(batches.iter().map(RecordBatch::get_array_memory_size).sum())?;
+            outputs.push(batches);
         }
     }
 

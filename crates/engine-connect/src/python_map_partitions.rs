@@ -186,6 +186,7 @@ pub(super) async fn execute(
     let schema_ipc = encode_schema(&output_schema)?;
     let runtime = tokio::runtime::Handle::current();
     let worker = Worker {
+        output: OutputBudget::new(),
         batch_rows: max_records_per_batch(session),
         name: function.function_name.clone(),
         command: python.command.clone(),
@@ -233,6 +234,64 @@ fn encode_schema(schema: &Schema) -> Result<Vec<u8>, ConnectError> {
         writer.finish()?;
     }
     Ok(output)
+}
+
+/// Why feeding a worker stopped: it closed its input (a function may stop
+/// reading early), or anything else.
+enum FeedError {
+    Closed,
+    Failed(String),
+}
+
+impl FeedError {
+    fn io(error: std::io::Error) -> Self {
+        if error.kind() == std::io::ErrorKind::BrokenPipe {
+            Self::Closed
+        } else {
+            Self::Failed(error.to_string())
+        }
+    }
+
+    fn arrow(error: datafusion::arrow::error::ArrowError) -> Self {
+        match error {
+            datafusion::arrow::error::ArrowError::IoError(_, error) => Self::io(error),
+            other => Self::Failed(other.to_string()),
+        }
+    }
+}
+
+/// Bytes of Python worker output one query may hold before it returns.
+// ponytail: outputs are materialized in memory; spill them to disk to lift
+// the budget.
+pub(crate) struct OutputBudget {
+    limit: usize,
+    spent: std::sync::atomic::AtomicUsize,
+}
+
+impl OutputBudget {
+    /// `SPARK_RUST_PYTHON_OUTPUT_BYTES`, default 4 GiB.
+    pub(crate) fn new() -> Self {
+        let limit = std::env::var("SPARK_RUST_PYTHON_OUTPUT_BYTES")
+            .ok()
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .unwrap_or(4 << 30);
+        Self { limit, spent: std::sync::atomic::AtomicUsize::new(0) }
+    }
+
+    pub(crate) fn remaining(&self) -> usize {
+        self.limit.saturating_sub(self.spent.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    pub(crate) fn spend(&self, bytes: usize) -> Result<(), ConnectError> {
+        let spent = self.spent.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed).saturating_add(bytes);
+        if spent > self.limit {
+            return Err(ConnectError::UnsupportedPlan(format!(
+                "Python worker output exceeds {} bytes held by one query (SPARK_RUST_PYTHON_OUTPUT_BYTES)",
+                self.limit
+            )));
+        }
+        Ok(())
+    }
 }
 
 /// Rows per batch sent to Python workers
@@ -311,6 +370,7 @@ fn run_workers_concurrently<T: Send>(
 
 /// One `mapInPandas`/`mapInArrow` function, run per partition.
 struct Worker {
+    output: OutputBudget,
     /// `spark.sql.execution.arrow.maxRecordsPerBatch`; `None`: no limit.
     batch_rows: Option<usize>,
     name: String,
@@ -357,7 +417,7 @@ impl Worker {
         let mut stderr = child.stderr.take().ok_or_else(|| failed(format!("Python mapInBatch worker stderr unavailable for {name}")))?;
         // Input, output and stderr move at once: a worker that fails early
         // (a version or import error) must still report its traceback.
-        let (input_result, output_result, stderr_text) = std::thread::scope(|scope| {
+        let (input_result, output_result, stderr_text, killed) = std::thread::scope(|scope| {
             let writer = scope.spawn(move || self.feed(stdin, input, runtime));
             let errors = scope.spawn(move || {
                 let mut text = String::new();
@@ -365,28 +425,33 @@ impl Worker {
                 text
             });
             let output = self.read_output(stdout);
-            let input_result = writer.join().unwrap_or_else(|_| Err("input thread panicked".into()));
-            (input_result, output, errors.join().unwrap_or_default())
+            // Unread output would block the worker, and the writer with it;
+            // a worker killed here failed for this reason.
+            let killed = output.is_err() && matches!(child.try_wait(), Ok(None)) && child.kill().is_ok();
+            let input_result = writer
+                .join()
+                .unwrap_or_else(|_| Err(FeedError::Failed("input thread panicked".into())));
+            (input_result, output, errors.join().unwrap_or_default(), killed)
         });
         let status = child
             .wait()
             .map_err(|error| failed(format!("could not wait for Python mapInBatch worker {name}: {error}")))?;
+        if killed {
+            return output_result;
+        }
         if !status.success() {
-            let input_detail = input_result
-                .err()
-                .filter(|error| !error.contains("Broken pipe"))
-                .map(|error| format!("; input delivery also failed: {error}"))
-                .unwrap_or_default();
+            let input_detail = match &input_result {
+                Err(FeedError::Failed(error)) => format!("; input delivery also failed: {error}"),
+                _ => String::new(),
+            };
             return Err(failed(crate::python_udf::python_exception(&stderr_text).unwrap_or_else(|| format!(
                 "Python mapInBatch worker {name} failed ({status}): {}{input_detail}",
                 stderr_text.trim()
             ))));
         }
         // A function that stops reading early closes its input: not an error.
-        if let Err(error) = input_result {
-            if !error.contains("Broken pipe") {
-                return Err(failed(format!("could not send input to Python mapInBatch worker {name}: {error}")));
-            }
+        if let Err(FeedError::Failed(error)) = input_result {
+            return Err(failed(format!("could not send input to Python mapInBatch worker {name}: {error}")));
         }
         output_result
     }
@@ -398,34 +463,35 @@ impl Worker {
         stdin: std::process::ChildStdin,
         mut input: datafusion::physical_plan::SendableRecordBatchStream,
         runtime: &tokio::runtime::Handle,
-    ) -> Result<(), String> {
+    ) -> Result<(), FeedError> {
         use futures::StreamExt;
         let mut stdin = std::io::BufWriter::with_capacity(1 << 20, stdin);
         let hex = self.command.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
-        writeln!(stdin, "{hex}").map_err(|error| error.to_string())?;
-        writeln!(stdin, "{}", serde_json::json!({ "scalar_args": self.scalar_args })).map_err(|error| error.to_string())?;
+        writeln!(stdin, "{hex}").map_err(FeedError::io)?;
+        writeln!(stdin, "{}", serde_json::json!({ "scalar_args": self.scalar_args })).map_err(FeedError::io)?;
         stdin
             .write_all(&(self.schema_ipc.len() as u64).to_be_bytes())
             .and_then(|()| stdin.write_all(&self.schema_ipc))
-            .map_err(|error| error.to_string())?;
-        let mut writer = StreamWriter::try_new(&mut stdin, self.input_schema.as_ref()).map_err(|error| error.to_string())?;
+            .map_err(FeedError::io)?;
+        let mut writer = StreamWriter::try_new(&mut stdin, self.input_schema.as_ref()).map_err(FeedError::arrow)?;
         // Spark slices each partition into batches of exactly
         // maxRecordsPerBatch rows (the last one shorter).
         let mut pending: Vec<RecordBatch> = Vec::new();
         let mut pending_rows = 0_usize;
-        let flush = |pending: &mut Vec<RecordBatch>, writer: &mut StreamWriter<_>| -> Result<(), String> {
+        let flush = |pending: &mut Vec<RecordBatch>, writer: &mut StreamWriter<_>| -> Result<(), FeedError> {
             let batch = datafusion::arrow::compute::concat_batches(&self.input_schema, pending.iter())
-                .map_err(|error| error.to_string())?;
+                .map_err(|error| FeedError::Failed(error.to_string()))?;
             pending.clear();
-            writer.write(&batch).map_err(|error| error.to_string())
+            writer.write(&batch).map_err(FeedError::arrow)
         };
         while let Some(batch) = runtime.block_on(input.next()) {
-            let mut batch = batch.map_err(|error| error.to_string())?;
+            // Upstream failures always propagate, whatever their text.
+            let mut batch = batch.map_err(|error| FeedError::Failed(error.to_string()))?;
             if batch.schema().as_ref() != self.input_schema.as_ref() {
-                return Err("MapPartitions input batch schema changed within a partition".into());
+                return Err(FeedError::Failed("MapPartitions input batch schema changed within a partition".into()));
             }
             let Some(limit) = self.batch_rows else {
-                writer.write(&batch).map_err(|error| error.to_string())?;
+                writer.write(&batch).map_err(FeedError::arrow)?;
                 continue;
             };
             while pending_rows + batch.num_rows() >= limit {
@@ -443,9 +509,9 @@ impl Worker {
         if pending_rows > 0 {
             flush(&mut pending, &mut writer)?;
         }
-        writer.finish().map_err(|error| error.to_string())?;
+        writer.finish().map_err(FeedError::arrow)?;
         drop(writer);
-        stdin.flush().map_err(|error| error.to_string())
+        stdin.flush().map_err(FeedError::io)
     }
 
     /// Reads the worker's Arrow stream, then its accumulator trailer.
@@ -462,10 +528,16 @@ impl Worker {
         for batch in reader.by_ref() {
             let batch = batch?;
             check_output(name, &self.output_schema, &batch)?;
+            self.output.spend(batch.get_array_memory_size())?;
             batches.push(batch);
         }
         let mut rest = Vec::new();
-        std::io::Read::read_to_end(reader.get_mut(), &mut rest).map_err(|_| invalid())?;
+        let trailer = crate::rdd_accumulator_updates::MAX_CONTROL_BYTES + 16;
+        std::io::Read::read_to_end(&mut std::io::Read::take(reader.get_mut(), trailer as u64 + 1), &mut rest)
+            .map_err(|_| invalid())?;
+        if rest.len() > trailer {
+            return Err(invalid());
+        }
         Ok((batches, decode_trailer(&rest)?))
     }
 }
@@ -519,6 +591,7 @@ mod tests {
             futures::stream::iter(batches),
         ));
         let worker = super::Worker {
+            output: super::OutputBudget::new(),
             batch_rows: Some(10_000),
             name: "early_exit".into(),
             command: b"invalid cloudpickle payload".to_vec(),
