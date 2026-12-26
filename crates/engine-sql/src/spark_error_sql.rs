@@ -160,7 +160,7 @@ pub fn spark_runtime_fragment(message: &str, sql: &str) -> Option<(usize, usize)
             matches!(expr, Expr::Value(v)
                 if matches!(&v.value, Value::SingleQuotedString(text) if format!("'{text}'") == value))
         };
-        nodes
+        let found: Vec<(usize, usize)> = nodes
             .exprs
             .iter()
             .filter(|expr| match expr {
@@ -202,7 +202,13 @@ pub fn spark_runtime_fragment(message: &str, sql: &str) -> Option<(usize, usize)
                 }
                 _ => None,
             }))
-            .collect()
+            .collect::<Vec<_>>();
+        if found.is_empty() {
+            // A column's value: the one call or operator taking a column.
+            column_cast_origins(&nodes).into_iter().filter_map(span).collect()
+        } else {
+            found
+        }
     } else if message.starts_with("[INVALID_ARRAY_INDEX]") {
         nodes
             .exprs
@@ -247,29 +253,86 @@ pub fn spark_runtime_fragment(message: &str, sql: &str) -> Option<(usize, usize)
     }
 }
 
+/// The calls and arithmetic/comparison operators taking a column directly
+/// (where Spark's implicit cast of a column value has its origin).
+fn column_cast_origins(nodes: &Nodes) -> Vec<&Expr> {
+    let column = |expr: &Expr| matches!(expr, Expr::Identifier(_) | Expr::CompoundIdentifier(_));
+    nodes
+        .exprs
+        .iter()
+        .filter(|expr| match expr {
+            Expr::BinaryOp { left, op, right } => {
+                matches!(
+                    op,
+                    BinaryOperator::Plus
+                        | BinaryOperator::Minus
+                        | BinaryOperator::Multiply
+                        | BinaryOperator::Divide
+                        | BinaryOperator::Modulo
+                        | BinaryOperator::Eq
+                        | BinaryOperator::NotEq
+                        | BinaryOperator::Lt
+                        | BinaryOperator::LtEq
+                        | BinaryOperator::Gt
+                        | BinaryOperator::GtEq
+                ) && (column(left) || column(right))
+            }
+            Expr::Function(function) => arguments(function).is_some_and(|args| args.into_iter().any(column)),
+            _ => false,
+        })
+        .collect()
+}
+
 /// Spark's `== SQL (line L, position P) ==` block under a runtime error:
 /// each query line of `sql[start..end]`, with `^` under the fragment.
 pub fn sql_context(sql: &str, start: usize, end: usize) -> String {
+    // Spark's `SQLQueryContext.summary`: the fragment's lines with at most
+    // 32 characters around it (`...` where cut), in characters.
+    const EXTRA: isize = 32;
     let line_start = sql[..start].rfind('\n').map_or(0, |at| at + 1);
-    let mut text = format!(
+    let mut out = format!(
         "\n== SQL (line {}, position {}) ==\n",
         sql[..start].matches('\n').count() + 1,
         sql[line_start..start].chars().count() + 1
     );
-    let mut at = line_start;
-    loop {
-        let line_end = sql[at..].find('\n').map_or(sql.len(), |offset| at + offset);
-        let (from, to) = (start.max(at), end.min(line_end));
-        text.push_str(&sql[at..line_end]);
-        text.push('\n');
-        text.push_str(&" ".repeat(sql[at..from].chars().count()));
-        text.push_str(&"^".repeat(sql[from..to.max(from)].chars().count()));
-        text.push('\n');
-        if line_end >= end || line_end == sql.len() {
-            return text;
-        }
-        at = line_end + 1;
+    let text: Vec<char> = sql.chars().collect();
+    let len = text.len() as isize;
+    let start = sql[..start].chars().count() as isize;
+    let stop = (sql[..end.max(1)].chars().count() as isize - 1).clamp(start, (len - 1).max(start));
+    let mut first = start;
+    while first >= 0 && start - first <= EXTRA && text.get(first as usize) != Some(&'\n') {
+        first -= 1;
     }
+    let start_cut = start - first > EXTRA;
+    let mut last = stop;
+    while last < len && last - stop <= EXTRA && text[last as usize] != '\n' {
+        last += 1;
+    }
+    let stop_cut = last - stop > EXTRA;
+    let mut shown = String::new();
+    if start_cut {
+        shown.push_str("...");
+    }
+    shown.extend(&text[(first + 1) as usize..last.max(first + 1) as usize]);
+    if stop_cut {
+        shown.push_str("...");
+    }
+    let mut index = if start_cut { first - 3 } else { first };
+    for line in shown.split('\n') {
+        out.push_str(line);
+        out.push('\n');
+        index += 1;
+        for _ in line.chars() {
+            if index < start {
+                out.push(' ');
+            } else if index <= stop {
+                out.push('^');
+            }
+            index += 1;
+        }
+        out.push('\n');
+    }
+    out
 }
 
 /// Spark's `DataType.sql` (`ARRAY<INT>`, `MAP<INT, STRING>`, `STRUCT<a: INT NOT NULL>`).
@@ -2568,8 +2631,9 @@ fn group_by_error(message: &str, sql: &str, nodes: &Nodes) -> Option<String> {
             // Spark lists the closest names first.
             let wanted = column.to_string().replace('`', "");
             let mut proposal = proposal;
-            proposal.sort_by_key(|name| {
-                datafusion::common::utils::datafusion_strsim::levenshtein(name, &wanted)
+            // Ties in name order, as Spark.
+            proposal.sort_by_cached_key(|name| {
+                (datafusion::common::utils::datafusion_strsim::levenshtein(name, &wanted), name.clone())
             });
             let proposal = proposal
                 .iter()

@@ -11778,10 +11778,11 @@ pub fn user_error_message(error: &DataFusionError) -> String {
             );
         }
         let plain = |s: &str| s.replace('`', "");
-        candidates.sort_by_key(|candidate| {
-            datafusion::common::utils::datafusion_strsim::levenshtein(
-                &plain(candidate),
-                &plain(&shown),
+        // Spark: closest first, ties in name order.
+        candidates.sort_by_cached_key(|candidate| {
+            (
+                datafusion::common::utils::datafusion_strsim::levenshtein(&plain(candidate), &plain(&shown)),
+                candidate.clone(),
             )
         });
         candidates.truncate(5);
