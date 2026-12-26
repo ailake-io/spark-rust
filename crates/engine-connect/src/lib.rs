@@ -395,8 +395,8 @@ pub(crate) const JVM_EXCEPTION_PREFIX: &str = "[_JVM_EXCEPTION:";
 fn data_source_not_found(format: &str) -> Option<ConnectError> {
     const KNOWN: &[&str] = &[
         "parquet", "csv", "json", "text", "orc", "avro", "xml", "binaryfile", "image", "libsvm", "jdbc",
-        "noop", "console", "memory", "kafka", "socket", "rate", "rate-micro-batch", "delta", "iceberg",
-        "ailake", "arrow", "arrow_ipc", "ducklake", "duckdb", "hive", "foreach", "foreachbatch",
+        "noop", "console", "kafka", "socket", "rate", "rate-micro-batch", "delta", "iceberg",
+        "ailake", "arrow", "arrow_ipc", "ducklake", "duckdb", "hive",
     ];
     if format.contains('.') || KNOWN.iter().any(|k| format.eq_ignore_ascii_case(k)) {
         return None;
@@ -10226,6 +10226,30 @@ impl ConnectSession {
             .is_some_and(|source| source.eq_ignore_ascii_case("jdbc"))
         {
             return self.execute_jdbc_write(write).await;
+        }
+        // Spark's batch sinks without a path: `noop` runs the query and
+        // drops the rows; `console` prints them (show) on the server.
+        let source = write.source.as_deref().unwrap_or_default().to_ascii_lowercase();
+        if matches!(write.save_type, None | Some(SaveType::Path(_))) && (source == "noop" || source == "console") {
+            let input = write.input.as_ref().ok_or_else(|| {
+                ConnectError::UnsupportedPlan("WriteOperation has no input relation".into())
+            })?;
+            let query = self.plan_relation(input).await?;
+            let batches = query.collect().await.map_err(ConnectError::Sql)?;
+            if source == "console" {
+                let options = option_map(&write.options);
+                let rows = options.get("numRows").and_then(|v| v.parse::<usize>().ok()).unwrap_or(20);
+                let shown = datafusion::arrow::util::pretty::pretty_format_batches(&batches)
+                    .map(|table| table.to_string())
+                    .unwrap_or_default();
+                let mut lines = shown.lines();
+                let header: Vec<&str> = lines.by_ref().take(3).collect();
+                println!("{}", header.into_iter().chain(lines.take(rows)).collect::<Vec<_>>().join("\n"));
+            }
+            return Ok(());
+        }
+        if let Some(error) = (!source.is_empty()).then(|| data_source_not_found(&source)).flatten() {
+            return Err(error);
         }
         let path = match write.save_type.as_ref() {
             Some(SaveType::Path(path)) => path,

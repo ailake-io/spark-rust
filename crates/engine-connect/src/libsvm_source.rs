@@ -44,9 +44,12 @@ fn parse_line(line: &str) -> Result<(f64, Vec<i32>, Vec<f64>), ConnectError> {
         let (index, value) = item.split_once(':').ok_or_else(|| {
             error(format!("[_JVM_EXCEPTION:java.lang.ArrayIndexOutOfBoundsException,java.lang.IndexOutOfBoundsException,java.lang.RuntimeException,java.lang.Exception,java.lang.Throwable] Index 1 out of bounds for length 1"))
         })?;
-        let index: i32 = index.parse::<i32>().map_err(|_| {
-            error(format!("[_JVM_EXCEPTION:java.lang.NumberFormatException,java.lang.IllegalArgumentException,java.lang.RuntimeException,java.lang.Exception,java.lang.Throwable] For input string: \"{index}\""))
-        })? - 1;
+        let index: i32 = index
+            .parse::<i32>()
+            .map_err(|_| {
+                error(format!("[_JVM_EXCEPTION:java.lang.NumberFormatException,java.lang.IllegalArgumentException,java.lang.RuntimeException,java.lang.Exception,java.lang.Throwable] For input string: \"{index}\""))
+            })?
+            .wrapping_sub(1);
         let value: f64 = value.parse().map_err(|_| {
             error(format!("[_JVM_EXCEPTION:java.lang.NumberFormatException,java.lang.IllegalArgumentException,java.lang.RuntimeException,java.lang.Exception,java.lang.Throwable] For input string: \"{value}\""))
         })?;
@@ -118,6 +121,21 @@ pub(crate) fn read(
         parsed.push(batches);
     }
     let size = num_features.filter(|n| *n > 0).unwrap_or(largest);
+    let rows: u64 = parsed.iter().flatten().map(|(_, rows)| rows.len() as u64).sum();
+    // Dense rows hold `size` doubles each: stay within one Arrow buffer.
+    if dense && rows.saturating_mul(size.max(0) as u64) > (i32::MAX as u64) / 8 {
+        return Err(error(format!(
+            "libsvm source: {rows} dense rows of {size} features exceed the memory a column can hold"
+        )));
+    }
+    // Spark's SparseVector requires every index below the size.
+    for (_, (_, indices, _)) in parsed.iter().flatten().flat_map(|(_, rows)| rows) {
+        if let Some(&index) = indices.iter().find(|&&i| i < 0 || i >= size) {
+            return Err(error(format!(
+                "[_JVM_EXCEPTION:java.lang.IllegalArgumentException,java.lang.RuntimeException,java.lang.Exception,java.lang.Throwable] requirement failed: Index {index} out of bounds for vector of size {size}"
+            )));
+        }
+    }
     let mut fields = vec![
         Arc::new(Field::new("label", DataType::Float64, true)),
         Arc::new(Field::new("features", DataType::Struct(vector_fields()), true)),

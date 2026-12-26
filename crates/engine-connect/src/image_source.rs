@@ -77,6 +77,13 @@ fn too_large(bytes: &[u8]) -> bool {
     size.is_some_and(|(width, height)| width.saturating_mul(height).saturating_mul(4) > i32::MAX as u64)
 }
 
+/// Whether the native decoder may run: a PNG or JPEG header it parses
+/// (the decoders also check the budget at every allocation).
+fn natively_decodable(bytes: &[u8]) -> bool {
+    (bytes.starts_with(b"\x89PNG\r\n\x1a\n") && bytes.len() >= 24)
+        || (bytes.starts_with(&[0xff, 0xd8]) && engine_ml::jpeg_dimensions(bytes).is_ok())
+}
+
 fn bridge_configured() -> bool {
     std::env::var_os("SPARK_RUST_PLUGIN_HOME").is_some() || std::env::var_os("SPARK_RUST_PLUGIN_ADDR").is_some()
 }
@@ -163,7 +170,11 @@ pub(crate) async fn read(
                     decoded.push(Decoded::invalid());
                     continue;
                 }
-                let native = engine_ml::read_image(Some(origin.clone()), bytes);
+                let native = if natively_decodable(bytes) {
+                    engine_ml::read_image(Some(origin.clone()), bytes)
+                } else {
+                    Err(engine_ml::ImageSchemaError::UnsupportedFormat("no PNG/JPEG header".into()))
+                };
                 if jvm && needs_jvm(bytes, &native) {
                     for_jvm.push(row);
                 }

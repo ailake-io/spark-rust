@@ -176,8 +176,12 @@ pub fn read_png(origin: Option<String>, bytes: &[u8]) -> Result<ImageData, Image
                 if length != 13 {
                     return Err(ImageSchemaError::Corrupt("bad IHDR length".to_string()));
                 }
+                if seen_ihdr {
+                    return Err(ImageSchemaError::Corrupt("duplicate IHDR".to_string()));
+                }
                 width = i32::from_be_bytes(data[0..4].try_into().unwrap());
                 height = i32::from_be_bytes(data[4..8].try_into().unwrap());
+                check_pixel_budget(width, height, 8)?;
                 bit_depth = data[8];
                 color_type = data[9];
                 interlaced = data[12];
@@ -530,6 +534,16 @@ pub fn jpeg_dimensions(bytes: &[u8]) -> Result<(i32, i32, i32), ImageSchemaError
     Err(ImageSchemaError::Corrupt(
         "no JPEG start-of-frame found".to_string(),
     ))
+}
+
+/// Refuses images whose decoded buffers would exceed a Java array (2 GiB),
+/// before anything is allocated: Spark's decoder cannot hold them either.
+fn check_pixel_budget(width: i32, height: i32, bytes_per_pixel: u64) -> Result<(), ImageSchemaError> {
+    let total = (width.max(0) as u64).saturating_mul(height.max(0) as u64).saturating_mul(bytes_per_pixel);
+    if total > i32::MAX as u64 {
+        return Err(ImageSchemaError::InvalidDimensions { width, height });
+    }
+    Ok(())
 }
 
 /// Read an image from encoded bytes the way Spark's image datasource does
@@ -1244,9 +1258,13 @@ pub fn decode_jpeg(origin: Option<String>, bytes: &[u8]) -> Result<ImageData, Im
                         "JPEG sample precision {precision} (only 8-bit supported)"
                     )));
                 }
+                if sof.is_some() {
+                    return Err(ImageSchemaError::Corrupt("duplicate SOF".to_string()));
+                }
                 let height = i32::from(u16::from_be_bytes(segment[1..3].try_into().unwrap()));
                 let width = i32::from(u16::from_be_bytes(segment[3..5].try_into().unwrap()));
                 let count = segment[5] as usize;
+                check_pixel_budget(width, height, count.max(4) as u64)?;
                 if segment.len() < 6 + count * 3 {
                     return Err(ImageSchemaError::Corrupt(
                         "short SOF components".to_string(),

@@ -71,13 +71,25 @@ fn random_hex() -> String {
     hex(&bytes)
 }
 
-/// `message` with a one-time proof that the caller holds the token:
-/// HMAC(token, "engine|" + nonce). The token itself never crosses the
-/// wire, and the bridge refuses a nonce it has seen.
-fn authorized<T>(message: T) -> tonic::Request<T> {
+/// An Invoke with a one-time proof that the caller holds the token, bound
+/// to the call: HMAC(token, "engine|" + nonce + "|" + operation + "|" +
+/// sha256(arrow_ipc) + "|" + sha256(aux_payload)), the nonce timestamped.
+/// The token itself never crosses the wire; the bridge refuses a stale or
+/// repeated nonce.
+fn authorized(message: InvokeRequest) -> tonic::Request<InvokeRequest> {
+    use sha2::{Digest, Sha256};
+    let millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    let nonce = format!("{millis}-{}", random_hex());
+    let text = format!(
+        "engine|{nonce}|{}|{}|{}",
+        message.operation,
+        hex(&Sha256::digest(&message.arrow_ipc)),
+        hex(&Sha256::digest(&message.aux_payload))
+    );
+    let mac = hex(&hmac_sha256(bridge_token().as_bytes(), text.as_bytes()));
     let mut request = tonic::Request::new(message);
-    let nonce = random_hex();
-    let mac = hex(&hmac_sha256(bridge_token().as_bytes(), format!("engine|{nonce}").as_bytes()));
     for (key, value) in [("x-spark-rust-plugin-nonce", nonce), ("x-spark-rust-plugin-mac", mac)] {
         if let Ok(value) = tonic::metadata::MetadataValue::try_from(value.as_str()) {
             request.metadata_mut().insert(key, value);
