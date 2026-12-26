@@ -59,6 +59,12 @@ pub(crate) struct StreamingQueryHandle {
     wake: Arc<Notify>,
     cycle_done: Arc<Notify>,
     terminated: Arc<Notify>,
+    /// A continuous-trigger query: Spark reports no progress for it and
+    /// its status stays "Running".
+    continuous: AtomicBool,
+    /// Continuous queries: start and checkpoint interval (ms), the epochs
+    /// the status names.
+    epochs: std::sync::RwLock<Option<(std::time::Instant, u128)>>,
 }
 
 impl StreamingQueryHandle {
@@ -81,6 +87,8 @@ impl StreamingQueryHandle {
             wake: Arc::new(Notify::new()),
             cycle_done: Arc::new(Notify::new()),
             terminated: Arc::new(Notify::new()),
+            continuous: AtomicBool::new(false),
+            epochs: std::sync::RwLock::new(None),
         }
     }
 
@@ -140,8 +148,9 @@ impl StreamingQueryHandle {
     }
 
     fn set_message(&self, message: &str) {
+        let continuous = self.continuous.load(std::sync::atomic::Ordering::Relaxed);
         if let Ok(mut guard) = self.message.write() {
-            *guard = message.to_string();
+            *guard = if continuous { "Running".to_string() } else { message.to_string() };
         }
     }
 
@@ -174,6 +183,9 @@ impl StreamingQueryHandle {
     }
 
     fn push_progress(&self, json: String) {
+        if self.continuous.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
         // Spark's QueryProgressEvent: {"progress": <StreamingQueryProgress>}.
         self.emit(proto::StreamingQueryEventType::QueryProgressEvent, format!("{{\"progress\":{json}}}"));
         if let Ok(mut progress) = self.progress.write() {
@@ -2128,6 +2140,62 @@ fn timestamp_ns(column: &ArrayRef, row: usize) -> Result<Option<i128>, ConnectEr
 }
 
 /// Spark's `UnsupportedOperationChecker` errors (no error class).
+/// The first operator (children first) Spark's continuous processing
+/// refuses, by its Catalyst name: only projections and filters over the
+/// rate source run continuously.
+fn continuous_unsupported_node(rel: &proto::Relation) -> Option<&'static str> {
+    use proto::relation::RelType as R;
+    if let Some(node) = relation_children(rel).into_iter().find_map(continuous_unsupported_node) {
+        return Some(node);
+    }
+    match &rel.rel_type {
+        Some(R::Read(read)) if read.is_streaming => match &read.read_type {
+            Some(proto::read::ReadType::DataSource(source))
+                if matches!(source.format.as_deref().map(str::to_ascii_lowercase).as_deref(), Some("rate" | "rate-micro-batch" | "socket" | "kafka")) =>
+            {
+                None
+            }
+            _ => Some("StreamingRelation"),
+        },
+        Some(R::Read(_)) => Some("LogicalRelation"),
+        Some(R::Aggregate(_)) => Some("Aggregate"),
+        Some(R::Deduplicate(_)) => Some("Deduplicate"),
+        Some(R::Sort(_)) => Some("Sort"),
+        Some(R::Limit(_)) => Some("LocalLimit"),
+        Some(R::Offset(_)) => Some("Offset"),
+        Some(R::Join(_)) => Some("Join"),
+        Some(R::SetOp(_)) => Some("Union"),
+        Some(R::Sample(_)) => Some("Sample"),
+        Some(R::Range(_)) => Some("Range"),
+        Some(R::LocalRelation(_)) => Some("LocalRelation"),
+        Some(R::Repartition(_)) => Some("Repartition"),
+        Some(R::RepartitionByExpression(_)) => Some("RepartitionByExpression"),
+        Some(R::MapPartitions(_)) => Some("MapInPandas"),
+        Some(R::GroupMap(_)) => Some("FlatMapGroupsInPandas"),
+        Some(R::ApplyInPandasWithState(_)) => Some("FlatMapGroupsInPandasWithState"),
+        Some(R::WithWatermark(_)) => Some("EventTimeWatermark"),
+        _ => None,
+    }
+}
+
+/// The format of the first streaming read under `rel`.
+fn first_streaming_format(rel: &proto::Relation) -> Option<String> {
+    if let Some(proto::relation::RelType::Read(read)) = &rel.rel_type {
+        if read.is_streaming {
+            return match &read.read_type {
+                Some(proto::read::ReadType::DataSource(source)) => source.format.as_deref().map(str::to_ascii_lowercase),
+                _ => None,
+            };
+        }
+    }
+    relation_children(rel).into_iter().find_map(first_streaming_format)
+}
+
+/// An AnalysisException with `message` as is.
+fn unsupported_streaming_plain(message: &str) -> ConnectError {
+    ConnectError::UnsupportedPlan(format!("{}{message}", super::UNCLASSIFIED_ANALYSIS_ERROR))
+}
+
 fn unsupported_streaming(message: &str) -> ConnectError {
     ConnectError::UnsupportedPlan(format!("{}{message};", super::UNCLASSIFIED_ANALYSIS_ERROR))
 }
@@ -4270,6 +4338,7 @@ impl ConnectSession {
                 "memory streaming sink requires a queryName".into(),
             ));
         }
+        let trigger_failure = self.check_trigger_mode(start, input, &source, &sink_format, &output_mode_text(start))?;
         // Spark's memory sink table exists (empty) as soon as the query starts.
         if sink_format == "memory" && !start.query_name.is_empty() {
             let plan = proto::Plan {
@@ -4308,7 +4377,7 @@ impl ConnectSession {
             validate_update_mode(input)?;
         }
         // Spark fails that aggregation in append mode once the query runs.
-        let mut deferred_error = None;
+        let mut deferred_error = trigger_failure;
         if output_mode.eq_ignore_ascii_case("append") {
             match append_aggregate_watermark(input, &sink_format) {
                 Err(_) if from_set_op => {
@@ -4395,6 +4464,17 @@ impl ConnectSession {
             name.clone(),
             self.listener_bus.clone(),
         ));
+        use proto::write_stream_operation_start::Trigger;
+        handle.continuous.store(
+            matches!(start.trigger, Some(Trigger::ContinuousCheckpointInterval(_))),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        if let Some(Trigger::ContinuousCheckpointInterval(interval)) = &start.trigger {
+            handle.set_message("Running");
+            if let Ok(mut epochs) = handle.epochs.write() {
+                *epochs = Some((std::time::Instant::now(), parse_spark_duration(interval)?.as_millis()));
+            }
+        }
         let started_event_json = handle.started_event_json();
         if let Ok(mut slot) = handle.input.write() {
             *slot = Some(input.clone());
@@ -4453,6 +4533,93 @@ impl ConnectSession {
             // The client posts it to its own listeners (Spark 4 clients).
             query_started_event_json: Some(started_event_json),
         })
+    }
+
+    /// Spark's checks for the continuous and real-time triggers, which this
+    /// engine runs as micro-batches: errors at start, or (`Ok(Some)`) the
+    /// failure the query terminates with once it runs.
+    fn check_trigger_mode(
+        &self,
+        start: &proto::WriteStreamOperationStart,
+        input: &proto::Relation,
+        source: &SourceKind,
+        sink_format: &str,
+        output_mode: &str,
+    ) -> Result<Option<String>, ConnectError> {
+        use proto::write_stream_operation_start::Trigger;
+        let file_sink = sink_format == "table" || STREAMING_FILE_SINKS.contains(&sink_format);
+        match &start.trigger {
+            Some(Trigger::ContinuousCheckpointInterval(interval)) => {
+                if let Some(node) = continuous_unsupported_node(input) {
+                    return Err(unsupported_streaming(&format!(
+                        "Continuous processing does not support {node} operations."
+                    )));
+                }
+                if let SourceKind::RateMicroBatch { .. } = source {
+                    return Err(ConnectError::UnsupportedPlan(
+                        "[_JVM_EXCEPTION:java.lang.UnsupportedOperationException] Data source rate-micro-batch does not support continuous processing.".into(),
+                    ));
+                }
+                if sink_format == "foreachBatch" {
+                    return Err(unsupported_streaming_plain("'foreachBatch' is not supported with continuous trigger."));
+                }
+                // Spark's V1 sinks run micro-batches, which reject the trigger.
+                if file_sink {
+                    let millis = parse_spark_duration(interval)?.as_millis();
+                    return Ok(Some(format!("Unknown type of trigger: ContinuousTrigger({millis})")));
+                }
+                Ok(None)
+            }
+            Some(Trigger::RealTimeBatchDuration(duration)) => {
+                let allowlist = self
+                    .sql
+                    .get_spark_config("spark.sql.streaming.realTimeMode.allowlistCheck")
+                    .is_none_or(|value| !value.eq_ignore_ascii_case("false"));
+                let sink_class = match sink_format {
+                    "memory" => Some("org.apache.spark.sql.execution.streaming.sources.MemorySink"),
+                    "noop" => Some("org.apache.spark.sql.execution.datasources.noop.NoopTable$"),
+                    "foreachBatch" => Some("org.apache.spark.sql.execution.streaming.sources.ForeachBatchSink"),
+                    _ if file_sink => Some("org.apache.spark.sql.execution.streaming.sinks.FileStreamSink"),
+                    _ => None,
+                };
+                if let (true, Some(class)) = (allowlist, sink_class) {
+                    return Err(ConnectError::UnsupportedPlan(format!(
+                        "[_JVM_EXCEPTION:java.lang.IllegalArgumentException] [STREAMING_REAL_TIME_MODE.OPERATOR_OR_SINK_NOT_IN_ALLOWLIST] Streaming real-time mode has the following limitation: The sink(s): {class} is not in the sink allowlist for Real-Time Mode. To bypass this check, set spark.sql.streaming.realTimeMode.allowlistCheck to false. By changing this, you agree to run the query at your own risk. SQLSTATE: 0A000"
+                    )));
+                }
+                let interval = parse_spark_duration(duration)?.as_millis();
+                let minimum = self
+                    .sql
+                    .get_spark_config("spark.sql.streaming.realTimeMode.minBatchDuration")
+                    .and_then(|value| {
+                        value.trim().parse::<u128>().ok().or_else(|| parse_spark_duration(&value).ok().map(|d| d.as_millis()))
+                    })
+                    .unwrap_or(5000);
+                if interval < minimum {
+                    return Err(ConnectError::UnsupportedPlan(format!(
+                        "[_JVM_EXCEPTION:java.lang.IllegalArgumentException] [INVALID_STREAMING_REAL_TIME_MODE_TRIGGER_INTERVAL] The real-time trigger interval is set to {interval} ms. This is less than the {minimum} ms minimum specified by spark.sql.streaming.realTimeMode.minBatchDuration. SQLSTATE: 22023"
+                    )));
+                }
+                if !output_mode.eq_ignore_ascii_case("update") {
+                    let mode = if output_mode.eq_ignore_ascii_case("complete") { "Complete" } else { "Append" };
+                    return Err(ConnectError::UnsupportedPlan(format!(
+                        "[STREAMING_REAL_TIME_MODE.OUTPUT_MODE_NOT_SUPPORTED] Streaming real-time mode has the following limitation: The output mode {mode} is not supported. To work around this limitation, set the output mode to Update. In the future, Append may be supported. SQLSTATE: 0A000"
+                    )));
+                }
+                // Real-time mode reads only Kafka, which this engine has no
+                // native source for.
+                let stream = match first_streaming_format(input).as_deref() {
+                    Some("rate") => "org.apache.spark.sql.execution.streaming.sources.RateStreamMicroBatchStream",
+                    Some("rate-micro-batch") => "org.apache.spark.sql.execution.streaming.sources.RatePerMicroBatchStream",
+                    Some("socket") => "org.apache.spark.sql.execution.streaming.sources.TextSocketMicroBatchStream",
+                    _ => "org.apache.spark.sql.execution.streaming.runtime.FileStreamSource",
+                };
+                Ok(Some(format!(
+                    "[STREAMING_REAL_TIME_MODE.INPUT_STREAM_NOT_SUPPORTED] Streaming real-time mode has the following limitation: The input stream {stream} is not supported in Real-time Mode. SQLSTATE: 0A000"
+                )))
+            }
+            _ => Ok(None),
+        }
     }
 
     /// A stream-static `except` (distinct) at the root or below stateless
@@ -4671,6 +4838,15 @@ impl ConnectSession {
                                 format!("Terminated with exception: {message}")
                             }
                             _ if handle.is_terminated() => "Stopped".into(),
+                            // Spark commits an epoch every checkpoint interval.
+                            _ if handle.continuous.load(std::sync::atomic::Ordering::Relaxed) => {
+                                match handle.epochs.read().ok().and_then(|epochs| *epochs) {
+                                    Some((started, interval)) if interval > 0 && started.elapsed().as_millis() >= interval => {
+                                        format!("Committing epoch {}", started.elapsed().as_millis() / interval)
+                                    }
+                                    _ => "Running".into(),
+                                }
+                            }
                             _ => handle.message.read().map(|m| m.clone()).unwrap_or_default(),
                         },
                         is_data_available: handle

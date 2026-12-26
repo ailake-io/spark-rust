@@ -1,0 +1,5 @@
+[env]
+# Test threads get the 16 MiB stacks the server's runtime threads have
+# (apps/spark-rust/src/bin/*.rs); debug builds of the streaming planner
+# overflow libtest's 2 MiB default.
+RUST_MIN_STACK = "16777216"
