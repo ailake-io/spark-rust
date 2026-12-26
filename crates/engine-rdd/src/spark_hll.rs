@@ -4214,11 +4214,19 @@ pub(crate) fn tuple_hash_from_hashes(values: &[i64]) -> i64 {
 }
 
 fn cpython_310_string_hash(value: &str) -> i64 {
+    cpython_string_hash(value, siphash24_zero_key)
+}
+
+pub(crate) fn cpython_siphash13_string_hash(value: &str) -> i64 {
+    cpython_string_hash(value, |bytes| siphasher::sip::SipHasher13::new().hash(bytes))
+}
+
+fn cpython_string_hash(value: &str, hash_bytes: impl FnOnce(&[u8]) -> u64) -> i64 {
     if value.is_empty() {
         return 0;
     }
 
-    // CPython 3.10 hashes PEP 393's compact Unicode storage, not UTF-8.
+    // CPython hashes PEP 393's compact Unicode storage, not UTF-8.
     // Spark's Linux x86_64 worker uses little-endian 1/2/4-byte code units.
     let max_codepoint = value.chars().map(u32::from).max().unwrap_or(0);
     let kind = if max_codepoint <= 0xff {
@@ -4234,7 +4242,7 @@ fn cpython_310_string_hash(value: &str) -> i64 {
         storage.extend_from_slice(&codepoint.to_le_bytes()[..kind]);
     }
 
-    let hash = siphash24_zero_key(&storage);
+    let hash = hash_bytes(&storage);
     let signed = hash as i64;
     if signed == -1 { -2 } else { signed }
 }

@@ -10,6 +10,7 @@ num-bigint = "=0.5.1"
 serde = { version = "=1.0.229", features = ["derive"] }
 serde-java = { version = "=0.0.12", default-features = false }
 serde-pickle = "=1.2.0"
+siphasher = "=1.0.4"
 statrs = { version = "=0.18.0", default-features = false }
 
 [lints]

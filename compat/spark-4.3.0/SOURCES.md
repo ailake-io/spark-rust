@@ -154,8 +154,10 @@ suporte nativo. Esse rótulo não certifica assinatura, todos os overloads,
 fronteiras de tipos/erros nem execução distribuída. As diferenças comprovadas e
 os limites por método estão descritos nas linhas do CSV. Até agora foram
 validados em Spark 4.3.0 os hashes portáteis de agregações por chave,
-`partitionBy`, `cogroup`, `groupWith` e joins; `subtractByKey` ainda diverge no
-layout de chaves PySpark. `reduce`, `fold` e `aggregate` cobrem partições vazias,
+`partitionBy`, `cogroup`, `groupWith`, joins e `subtractByKey` no perfil
+CPython 3.10. O particionador explícito `PySparkSipHash13Partitioner` cobre
+workers CPython com SipHash-1-3 e `PYTHONHASHSEED=0`. Veja o
+[relatório RDD](../../docs/pt/rdd-siphash13-2026-12-26.md). `reduce`, `fold` e `aggregate` cobrem partições vazias,
 entrada vazia e cópias independentes de `zeroValue`; retries, spill e scheduler
 distribuído continuam fora do motor RDD local.
 `checkpoint()` agora usa um diretório configurável

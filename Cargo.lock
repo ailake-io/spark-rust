@@ -2539,6 +2539,7 @@ dependencies = [
  "serde",
  "serde-java",
  "serde-pickle",
+ "siphasher",
  "statrs",
 ]
 

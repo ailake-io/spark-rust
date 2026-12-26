@@ -45,6 +45,12 @@ pub trait RddPartitioner<K>: Send + Sync + 'static {
 /// hashes them from object identity.
 pub trait RddSparkValueKey: Clone + PartialEq + Send + Sync + 'static {
     fn spark_portable_hash(&self) -> Option<i64>;
+
+    /// Hash for a 64-bit little-endian CPython worker using SipHash-1-3
+    /// and PYTHONHASHSEED=0. Custom keys can override this for strings.
+    fn spark_portable_hash_siphash13(&self) -> Option<i64> {
+        self.spark_portable_hash()
+    }
 }
 
 macro_rules! impl_rdd_spark_value_key {
@@ -60,18 +66,36 @@ macro_rules! impl_rdd_spark_value_key {
 }
 
 impl_rdd_spark_value_key!(
-    bool, i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, String
+    bool, i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64
 );
+
+impl RddSparkValueKey for String {
+    fn spark_portable_hash(&self) -> Option<i64> {
+        spark_hll::portable_hash(self)
+    }
+
+    fn spark_portable_hash_siphash13(&self) -> Option<i64> {
+        Some(spark_hll::cpython_siphash13_string_hash(self))
+    }
+}
 
 impl RddSparkValueKey for char {
     fn spark_portable_hash(&self) -> Option<i64> {
         spark_hll::portable_hash(&self.to_string())
+    }
+
+    fn spark_portable_hash_siphash13(&self) -> Option<i64> {
+        Some(spark_hll::cpython_siphash13_string_hash(&self.to_string()))
     }
 }
 
 impl RddSparkValueKey for &'static str {
     fn spark_portable_hash(&self) -> Option<i64> {
         spark_hll::portable_hash(&self.to_string())
+    }
+
+    fn spark_portable_hash_siphash13(&self) -> Option<i64> {
+        Some(spark_hll::cpython_siphash13_string_hash(self))
     }
 }
 
@@ -84,6 +108,14 @@ where
         let components = [self.0.spark_portable_hash()?, self.1.spark_portable_hash()?];
         Some(spark_hll::tuple_hash_from_hashes(&components))
     }
+
+    fn spark_portable_hash_siphash13(&self) -> Option<i64> {
+        let components = [
+            self.0.spark_portable_hash_siphash13()?,
+            self.1.spark_portable_hash_siphash13()?,
+        ];
+        Some(spark_hll::tuple_hash_from_hashes(&components))
+    }
 }
 
 impl<T> RddSparkValueKey for Option<T>
@@ -94,6 +126,13 @@ where
         match self {
             Some(value) => value.spark_portable_hash(),
             None => None,
+        }
+    }
+
+    fn spark_portable_hash_siphash13(&self) -> Option<i64> {
+        match self {
+            Some(value) => value.spark_portable_hash_siphash13(),
+            None => Some(0),
         }
     }
 }
@@ -249,6 +288,37 @@ impl<K: RddSparkValueKey> RddPartitioner<K> for PySparkHashPartitioner {
 
     fn try_get_partition(&self, key: &K) -> Result<usize, RddError> {
         rdd_value_partition(key, self.partitions)
+    }
+}
+
+/// PySpark portable partitioning for CPython workers using SipHash-1-3
+/// with PYTHONHASHSEED=0 on 64-bit little-endian hosts.
+#[derive(Clone, Copy, Debug)]
+pub struct PySparkSipHash13Partitioner {
+    partitions: usize,
+}
+
+impl PySparkSipHash13Partitioner {
+    pub fn new(partitions: usize) -> Result<Self, RddError> {
+        HashPartitioner::new(partitions)?;
+        Ok(Self { partitions })
+    }
+}
+
+impl<K: RddSparkValueKey> RddPartitioner<K> for PySparkSipHash13Partitioner {
+    fn num_partitions(&self) -> usize {
+        self.partitions
+    }
+
+    fn get_partition(&self, key: &K) -> usize {
+        self.try_get_partition(key).unwrap_or(0)
+    }
+
+    fn try_get_partition(&self, key: &K) -> Result<usize, RddError> {
+        let hash = key
+            .spark_portable_hash_siphash13()
+            .ok_or(RddError::UnsupportedSparkValueKey)?;
+        Ok(hash.rem_euclid(self.partitions as i64) as usize)
     }
 }
 
@@ -3810,12 +3880,25 @@ where
         K: RddSparkValueKey,
         W: Clone + Send + Sync + 'static,
     {
+        self.subtract_by_key_with_partitioner(other, PySparkHashPartitioner { partitions })
+    }
+
+    /// Remove chaves presentes em `other` e particiona os pares restantes
+    /// com a estratégia escolhida pelo chamador.
+    pub fn subtract_by_key_with_partitioner<P, W>(
+        &self,
+        other: &Rdd<(K, W)>,
+        partitioner: P,
+    ) -> Result<Self, RddError>
+    where
+        P: RddPartitioner<K>,
+        W: Clone + Send + Sync + 'static,
+    {
+        let partitions = partitioner.num_partitions();
         if partitions == 0 || partitions > i32::MAX as usize {
             return Err(RddError::InvalidPartitionCount);
         }
-        // PySpark's subtractByKey shuffles with portable_hash, as cogroup does.
-        let partitioner: Arc<dyn RddPartitioner<K>> =
-            Arc::new(PySparkHashPartitioner { partitions });
+        let partitioner: Arc<dyn RddPartitioner<K>> = Arc::new(partitioner);
         let left = self.clone();
         let right = other.clone();
         let mut metadata = RddMetadata::derived_from(vec![
