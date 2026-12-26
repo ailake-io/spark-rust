@@ -45,6 +45,30 @@ async fn connect(
     Ok(ExternalPluginClient::new(channel))
 }
 
+/// The secret every bridge call carries: SPARK_RUST_PLUGIN_TOKEN when the
+/// bridge is run by hand, else one random token per engine process, given
+/// to the bridge it starts.
+fn bridge_token() -> &'static str {
+    static TOKEN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    TOKEN.get_or_init(|| {
+        std::env::var("SPARK_RUST_PLUGIN_TOKEN").ok().filter(|t| !t.is_empty()).unwrap_or_else(|| {
+            use rand::RngCore;
+            let mut bytes = [0u8; 32];
+            rand::rng().fill_bytes(&mut bytes);
+            bytes.iter().map(|b| format!("{b:02x}")).collect()
+        })
+    })
+}
+
+/// `message` as a request carrying the bridge token.
+fn authorized<T>(message: T) -> tonic::Request<T> {
+    let mut request = tonic::Request::new(message);
+    if let Ok(value) = tonic::metadata::MetadataValue::try_from(bridge_token()) {
+        request.metadata_mut().insert("x-spark-rust-plugin-token", value);
+    }
+    request
+}
+
 /// The bridge process this engine started, if any.
 static STARTED_BRIDGE: std::sync::Mutex<Option<std::process::Child>> = std::sync::Mutex::new(None);
 
@@ -76,6 +100,7 @@ fn start_bridge(endpoint: &str) -> Result<bool, String> {
         .trim_end_matches('/');
     let child = std::process::Command::new(&script)
         .env("SPARK_RUST_PLUGIN_PORT", port)
+        .env("SPARK_RUST_PLUGIN_TOKEN", bridge_token())
         // JARs uploaded with spark.addArtifacts / ADD JAR, from the checked
         // private artifact directory.
         .env(
@@ -231,7 +256,7 @@ pub async fn check_bridge(endpoint: &str) -> Result<(), String> {
         }
     };
     let response = client
-        .describe(tonic::Request::new(DescribeRequest {
+        .describe(authorized(DescribeRequest {
             protocol_major: 1,
             protocol_minor: 0,
         }))
@@ -259,7 +284,7 @@ pub(crate) async fn invoke_bridge_aux(
 ) -> Result<Vec<u8>, String> {
     let mut client = connect(endpoint).await?;
     let response = client
-        .invoke(tonic::Request::new(InvokeRequest {
+        .invoke(authorized(InvokeRequest {
             operation: operation.to_string(),
             arrow_ipc: ipc,
             aux_payload,

@@ -18,13 +18,49 @@ public final class BridgeMain {
 
     public static void main(String[] args) throws IOException, InterruptedException {
         int port = Integer.parseInt(System.getenv().getOrDefault("SPARK_RUST_PLUGIN_PORT", "15053"));
-        Server server = ServerBuilder.forPort(port)
-                .addService(new PluginService())
+        // The bridge runs user code (reflect, Java/Scala UDFs): loopback only
+        // unless SPARK_RUST_PLUGIN_BIND says otherwise, and every call must
+        // carry SPARK_RUST_PLUGIN_TOKEN when it is set (the engine sets it).
+        String bind = System.getenv().getOrDefault("SPARK_RUST_PLUGIN_BIND", "127.0.0.1");
+        String token = System.getenv("SPARK_RUST_PLUGIN_TOKEN");
+        if (token == null || token.isEmpty()) {
+            System.err.println("WARNING: SPARK_RUST_PLUGIN_TOKEN is not set; any local process can call this bridge");
+        }
+        Server server = io.grpc.netty.shaded.io.grpc.netty.NettyServerBuilder
+                .forAddress(new java.net.InetSocketAddress(bind, port))
+                .addService(io.grpc.ServerInterceptors.intercept(new PluginService(), new TokenCheck(token)))
                 .build()
                 .start();
         Runtime.getRuntime().addShutdownHook(new Thread(server::shutdown));
-        System.out.println("JVM plugin bridge listening on port " + port);
+        System.out.println("JVM plugin bridge listening on " + bind + ":" + port);
         server.awaitTermination();
+    }
+
+    /** Refuses calls without the engine's token (constant-time comparison). */
+    private static final class TokenCheck implements io.grpc.ServerInterceptor {
+        static final io.grpc.Metadata.Key<String> KEY =
+                io.grpc.Metadata.Key.of("x-spark-rust-plugin-token", io.grpc.Metadata.ASCII_STRING_MARSHALLER);
+        private final byte[] expected;
+
+        TokenCheck(String token) {
+            this.expected = token == null || token.isEmpty()
+                    ? null
+                    : token.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        }
+
+        @Override
+        public <Q, R> io.grpc.ServerCall.Listener<Q> interceptCall(
+                io.grpc.ServerCall<Q, R> call, io.grpc.Metadata headers, io.grpc.ServerCallHandler<Q, R> next) {
+            if (expected != null) {
+                String given = headers.get(KEY);
+                byte[] actual = given == null ? new byte[0] : given.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                if (!java.security.MessageDigest.isEqual(expected, actual)) {
+                    call.close(io.grpc.Status.UNAUTHENTICATED.withDescription("bad plugin token"), new io.grpc.Metadata());
+                    return new io.grpc.ServerCall.Listener<Q>() {};
+                }
+            }
+            return next.startCall(call, headers);
+        }
     }
 
     private static final class PluginService extends ExternalPluginGrpc.ExternalPluginImplBase {

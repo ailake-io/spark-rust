@@ -882,6 +882,10 @@ impl ConnectSession {
     pub fn for_principal(principal: Option<String>, restricted: bool) -> Self {
         let sql = cluster_or_local_session(principal);
         if restricted {
+            // reflect never reaches the JVM bridge here, whatever the analyzer allows.
+            for udf in engine_sql::reflect_without_jvm() {
+                let _ = sql.register_scalar_udf(udf);
+            }
             let rule =
                 engine_platform::uc_catalog::RestrictedSessionRule::new(&sql.state_snapshot());
             sql.add_analyzer_rule(Arc::new(rule));

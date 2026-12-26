@@ -56,6 +56,16 @@ etc.) para o Kryo conseguir acessar campos internos.
 O roteamento no `BridgeMain` aceita match exato e, para operações
 parametrizadas, o provider cujo `operation()` é o prefixo mais longo.
 
+## Segurança
+
+O bridge executa código do usuário (`reflect`, UDFs Java/Scala, drivers
+JDBC). Ele escuta só em `127.0.0.1` (mude com `SPARK_RUST_PLUGIN_BIND`) e
+recusa (`UNAUTHENTICATED`) toda chamada sem o cabeçalho
+`x-spark-rust-plugin-token` igual a `SPARK_RUST_PLUGIN_TOKEN`. O motor gera
+um token aleatório por processo e o passa ao bridge que inicia; ao rodar o
+bridge à mão, defina o mesmo `SPARK_RUST_PLUGIN_TOKEN` nos dois. Sessões
+restritas nunca chamam `reflect` nem JDBC.
+
 ## Build e execução
 
 Requer `SPARK_HOME` apontando para uma distribuição Spark (os jars

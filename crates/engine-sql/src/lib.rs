@@ -238,7 +238,7 @@ mod spark_misc;
 pub mod spark_range;
 mod spark_rand;
 mod spark_reflect;
-pub use spark_reflect::{ReflectHook, set_reflect_hook};
+pub use spark_reflect::{ReflectHook, reflect_without_jvm, set_reflect_hook};
 mod spark_round_scale;
 mod spark_next_day;
 mod spark_sentences;

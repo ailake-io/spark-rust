@@ -36,7 +36,22 @@ pub fn set_reflect_hook(hook: Box<ReflectHook>) {
 pub(crate) struct SparkReflectFunction {
     name: &'static str,
     try_mode: bool,
+    /// False for a restricted session: never calls the JVM hook.
+    jvm: bool,
     signature: Signature,
+}
+
+/// `reflect`, `java_method` and `try_reflect` that never reach the JVM
+/// (a restricted session's), to register over the built-in ones.
+pub fn reflect_without_jvm() -> Vec<datafusion::logical_expr::ScalarUDF> {
+    ["reflect", "java_method", "try_reflect"]
+        .into_iter()
+        .map(|name| {
+            let mut f = SparkReflectFunction::new(name, name == "try_reflect");
+            f.jvm = false;
+            datafusion::logical_expr::ScalarUDF::new_from_impl(f)
+        })
+        .collect()
 }
 
 impl SparkReflectFunction {
@@ -49,7 +64,7 @@ impl SparkReflectFunction {
     }
 
     fn new(name: &'static str, try_mode: bool) -> Self {
-        Self { name, try_mode, signature: Signature::variadic_any(Volatility::Volatile) }
+        Self { name, try_mode, jvm: true, signature: Signature::variadic_any(Volatility::Volatile) }
     }
 
     fn name_for(&self) -> &'static str {
@@ -288,7 +303,7 @@ impl ScalarUDFImpl for SparkReflectFunction {
                 ));
             }
         }
-        if let Some(hook) = REFLECT_HOOK.get() {
+        if let Some(hook) = REFLECT_HOOK.get().filter(|_| self.jvm) {
             let scalar_value = |index: usize| match &args.args[index] {
                 ColumnarValue::Scalar(v) => v.to_string(),
                 ColumnarValue::Array(_) => String::new(),
