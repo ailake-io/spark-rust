@@ -65,6 +65,15 @@ enum Rule {
     Keep,
     /// Argument `n` as `NumberText` (`date_format(dt, 1)`).
     TextAt(usize),
+    /// A first argument that is not an integer becomes BIGINT
+    /// (`from_unixtime('7')`).
+    FirstBigint,
+    /// A STRING first argument becomes DECIMAL(38, 18) (`to_char('7', '999')`).
+    FirstTextToDecimal,
+    /// `decode(STRING, charset)`: the text becomes BINARY.
+    FirstTextToBinary,
+    /// A DATE first argument becomes TIMESTAMP (`to_utc_timestamp(dt, tz)`).
+    FirstDateToTimestamp,
 }
 
 const FUNCTIONS: &[(&str, Rule)] = &[
@@ -167,12 +176,34 @@ const FUNCTIONS: &[(&str, Rule)] = &[
     ("bit_count", Rule::Keep),
     ("unix_timestamp", Rule::Keep),
     ("to_unix_timestamp", Rule::Keep),
-    ("from_unixtime", Rule::Keep),
+    ("from_unixtime", Rule::FirstBigint),
     ("months_between", Rule::Keep),
     ("datediff", Rule::Keep),
     ("base64", Rule::Keep),
-    ("make_date", Rule::Keep),
+    ("make_date", Rule::Int),
     ("nanvl", Rule::Keep),
+    ("replace", Rule::Text),
+    ("translate", Rule::Text),
+    ("split", Rule::TextThenInt(2)),
+    ("regexp_replace", Rule::TextThenInt(3)),
+    ("levenshtein", Rule::TextThenInt(2)),
+    ("encode", Rule::NumberText),
+    ("overlay", Rule::TextAt(0)),
+    ("format_string", Rule::Keep),
+    ("to_number", Rule::TextAt(0)),
+    ("try_to_number", Rule::TextAt(0)),
+    ("to_char", Rule::FirstTextToDecimal),
+    ("to_varchar", Rule::FirstTextToDecimal),
+    ("decode", Rule::FirstTextToBinary),
+    ("from_utc_timestamp", Rule::FirstDateToTimestamp),
+    ("to_utc_timestamp", Rule::FirstDateToTimestamp),
+    ("array_distinct", Rule::Keep),
+    ("array_join", Rule::Keep),
+    ("flatten", Rule::Keep),
+    ("chr", Rule::Keep),
+    ("char", Rule::Keep),
+    ("soundex", Rule::Keep),
+    ("timestampadd", Rule::Keep),
 ];
 
 fn numeric_like(data_type: &DataType) -> bool {
@@ -209,7 +240,30 @@ fn spark_input(rule: Rule, name: &str, index: usize, args: usize) -> Option<(&'s
         ),
         ("bit_count", 0) => (
             "(\"INTEGRAL\" or \"BOOLEAN\")",
-            |t| t.is_integer() || is_string(t) || matches!(t, DataType::Boolean | DataType::Null),
+            |t| t.is_integer() || matches!(t, DataType::Boolean | DataType::Null),
+        ),
+        ("array_distinct", 0) => ("\"ARRAY\"", listish),
+        ("array_join", 0) => ("\"ARRAY<STRING>\"", listish),
+        ("flatten", 0) => ("\"ARRAY\" of \"ARRAY\"", listish),
+        ("chr" | "char", 0) => ("\"BIGINT\"", numeric_like),
+        ("decode", 0) if args == 2 => ("\"BINARY\"", |t| is_binary(t) || is_string(t) || t == &DataType::Null),
+        ("shiftleft" | "shiftright" | "shiftrightunsigned", 0) => ("(\"INT\" or \"BIGINT\")", numeric_like),
+        ("soundex", 0) => ("\"STRING\"", |t| is_string(t) || t == &DataType::Null),
+        ("to_char" | "to_varchar", 0) => ("\"DECIMAL\"", |t| t != &DataType::Boolean),
+        ("from_utc_timestamp" | "to_utc_timestamp", 0) => ("\"TIMESTAMP\"", datetime_like),
+        ("timestampadd", 2) => ("\"(TIMESTAMP OR TIMESTAMP WITHOUT TIME ZONE)\"", datetime_like),
+        (
+            "stddev" | "stddev_samp" | "stddev_pop" | "std" | "variance" | "var_samp" | "var_pop" | "kurtosis"
+            | "skewness",
+            0,
+        ) => ("\"DOUBLE\"", numeric_like),
+        ("bool_and" | "bool_or" | "every" | "some" | "any", 0) => (
+            "\"BOOLEAN\"",
+            |t| is_string(t) || matches!(t, DataType::Boolean | DataType::Null),
+        ),
+        ("median" | "percentile", 0) => (
+            "((\"NUMERIC\" or \"INTERVAL DAY TO SECOND\" or \"INTERVAL YEAR TO MONTH\") or \"TIME\")",
+            |t| numeric_like(t) || matches!(t, DataType::Interval(_) | DataType::Duration(_)),
         ),
         ("date_add" | "date_sub" | "add_months" | "last_day" | "trunc" | "next_day", 0)
         | ("datediff", 0 | 1) => ("\"DATE\"", datetime_like),
@@ -245,12 +299,79 @@ fn check_spark_inputs(rule: Rule, name: &str, arg_types: &[DataType]) -> Result<
 fn input_type_error(rule: Rule, name: &str, arg_types: &[DataType]) -> Option<String> {
     arg_types.iter().enumerate().find_map(|(index, data_type)| {
         let (required, accepts) = spark_input(rule, name, index, arg_types.len())?;
-        (!accepts(data_type)).then(|| format!(
-            "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"{name}(?)\" due to data type mismatch: The {} parameter requires the {required} type, however \"?\" has the type \"{}\". SQLSTATE: 42K09",
-            crate::spark_error_sql::ordinal(index),
+        if accepts(data_type) {
+            return None;
+        }
+        // Spark's percentile/median cast a DATE or TIMESTAMP to TIME.
+        if matches!(name, "median" | "percentile") && is_datetime(data_type) {
+            return Some("[UNSUPPORTED_TIME_TYPE] The data type TIME is not supported. SQLSTATE: 0A000".to_owned());
+        }
+        // The position Spark names: `log(x)` is `LOG(E(), x)`; `timestampadd`'s
+        // unit is no argument. `?n` is the call's argument to show.
+        let shown = match (name, arg_types.len()) {
+            ("log", 1) | ("timestampadd", _) => 1,
+            _ => index,
+        };
+        Some(format!(
+            "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"{name}(?)\" due to data type mismatch: The {} parameter requires the {required} type, however \"?{index}\" has the type \"{}\". SQLSTATE: 42K09",
+            crate::spark_error_sql::ordinal(shown),
             crate::spark_error_sql::type_sql(data_type)
         ))
     })
+}
+
+/// `format_string('%s', decimal)`: the backend prints the unscaled integer,
+/// so a DECIMAL that a `%s` formats becomes its text first.
+fn decimal_strings(args: &mut ScalarFunctionArgs) -> Result<()> {
+    let Some(ColumnarValue::Scalar(format)) = args.args.first() else {
+        return Ok(());
+    };
+    let Some(Some(format)) = format.try_as_str().map(|f| f.map(str::to_owned)) else {
+        return Ok(());
+    };
+    let (mut next, mut chars) = (1, format.chars().peekable());
+    while let Some(c) = chars.next() {
+        if c != '%' {
+            continue;
+        }
+        let mut spec = String::new();
+        while let Some(&c) = chars.peek() {
+            chars.next();
+            if c.is_ascii_alphabetic() || c == '%' {
+                spec.push(c);
+                break;
+            }
+            spec.push(c);
+        }
+        let conversion = spec.chars().last().unwrap_or('%');
+        if conversion == '%' || conversion == 'n' {
+            continue;
+        }
+        let index = match spec.split_once('$') {
+            Some((position, _)) => position.parse().unwrap_or(next),
+            None => {
+                next += 1;
+                next - 1
+            }
+        };
+        if !matches!(conversion, 's' | 'S') {
+            continue;
+        }
+        if let Some(arg) = args.args.get_mut(index) {
+            if matches!(arg.data_type(), DataType::Decimal128(..) | DataType::Decimal256(..)) {
+                *arg = arg.cast_to(&DataType::Utf8, None)?;
+                args.arg_fields[index] = Arc::new(Field::new("s", DataType::Utf8, true));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn listish(data_type: &DataType) -> bool {
+    matches!(
+        data_type,
+        DataType::List(_) | DataType::LargeList(_) | DataType::FixedSizeList(..) | DataType::Null
+    )
 }
 
 /// [`input_type_error`] for a function DataFusion's signature refused
@@ -350,6 +471,12 @@ fn map_type(rule: Rule, index: usize, data_type: &DataType, args: &[DataType]) -
         }
         Rule::DateSlice if index > 0 && is_string(data_type) => DataType::Int32,
         Rule::TextAt(n) if index == n => map_type(Rule::NumberText, index, data_type, args),
+        Rule::FirstBigint if index == 0 && numeric_or_text && !data_type.is_integer() => DataType::Int64,
+        Rule::FirstTextToDecimal if index == 0 && is_string(data_type) => DataType::Decimal128(38, 18),
+        Rule::FirstTextToBinary if index == 0 && args.len() == 2 && is_string(data_type) => DataType::Binary,
+        Rule::FirstDateToTimestamp if index == 0 && matches!(data_type, DataType::Date32 | DataType::Date64) => {
+            DataType::Timestamp(datafusion::arrow::datatypes::TimeUnit::Microsecond, None)
+        }
         _ => data_type.clone(),
     }
 }
@@ -399,6 +526,17 @@ impl ScalarUDFImpl for SparkCoerced {
 
     fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
         check_spark_inputs(self.rule, self.listed, arg_types)?;
+        // Spark's pmod is a binary operator: no DATE, TIMESTAMP or BOOLEAN.
+        if let (Rule::Pmod, [left, right]) = (self.rule, arg_types) {
+            let refused = |t: &DataType| t == &DataType::Boolean || is_datetime(t);
+            if refused(left) || refused(right) {
+                return datafusion::common::plan_err!(
+                    "[DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES] Cannot resolve \"pmod(?)\" due to data type mismatch: the left and right operands of the binary operator have incompatible types (\"{}\" and \"{}\"). SQLSTATE: 42K09",
+                    crate::spark_error_sql::type_sql(left),
+                    crate::spark_error_sql::type_sql(right)
+                );
+            }
+        }
         let fields = arg_types
             .iter()
             .enumerate()
@@ -444,14 +582,19 @@ impl ScalarUDFImpl for SparkCoerced {
 
     fn invoke_with_args(&self, mut args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         let rows = args.number_rows;
-        // Spark's one-argument `log` is the natural logarithm; DataFusion's
-        // is base 10.
-        if self.inner.name() == "log" && args.args.len() == 1 {
+        // Spark's one-argument `log` is the natural logarithm (fdlibm's, as
+        // StrictMath); DataFusion's is base 10.
+        let natural = self.rule == Rule::Logarithm
+            && args.args.iter().all(|arg| arg.data_type() == DataType::Float64);
+        if self.inner.name() == "log" && args.args.len() == 1 && !natural {
             args.args.insert(
                 0,
                 ColumnarValue::Scalar(datafusion::common::ScalarValue::Float64(Some(std::f64::consts::E))),
             );
             args.arg_fields.insert(0, Arc::new(Field::new("base", DataType::Float64, false)));
+        }
+        if self.listed == "format_string" {
+            decimal_strings(&mut args)?;
         }
         if let Some(result) = strict_math(self.inner.name(), &args.args, rows)? {
             return Ok(result);
@@ -469,7 +612,11 @@ impl ScalarUDFImpl for SparkCoerced {
             .args
             .iter()
             .all(|arg| matches!(arg, ColumnarValue::Scalar(_)));
-        let result = self.inner.invoke_with_args(args)?;
+        let result = match natural.then(|| strict_log(self.inner.name(), &args.args, rows)).transpose()? {
+            Some(Some(result)) => result,
+            _ => self.inner.invoke_with_args(args)?,
+        };
+
         let Some(inputs) = inputs else {
             return Ok(result);
         };
@@ -544,6 +691,9 @@ const AGGREGATES: &[&str] = &[
     "variance",
     "var_samp",
     "var_pop",
+    "kurtosis",
+    "skewness",
+    "median",
 ];
 
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -569,15 +719,15 @@ impl datafusion::logical_expr::AggregateUDFImpl for SparkCoercedAggregate {
     }
 
     fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
-        if self.listed.starts_with("std") || self.listed.starts_with("var") {
-            check_spark_inputs(Rule::Double, self.listed, arg_types)?;
-        }
+        check_spark_inputs(Rule::Keep, self.listed, arg_types)?;
         let fields = arg_types
             .iter()
             .enumerate()
             .map(|(index, data_type)| {
+                // Spark's median is a DOUBLE percentile, of a DECIMAL too.
                 let data_type = if is_string(data_type)
                     || self.inner.name() == "try_sum" && matches!(data_type, DataType::Timestamp(..))
+                    || self.listed == "median" && matches!(data_type, DataType::Decimal128(..) | DataType::Decimal256(..))
                 {
                     self.target.clone()
                 } else {
@@ -692,6 +842,40 @@ fn strict_binary(name: &str) -> Option<fn(f64, f64) -> f64> {
         "atan2" => libm::atan2,
         "hypot" => libm::hypot,
         _ => return None,
+    })
+}
+
+/// Spark's logarithms are StrictMath's (fdlibm), a last bit off the
+/// platform's at times: `ln(3)`.
+fn strict_log(name: &str, args: &[ColumnarValue], rows: usize) -> Result<Option<ColumnarValue>> {
+    let base: fn(f64) -> f64 = match name {
+        "ln" | "log" => libm::log,
+        "log10" => libm::log10,
+        "log2" => |x| libm::log(x) / libm::log(2.0),
+        _ => return Ok(None),
+    };
+    Ok(match args {
+        [x] => Some(map_f64(x, rows, base)?),
+        [b, x] if name == "log" => {
+            let (b, x) = (b.to_array(rows)?, x.to_array(rows)?);
+            Some(ColumnarValue::Array(Arc::new(datafusion::arrow::compute::binary::<_, _, _, Float64Type>(
+                x.as_primitive::<Float64Type>(),
+                b.as_primitive::<Float64Type>(),
+                |x, b| libm::log(x) / libm::log(b),
+            )?)))
+        }
+        _ => None,
+    })
+}
+
+fn map_f64(value: &ColumnarValue, rows: usize, function: fn(f64) -> f64) -> Result<ColumnarValue> {
+    use datafusion::common::ScalarValue;
+    Ok(match value {
+        ColumnarValue::Scalar(ScalarValue::Float64(value)) => ColumnarValue::Scalar(ScalarValue::Float64(value.map(function))),
+        other => ColumnarValue::Array(Arc::new(datafusion::arrow::compute::unary::<_, _, Float64Type>(
+            other.to_array(rows)?.as_primitive::<Float64Type>(),
+            function,
+        ))),
     })
 }
 

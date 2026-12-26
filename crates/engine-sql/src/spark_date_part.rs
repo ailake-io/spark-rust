@@ -22,7 +22,7 @@ pub(crate) struct DatePartFunction {
 impl DatePartFunction {
     pub(crate) fn new() -> Self {
         Self {
-            signature: Signature::any(2, Volatility::Immutable),
+            signature: Signature::user_defined(Volatility::Immutable),
         }
     }
 }
@@ -34,6 +34,23 @@ impl ScalarUDFImpl for DatePartFunction {
 
     fn signature(&self) -> &Signature {
         &self.signature
+    }
+
+    fn coerce_types(&self, types: &[DataType]) -> Result<Vec<DataType>> {
+        // Spark casts a STRING value (to DATE or TIMESTAMP by field; a
+        // TIMESTAMP serves both).
+        let types = types
+            .iter()
+            .enumerate()
+            .map(|(index, data_type)| match data_type {
+                DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View if index == 1 => {
+                    DataType::Timestamp(datafusion::arrow::datatypes::TimeUnit::Microsecond, None)
+                }
+                other => other.clone(),
+            })
+            .collect::<Vec<_>>();
+        validate_types(&types)?;
+        Ok(types)
     }
 
     fn return_type(&self, types: &[DataType]) -> Result<DataType> {
@@ -187,7 +204,7 @@ fn string_value(value: &ScalarValue) -> Option<&str> {
 }
 
 /// Spark's `DatePart.parseExtractField` aliases, lower case.
-fn canonical(part: &str) -> String {
+pub(crate) fn canonical(part: &str) -> String {
     let part = part.to_ascii_lowercase();
     match part.as_str() {
         "y" | "years" | "yr" | "yrs" => "year",

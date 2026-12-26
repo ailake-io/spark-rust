@@ -3433,7 +3433,7 @@ impl ScalarUDFImpl for SparkNanvlFunction {
 impl SparkNullIfFunction {
     fn new() -> Self {
         Self {
-            signature: Signature::any(2, Volatility::Immutable),
+            signature: Signature::user_defined(Volatility::Immutable),
         }
     }
 }
@@ -3452,6 +3452,23 @@ impl ScalarUDFImpl for SparkNullIfFunction {
             return Err(DataFusionError::Plan(format!(
                 "nullif requires exactly two arguments, got {}",
                 arg_types.len()
+            )));
+        }
+        // Spark's `=` of the two: DATE and an integer, or types without a
+        // common one, fail analysis.
+        let date_integer = |a: &DataType, b: &DataType| {
+            matches!(a, DataType::Date32 | DataType::Date64) && b.is_integer()
+        };
+        let [left, right] = arg_types else { unreachable!() };
+        if date_integer(left, right)
+            || date_integer(right, left)
+            || !left.is_null()
+                && !right.is_null()
+                && datafusion::logical_expr::type_coercion::binary::comparison_coercion(left, right)
+                    .is_none()
+        {
+            return Err(DataFusionError::Plan(format!(
+                "nullif arguments {left} and {right} are not comparable"
             )));
         }
         // Keep the original left type here. The equality expression created

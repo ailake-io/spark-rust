@@ -168,6 +168,12 @@ impl VisitorMut for CallArgsRewriter {
     }
 
     fn post_visit_expr(&mut self, expression: &mut Expr) -> ControlFlow<Self::Break> {
+        // `position(a IN b)` is Spark's `locate(a, b)` (the planner's strpos
+        // skips Spark's casts of a non-string `b`).
+        if let Expr::Position { expr, r#in } = expression {
+            *expression = crate::spark_dialect::call("locate", vec![expr.as_ref().clone(), r#in.as_ref().clone()]);
+            self.changed = true;
+        }
         // uuid(seed): the seed only fixes Spark's generator; still a random UUID.
         if let Expr::Function(function) = expression {
             if function

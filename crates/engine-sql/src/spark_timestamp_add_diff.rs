@@ -228,7 +228,14 @@ impl ScalarUDFImpl for TimestampAddFunction {
                 "timestampadd expects three arguments".into(),
             ));
         }
-        Ok(vec![DataType::Utf8, DataType::Int64, arg_types[2].clone()])
+        // Spark casts a STRING to TIMESTAMP.
+        let value = match &arg_types[2] {
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {
+                DataType::Timestamp(TimeUnit::Microsecond, None)
+            }
+            other => other.clone(),
+        };
+        Ok(vec![DataType::Utf8, DataType::Int64, value])
     }
 
     fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {

@@ -96,6 +96,10 @@ pub fn spark_sql_error(message: &str, sql: &str) -> Option<String> {
         unary_error,
         function_input_error,
         signature_input_error,
+        raw_struct_field_error,
+        date_part_error,
+        nullif_error,
+        time_type_error,
         coercion_input_error,
         raw_logical_error,
         raw_sign_error,
@@ -816,10 +820,12 @@ fn comparison_error(message: &str, sql: &str, nodes: &Nodes) -> Option<String> {
         (">", BinaryOperator::Gt),
         ("<", BinaryOperator::Lt),
     ];
-    let (left_type, op, right_type) = operators.into_iter().find_map(|(symbol, op)| {
-        let (left, right) = rest.split_once(&format!(" {symbol} "))?;
-        Some((arrow_type(left)?, op, arrow_type(right)?))
-    })?;
+    let (left_type, op, right_type) = std::iter::once(("IS NOT DISTINCT FROM", BinaryOperator::Spaceship))
+        .chain(operators)
+        .find_map(|(symbol, op)| {
+            let (left, right) = rest.split_once(&format!(" {symbol} "))?;
+            Some((arrow_type(left)?, op, arrow_type(right)?))
+        })?;
     // EXCEPT/INTERSECT compare their columns with `=`: not an operator of the text.
     let set_compare = nodes.queries.iter().any(|query| {
         matches!(
@@ -1805,6 +1811,119 @@ fn coercion_input_error(message: &str, sql: &str, nodes: &Nodes) -> Option<Strin
     ))
 }
 
+/// `date_part('year', 1)`: Spark's extraction function (`year(1)`) refuses
+/// the value.
+fn date_part_error(message: &str, sql: &str, nodes: &Nodes) -> Option<String> {
+    let value = after(message, "date_part expects a string field and temporal value, got ")?
+        .split_once(" and ")?
+        .1;
+    let value = value.lines().next()?;
+    let value = arrow_type(value.split(". ").next()?.trim_end_matches('.'))?;
+    let mut calls = nodes.exprs.iter().filter_map(|expr| match expr {
+        Expr::Extract { field, expr: value, .. } => Some((expr, field.to_string(), value.as_ref())),
+        Expr::Function(function) if matches!(function_name(function).as_str(), "date_part" | "datepart") => {
+            let args = arguments(function)?;
+            match args.as_slice() {
+                [Expr::Value(field), value] => Some((expr, field.value.to_string().trim_matches('\'').to_owned(), *value)),
+                _ => None,
+            }
+        }
+        _ => None,
+    });
+    let (Some((expr, field, arg)), None) = (calls.next(), calls.next()) else {
+        return None;
+    };
+    let timestamp = "\"(TIMESTAMP OR TIMESTAMP WITHOUT TIME ZONE)\"";
+    let (function, required) = match crate::spark_date_part::canonical(&field).as_str() {
+        "year" => ("year", "\"DATE\""),
+        "month" => ("month", "\"DATE\""),
+        "day" => ("dayofmonth", "\"DATE\""),
+        "dayofweek" => ("dayofweek", "\"DATE\""),
+        "dayofweek_iso" => ("weekday", "\"DATE\""),
+        "doy" => ("dayofyear", "\"DATE\""),
+        "quarter" => ("quarter", "\"DATE\""),
+        "week" => ("weekofyear", "\"DATE\""),
+        "yearofweek" => ("yearofweek", "\"DATE\""),
+        "hour" => ("hour", timestamp),
+        "minute" => ("minute", timestamp),
+        "second" => ("secondwithfraction", timestamp),
+        _ => return None,
+    };
+    // `extract(YEAR FROM x)` spans `x` alone: the keyword before it.
+    let at = match expr {
+        Expr::Extract { expr: value, .. } => sql[..start(sql, value)?].to_ascii_lowercase().rfind("extract")?,
+        _ => start(sql, expr)?,
+    };
+    let arg = spark_name(arg)?;
+    Some(format!(
+        "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"{function}({arg})\" due to data type mismatch: The first parameter requires the {required} type, however \"{arg}\" has the type \"{}\". SQLSTATE: 42K09{};",
+        type_sql(&value),
+        place(sql, at)
+    ))
+}
+
+/// `median(dt)`: Spark's TIME cast refusal, without the planner's tail.
+fn time_type_error(message: &str, _sql: &str, _nodes: &Nodes) -> Option<String> {
+    message
+        .contains("[UNSUPPORTED_TIME_TYPE]")
+        .then(|| "[UNSUPPORTED_TIME_TYPE] The data type TIME is not supported. SQLSTATE: 0A000".to_owned())
+}
+
+/// `nullif(dt, 3)`: Spark's `=` of the two refuses the types.
+fn nullif_error(message: &str, sql: &str, nodes: &Nodes) -> Option<String> {
+    let types = between(message, "nullif arguments ", " are not comparable")?;
+    let (left, right) = types.split_once(" and ")?;
+    let (left, right) = (arrow_type(left)?, arrow_type(right)?);
+    let mut calls = nodes
+        .exprs
+        .iter()
+        .filter(|expr| matches!(expr, Expr::Function(f) if function_name(f) == "nullif"));
+    let (Some(expr @ Expr::Function(function)), None) = (calls.next(), calls.next()) else {
+        return None;
+    };
+    let right_text = spark_name(arguments(function)?.get(1)?)?;
+    Some(format!(
+        "[DATATYPE_MISMATCH.BINARY_OP_DIFF_TYPES] Cannot resolve \"(commonexpressionref() = {right_text})\" due to data type mismatch: the left and right operands of the binary operator have incompatible types (\"{}\" and \"{}\"). SQLSTATE: 42K09{};",
+        type_sql(&left),
+        type_sql(&right),
+        place(sql, start(sql, expr)?)
+    ))
+}
+
+/// `struct(i).x` without such field: Spark's FIELD_NOT_FOUND with the
+/// struct's field names.
+fn raw_struct_field_error(message: &str, _sql: &str, nodes: &Nodes) -> Option<String> {
+    let field = between(message, "Field ", " not found in struct")?;
+    nodes.exprs.iter().find_map(|expr| {
+        let Expr::CompoundFieldAccess { root, access_chain } = expr else {
+            return None;
+        };
+        let named = access_chain.iter().any(|access| {
+            matches!(access, sqlparser::ast::AccessExpr::Dot(Expr::Identifier(ident)) if ident.value == field)
+        });
+        if !named {
+            return None;
+        }
+        let names: Vec<String> = match root.as_ref() {
+            Expr::Struct { values, fields } if fields.is_empty() => values
+                .iter()
+                .enumerate()
+                .map(|(index, arg)| match arg {
+                    Expr::Identifier(ident) => ident.value.clone(),
+                    Expr::CompoundIdentifier(parts) => parts.last().map(|p| p.value.clone()).unwrap_or_default(),
+                    Expr::Named { name, .. } => name.value.clone(),
+                    _ => format!("col{}", index + 1),
+                })
+                .collect(),
+            _ => return None,
+        };
+        let names = names.iter().map(|n| format!("`{n}`")).collect::<Vec<_>>().join(", ");
+        Some(format!(
+            "[FIELD_NOT_FOUND] No such struct field `{field}` in {names}. SQLSTATE: 42704"
+        ))
+    })
+}
+
 /// A DataFusion signature refusal (`... argument types 'date_trunc(Utf8,
 /// Int32)'`) of a function with Spark's input types: its UNEXPECTED_INPUT_TYPE.
 fn signature_input_error(message: &str, sql: &str, nodes: &Nodes) -> Option<String> {
@@ -1847,6 +1966,8 @@ fn function_input_error(message: &str, sql: &str, nodes: &Nodes) -> Option<Strin
         &["day", "dayofmonth"],
         &["stddev", "stddev_samp", "std"],
         &["variance", "var_samp"],
+        &["every", "bool_and"],
+        &["any", "some", "bool_or"],
     ];
     let group = ALIASES
         .iter()
@@ -1863,7 +1984,9 @@ fn function_input_error(message: &str, sql: &str, nodes: &Nodes) -> Option<Strin
     let Expr::Function(function) = expr else {
         return None;
     };
-    let arg = *arguments(function)?.get(index)?;
+    // `?n`: the call's argument n (Spark's position can differ: `LOG(E(), x)`).
+    let shown = input.strip_prefix('?').and_then(|n| n.parse::<usize>().ok()).unwrap_or(index);
+    let arg = *arguments(function)?.get(shown)?;
     Some(format!(
         "{}{};",
         message
@@ -1910,6 +2033,17 @@ fn named_error(message: &str, sql: &str, nodes: &Nodes) -> Option<String> {
         };
         forms.into_iter().find(|form| form.eq_ignore_ascii_case(name))
     };
+    // `pmod(?)`: the one call of that function, named as Spark shows it.
+    if let Some(function) = name.strip_suffix("(?)") {
+        let mut calls = nodes.exprs.iter().filter(|expr| {
+            matches!(expr, Expr::Function(f) if function_name(f).eq_ignore_ascii_case(function))
+        });
+        let (Some(expr), None) = (calls.next(), calls.next()) else {
+            return None;
+        };
+        let message = message.replacen(&format!("\"{name}\""), &format!("\"{}\"", spark_name(expr)?), 1);
+        return Some(format!("{message}{};", place(sql, start(sql, expr)?)));
+    }
     let mut named = nodes.exprs.iter().filter(|expr| shown(expr).as_deref() == Some(name));
     let (expr, message) = match (named.next(), named.next()) {
         (Some(expr), None) => (expr, message.to_owned()),

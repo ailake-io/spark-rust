@@ -610,7 +610,20 @@ fn spark_exception_classes(class: Option<&str>, state: Option<&str>) -> &'static
             "java.lang.Exception",
             "java.lang.Throwable",
         ]
-    } else if base.starts_with("PARSE_") || base == "INVALID_SQL_SYNTAX" || state == "42601" {
+    } else if class == "INVALID_FORMAT.MISMATCH_INPUT" {
+        // to_number's runtime refusal of a value (the format's own errors
+        // are analysis errors).
+        &[
+            "org.apache.spark.SparkIllegalArgumentException",
+            "java.lang.IllegalArgumentException",
+            RUNTIME[0],
+            RUNTIME[1],
+            RUNTIME[2],
+        ]
+    } else if base.starts_with("PARSE_")
+        || base == "INVALID_SQL_SYNTAX"
+        || state == "42601" && base != "INVALID_FORMAT"
+    {
         &[
             "org.apache.spark.sql.catalyst.parser.ParseException",
             "org.apache.spark.sql.AnalysisException",

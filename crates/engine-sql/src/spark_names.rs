@@ -1032,6 +1032,7 @@ pub(crate) fn spark_name(expr: &Expr) -> Option<String> {
                 Some(WindowType::NamedWindow(_)) => return None,
             }
         }
+        Expr::Position { expr, r#in } => format!("locate({}, {}, 1)", spark_name(expr)?, spark_name(r#in)?),
         Expr::Substring {
             expr,
             substring_from,
