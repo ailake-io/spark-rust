@@ -15,9 +15,12 @@ retornam bytes Arrow IPC. Para executar: `gradle run` neste diretório. Um
 handler deve ser empacotado no classpath e registrado em
 `META-INF/services/org.spark.rust.bridge.OperationProvider`.
 
-O sidecar ainda não fornece Arrow Flight, carregamento dinâmico/isolation de
-JARs, limites de memória, health checks ou timeouts. Nada no motor inicia o
-plugin automaticamente; a integração cliente Rust ainda será implementada.
+O motor inicia o bridge no primeiro uso quando `SPARK_RUST_PLUGIN_HOME`
+aponta para a instalação (`bin/jvm-bridge`) e passa a ele a porta, o token,
+o PID do motor (o bridge sai junto), a pasta de artefatos e o cliente
+Connect JVM de `SPARK_HOME/jars/connect-repl`. Chamadas expiram em
+`SPARK_RUST_PLUGIN_TIMEOUT_SECONDS` (padrão 300). Sem Arrow Flight: os lotes
+vão inteiros em cada chamada.
 
 ## Providers incluídos
 
@@ -44,6 +47,29 @@ plugin automaticamente; a integração cliente Rust ainda será implementada.
   função e a roda por `aggregate_udf:`) ou `other` (NO_HANDLER_FOR_UDAF).
   Os jars de `USING JAR` e de `ADD JAR` são copiados para
   `SPARK_RUST_PLUGIN_JAR_DIR` e entram no classpath do bridge.
+- `JdbcBridgeProvider` (operações `jdbc_read:`/`jdbc_write:`): roda o
+  código JDBC do Spark 4.3 (`JDBCOptions`, `JDBCRelation` — schema,
+  `customSchema` e partições —, `JdbcUtils` — create/insert/truncate/drop —
+  e `JdbcDialects`), com um `TaskContext` vazio para as métricas; erros
+  voltam como a exceção do Spark. `schemaOnly` devolve só o schema (tabelas
+  `USING jdbc`).
+- `ReflectProvider` (operação `reflect:`): `reflect`/`java_method`/
+  `try_reflect` como o `CallMethodViaReflection` do Spark (método estático
+  público, `isAssignableFrom` sobre o mapeamento de tipos do Spark, uma
+  chamada por linha); `class_missing`/`method_missing` viram os erros de
+  análise no motor.
+- `ImageDecodeProvider` (operação `image_decode:`): `ImageSchema.decode` do
+  Spark para a fonte `image`, com limite de tamanho pelo cabeçalho do ImageIO
+  e `OutOfMemoryError` virando linha inválida.
+- `HadoopProvider` (operações `hadoop_write:`/`hadoop_read:`): formatos
+  Hadoop do RDD (API antiga e nova), com as conversões Java↔Writable do
+  PySpark ou os `Converter` informados, `FileOutputCommitter` v1 e job
+  abortado em falha.
+- `ScalaForeachProvider` (operações `scala_foreach_batch:`/
+  `scala_foreach_writer:`): `foreachBatch`/`ForeachWriter` de clientes
+  Connect JVM, num class loader isolado (child-first) do cliente Connect JVM,
+  com as classes enviadas pela sessão; o lote vira DataFrame de uma sessão
+  Connect nova com o motor, fechada depois da chamada.
 - `samples.AddUDF`: UDF2 de soma usado nos testes.
 - `samples.SumLongUDAF`: UDAF de soma de longs usado nos testes.
 
@@ -67,7 +93,10 @@ cada conexão, só envia dados depois que o bridge responde ao `Describe` com
 `HMAC(token, "bridge|" + nonce)`. O motor gera
 um token aleatório por processo e o passa ao bridge que inicia; ao rodar o
 bridge à mão, defina o mesmo `SPARK_RUST_PLUGIN_TOKEN` nos dois. Sessões
-restritas nunca chamam `reflect` nem JDBC.
+restritas nunca chamam `reflect`, JDBC, formatos Hadoop nem callbacks Scala.
+As classes enviadas por `addArtifact` ficam em
+`<artifacts>/sessions/<id>/classes` e o bridge só aceita uma pasta desse
+formato sob `SPARK_RUST_PLUGIN_ARTIFACT_ROOT`.
 
 ## Build e execução
 
@@ -79,4 +108,12 @@ Requer `SPARK_HOME` apontando para uma distribuição Spark (os jars
     SPARK_RUST_PLUGIN_PORT=15053 build/install/jvm-bridge/bin/jvm-bridge
 
 O motor Rust se conecta em `SPARK_RUST_PLUGIN_ADDR`
-(padrão `http://127.0.0.1:15053`) somente quando um UDF Java é registrado.
+(padrão `http://127.0.0.1:15053`) só quando algo precisa da JVM.
+
+Sem os plugins do Gradle em cache (máquina offline), dá para recompilar só
+as classes do bridge contra os jars já instalados e atualizar o jar:
+
+    javac --release 17 -d /tmp/bridge -cp "build/install/jvm-bridge/lib/*" \
+        src/main/java/org/spark/rust/bridge/*.java src/main/java/org/spark/rust/bridge/samples/*.java
+    cp -r src/main/resources/META-INF /tmp/bridge/
+    (cd /tmp/bridge && jar uf "$OLDPWD/build/install/jvm-bridge/lib/jvm-bridge-0.1.0.jar" org META-INF)

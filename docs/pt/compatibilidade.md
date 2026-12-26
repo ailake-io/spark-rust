@@ -101,11 +101,12 @@ no máximo 100.000 campos.
   partição própria e `sortBy` distribuído por faixas. O adaptador Python e o
   motor RDD nativo Rust se sobrepõem, mas não são certificados em toda a
   superfície: o catálogo RDD marca 102 de 106 entradas como subconjunto local
-  testado e quatro escritas Hadoop genéricas como ausentes. O motor Rust já
-  inclui `mapPartitionsWithIndex`, `zipWithIndex`, `saveAsTextFile` e caminhos
-  locais específicos para SequenceFile/Pickle. As escritas genéricas
-  `saveAsHadoopDataset`, `saveAsHadoopFile`, `saveAsNewAPIHadoopDataset` e
-  `saveAsNewAPIHadoopFile` ficam para o plugin JVM. `zipWithIndex` do adaptador
+  testado. O motor Rust já inclui `mapPartitionsWithIndex`, `zipWithIndex`,
+  `saveAsTextFile` e caminhos locais específicos para SequenceFile/Pickle. Os
+  formatos Hadoop do adaptador Python (`saveAsHadoopFile`,
+  `saveAsNewAPIHadoopFile`, `saveAsSequenceFile`, `saveAs*HadoopDataset`,
+  `hadoopFile`, `newAPIHadoopFile`, `sequenceFile`, `*HadoopRDD`) rodam no
+  [bridge JVM](jvm-legado.md) com as classes Hadoop do Spark. `zipWithIndex` do adaptador
   Python consulta contagens no driver; isso é separado da implementação Rust.
   Os resultados chegam ao cliente como dados simples (tipos nativos, `Row`,
   `Decimal`, datas), nunca por pickle, então um servidor malicioso não executa

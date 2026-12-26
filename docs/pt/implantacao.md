@@ -224,9 +224,13 @@ local, NFSv4).
 | `SPARK_RUST_ALLOWED_BUCKETS` | todos | lista de buckets permitidos para caminhos diretos |
 | `SPARK_RUST_WAREHOUSE_DIR` | connect | local do `saveAsTable` |
 | `SPARK_RUST_ARTIFACT_DIR` | connect, worker | JARs enviados (compartilhado por todos os nós num cluster) |
-| `SPARK_RUST_PLUGIN_HOME` | connect, worker | bridge JVM instalado; habilita UDFs Java/Scala |
-| `SPARK_RUST_PLUGIN_CLASSPATH` | connect, worker | JARs extras para o bridge JVM |
+| `SPARK_RUST_PLUGIN_HOME` | connect, worker | bridge JVM instalado (iniciado no primeiro uso); habilita UDFs Java/Scala, `CREATE FUNCTION ... AS 'classe'`, JDBC, `reflect`, decodificação exata de JPEG, formatos Hadoop do RDD e callbacks de streaming Scala |
+| `SPARK_RUST_PLUGIN_CLASSPATH` | connect, worker | JARs extras para o bridge JVM (drivers JDBC, UDFs) |
 | `SPARK_RUST_PLUGIN_TIMEOUT_SECONDS` | connect, worker | timeout das chamadas JVM (padrão 300) |
+| `SPARK_RUST_PLUGIN_ADDR` | connect, worker | endereço de um bridge já rodando (padrão `http://127.0.0.1:15053`) |
+| `SPARK_RUST_PLUGIN_TOKEN` | connect, worker, bridge | segredo do bridge; gerado por processo quando o motor inicia o bridge, obrigatório nos dois lados ao rodá-lo à mão |
+| `SPARK_RUST_PLUGIN_BIND` | bridge | endereço de escuta do bridge (padrão `127.0.0.1`) |
+| `SPARK_HOME` | connect | distribuição Spark 4.3 cujo `jars/connect-repl` traz o cliente Connect JVM usado pelos callbacks Scala |
 | `SPARK_RUST_DUCKDB` | connect | executável `duckdb` do plugin DuckDB/DuckLake |
 | `SPARK_RUST_DUCKDB_QUERY` | connect | `1` habilita `format("duckdb")` com SQL do cliente |
 | `SPARK_RUST_PYTHON_EXECUTABLE` | connect, worker | Python usado nas UDFs Python |

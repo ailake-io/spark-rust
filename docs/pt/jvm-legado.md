@@ -24,10 +24,17 @@ nós, pois esses payloads são assinados.
 | Caso | Como |
 |---|---|
 | Classe UDF num JAR (`UDF1`..`UDF22`) pelo PySpark | `spark.addArtifacts("udfs.jar")` + `spark.udf.registerJavaFunction("mask", "com.acme.Mask", StringType())` |
+| UDAF por SQL | `CREATE [TEMPORARY] FUNCTION f AS 'com.acme.MinhaUDAF' USING JAR '/opt/u.jar'` (ou `ADD JAR` antes); como o catálogo em memória do Spark, só `UserDefinedAggregateFunction`; outra classe dá `NO_HANDLER_FOR_UDAF` |
+| JDBC | `spark.read.jdbc(...)`, `df.write.jdbc(...)`, `format("jdbc")`, `CREATE TEMPORARY VIEW v USING jdbc OPTIONS (...)`, `CREATE TABLE t USING jdbc OPTIONS (...)`; o driver vai em `ADD JAR`, `addArtifacts` ou `SPARK_RUST_PLUGIN_CLASSPATH`. Roda o código JDBC do próprio Spark (dialetos, aspas, tipos, partições) |
+| `reflect` / `java_method` / `try_reflect` | qualquer método estático público, como no Spark; sem bridge só `UUID.randomUUID`/`fromString` e `URLDecoder.decode` |
+| Fonte `image` | PNG é decodificado no motor; com o bridge, JPEG (inclusive CMYK/YCCK) e formatos só do ImageIO usam o `ImageSchema.decode` do Spark, byte a byte |
+| Formatos Hadoop do RDD | com `spark_rust_rdd`: `saveAsHadoopFile`, `saveAsNewAPIHadoopFile`, `saveAsSequenceFile`, `saveAs*HadoopDataset`, `hadoopFile`, `newAPIHadoopFile`, `sequenceFile`, `*HadoopRDD`, com as classes Hadoop que o Spark traz |
+| `foreachBatch` / `foreach(ForeachWriter)` de cliente Scala/Java | rodam no bridge com o cliente Connect JVM de `SPARK_HOME/jars/connect-repl` (o servidor precisa de `SPARK_HOME`); o lote chega como DataFrame de uma sessão Connect com o motor |
+| `StreamingQueryListener` (Python ou Scala) | roda no cliente, como no Spark 4; não usa o bridge |
 | App Java/Scala existente | mesmo código, no cliente JVM do Spark Connect (abaixo) |
 | Lambdas Java/Scala definidas na app | `spark.addArtifact("minha-app.jar")` e depois `spark.udf().register(...)` |
 | JARs conhecidos de antemão | `SPARK_RUST_PLUGIN_CLASSPATH=/opt/jars/a.jar:/opt/jars/b.jar` |
-| Código com `SparkContext` / RDD | **não suportado**, no Spark Connect assim como no Apache Spark: porte para DataFrames |
+| Código com `SparkContext` / RDD | o Spark Connect não tem RDD; o módulo `python/spark_rust_rdd.py` oferece a API RDD comum sobre DataFrames (`spark_rust_rdd.install()`) |
 
 ## Aplicações Java/Scala
 
@@ -47,6 +54,15 @@ Arrow, como no Apache Spark).
 
 Testado: SQL, `groupBy`/`agg`, joins, UDFs lambda e UDFs de JAR, localmente e
 num cluster Docker com dois workers.
+
+## Segurança
+
+O bridge executa código do usuário, então:
+
+- escuta só em `127.0.0.1` (mude com `SPARK_RUST_PLUGIN_BIND`) e sai junto com o motor que o iniciou;
+- o token `SPARK_RUST_PLUGIN_TOKEN` nunca trafega: o bridge prova que o tem (HMAC sobre um nonce do motor) antes de receber dados, e cada chamada leva um HMAC de uso único sobre a operação e o conteúdo. O motor gera um token por processo para o bridge que inicia; ao rodar o bridge à mão, defina o mesmo token nos dois;
+- sessões restritas nunca chamam `reflect`, JDBC, formatos Hadoop nem callbacks Scala;
+- classes enviadas por `addArtifact` (as do REPL Scala) ficam por sessão e só os callbacks daquela sessão as carregam.
 
 ## JARs enviados
 

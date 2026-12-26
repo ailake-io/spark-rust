@@ -23,11 +23,18 @@ on every node, since those payloads are signed.
 
 | Case | How |
 |---|---|
-| UDF class in a JAR (`UDF1`..`UDF22`) from PySpark | `spark.addArtifacts("udfs.jar")` + `spark.udf.registerJavaFunction("mask", "com.acme.Mask", StringType())` |
-| Existing Java/Scala app | unchanged code on the Spark Connect JVM client (below) |
+| A UDF class in a JAR (`UDF1`..`UDF22`) from PySpark | `spark.addArtifacts("udfs.jar")` + `spark.udf.registerJavaFunction("mask", "com.acme.Mask", StringType())` |
+| UDAF from SQL | `CREATE [TEMPORARY] FUNCTION f AS 'com.acme.MyUdaf' USING JAR '/opt/u.jar'` (or `ADD JAR` first); like Spark's in-memory catalog, only `UserDefinedAggregateFunction`; other classes give `NO_HANDLER_FOR_UDAF` |
+| JDBC | `spark.read.jdbc(...)`, `df.write.jdbc(...)`, `format("jdbc")`, `CREATE TEMPORARY VIEW v USING jdbc OPTIONS (...)`, `CREATE TABLE t USING jdbc OPTIONS (...)`; the driver comes from `ADD JAR`, `addArtifacts` or `SPARK_RUST_PLUGIN_CLASSPATH`. Runs Spark's own JDBC code (dialects, quoting, types, partitions) |
+| `reflect` / `java_method` / `try_reflect` | any public static method, as in Spark; without a bridge only `UUID.randomUUID`/`fromString` and `URLDecoder.decode` |
+| `image` source | PNG decodes in the engine; with the bridge, JPEG (CMYK/YCCK included) and ImageIO-only formats use Spark's `ImageSchema.decode`, byte for byte |
+| RDD Hadoop formats | with `spark_rust_rdd`: `saveAsHadoopFile`, `saveAsNewAPIHadoopFile`, `saveAsSequenceFile`, `saveAs*HadoopDataset`, `hadoopFile`, `newAPIHadoopFile`, `sequenceFile`, `*HadoopRDD`, with the Hadoop classes Spark ships |
+| `foreachBatch` / `foreach(ForeachWriter)` from Scala/Java clients | run on the bridge with the Connect JVM client from `SPARK_HOME/jars/connect-repl` (the server needs `SPARK_HOME`); the batch arrives as a DataFrame of a Connect session to the engine |
+| `StreamingQueryListener` (Python or Scala) | runs in the client, as in Spark 4; no bridge involved |
+| Existing Java/Scala app | same code, on the Spark Connect JVM client (below) |
 | Java/Scala lambdas defined in the app | `spark.addArtifact("my-app.jar")`, then `spark.udf().register(...)` |
-| JARs known in advance | `SPARK_RUST_PLUGIN_CLASSPATH=/opt/jars/a.jar:/opt/jars/b.jar` |
-| `SparkContext` / RDD code | **not supported**, in Spark Connect as in Apache Spark: port it to DataFrames |
+| JARs known up front | `SPARK_RUST_PLUGIN_CLASSPATH=/opt/jars/a.jar:/opt/jars/b.jar` |
+| `SparkContext` / RDD code | Spark Connect has no RDDs; `python/spark_rust_rdd.py` adds the common RDD API on top of DataFrames (`spark_rust_rdd.install()`) |
 
 ## Java/Scala applications
 
@@ -47,6 +54,15 @@ as with Apache Spark).
 
 Tested: SQL, `groupBy`/`agg`, joins, lambda UDFs and JAR UDFs, locally and on
 a two-worker Docker cluster.
+
+## Security
+
+The bridge runs user code, so:
+
+- it listens on `127.0.0.1` only (change with `SPARK_RUST_PLUGIN_BIND`) and exits with the engine that started it;
+- the `SPARK_RUST_PLUGIN_TOKEN` token never crosses the wire: the bridge proves it holds it (HMAC over an engine nonce) before receiving any data, and every call carries a one-time HMAC over the operation and its payload. The engine generates one token per process for the bridge it starts; when running the bridge by hand, set the same token on both sides;
+- restricted sessions never call `reflect`, JDBC, Hadoop formats or Scala callbacks;
+- classes uploaded with `addArtifact` (the Scala REPL's) are kept per session and only that session's callbacks load them.
 
 ## Uploaded JARs
 

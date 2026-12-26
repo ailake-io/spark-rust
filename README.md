@@ -102,4 +102,4 @@ Detailed per-function notes and the development log are in
 ## Not supported yet
 
 - `SparkContext`/RDD code beyond the common subset in `python/spark_rust_rdd.py`
-  (Hadoop formats, partition numbers).
+  (partition numbers; Hadoop formats need the [JVM bridge](docs/en/legacy-jvm.md)).

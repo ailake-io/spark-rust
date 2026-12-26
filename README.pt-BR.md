@@ -103,4 +103,4 @@ Notas detalhadas por função e o registro de desenvolvimento ficam em
 ## Ainda não suportado
 
 - Código `SparkContext`/RDD além do subconjunto comum de `python/spark_rust_rdd.py`
-  (formatos Hadoop, números de partição).
+  (números de partição; formatos Hadoop exigem o [bridge JVM](docs/pt/jvm-legado.md)).

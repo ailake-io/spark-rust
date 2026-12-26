@@ -99,12 +99,13 @@ may expand to at most 100,000 fields.
   custom `AccumulatorParam`), `partitionBy` with custom partition functions
   and a distributed range `sortBy`. The Python adapter and native Rust RDD
   engine overlap but are not certified across the full surface: the RDD
-  catalog marks 102 of 106 entries as tested local subsets and four generic
-  Hadoop writes as missing. The Rust engine includes `mapPartitionsWithIndex`,
-  `zipWithIndex`, `saveAsTextFile`, and specific local SequenceFile/Pickle
-  paths. Generic `saveAsHadoopDataset`, `saveAsHadoopFile`,
-  `saveAsNewAPIHadoopDataset` and `saveAsNewAPIHadoopFile` are deferred to the
-  JVM plugin. Python adapter `zipWithIndex` queries counts on the driver; that
+  catalog marks 102 of 106 entries as tested local subsets. The Rust engine
+  includes `mapPartitionsWithIndex`, `zipWithIndex`, `saveAsTextFile`, and
+  specific local SequenceFile/Pickle paths. The Python adapter's Hadoop formats
+  (`saveAsHadoopFile`, `saveAsNewAPIHadoopFile`, `saveAsSequenceFile`,
+  `saveAs*HadoopDataset`, `hadoopFile`, `newAPIHadoopFile`, `sequenceFile`,
+  `*HadoopRDD`) run on the [JVM bridge](legacy-jvm.md) with Spark's Hadoop
+  classes. Python adapter `zipWithIndex` queries counts on the driver; that
   is separate from the Rust RDD implementation. Results reach
   the client as plain data (built-in types, `Row`, `Decimal`, dates), never
   pickled, so a malicious server cannot run code in the client; other

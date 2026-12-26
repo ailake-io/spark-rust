@@ -1,5 +1,7 @@
 # Pendências para paridade com Spark 4.3.0 — revisão de 2026-12-18
 
+> Relatório histórico. O estado atual da paridade está em [auditoria-paridade-2026-12-25.md](auditoria-paridade-2026-12-25.md).
+
 Referência de código: commit `647bda8`, acrescido das entregas53 (relações locais em cache) e54 (take/first/isEmpty e eventos de accumulator) e55 (toDF/actions DataFrame) do COORDINATION. Revisão de código, seis CSVs, auditorias e logs. Não houve nova execução de todos os overloads, APIs, formatos ou cenários distribuídos nesta revisão. Os critérios abaixo distinguem funcionalidade ausente, implementação parcial e falta de evidência. Não existe base para afirmar paridade total nem calcular um percentual único confiável.
 
 A arquitetura autorizada permanece: motor Rust sem JVM; Hadoop, Scala e integrações dependentes da JVM somente pelo plugin existente. Paridade de comportamento não exige o mesmo algoritmo interno, mas ausência de APIs, diferenças observáveis e limites de escala continuam relevantes. Saída textual Catalyst/codegen/planos JVM exige uma decisão explícita de contrato: o explain nativo atual é DataFusion.
@@ -40,8 +42,8 @@ Prioridades propostas para fechar comportamento e recuperação antes de ampliar
 | P2 | LocalRelation schema | Overlay de metadata JSON não implementa override completo de nomes/tipos, casts, DDL e metadata aninhado no caminho com Arrow físico. Correção cached/chunked reutiliza esse contrato parcial. Cache novo é de sessão em memória; spill/eviction e escala maior não certificados. | Schemas divergentes do IPC, nomes/DDL/casts/nested/empty/UDT e volumes maiores, com cliente classic/Connect. |
 | P2 | Avro | UDF from_avro aceita mode,avroSchema,datetimeRebaseMode; rejeita outras opções. Faltam stable union IDs, recursiveFieldMaxDepth e positionalFieldMatching. | Schema e valores para cada opção/union/recursão; separar UDF e reader/writer de arquivos. |
 | P2 | Protobuf | Any funciona com descriptor fornecido; não há resolução por registry externo. to_protobuf descarta opções após parse; precisa probe por opção antes de chamar toda opção ignorada de erro. | Corpus por opção/descriptor/Any/recursão/erro; implementar resolver nativo quando aplicável, ou plugin JVM para classpath. |
-| P3 | JPEG YCCK | Testes aprovam tolerância; fixture tem diferenças de pixels. Igualdade exata universal não foi atingida. | Decoder/IDCT/conversão compatíveis e corpus com comparação pixel a pixel, sem tolerância quando o contrato exigir igualdade. |
-| Plugin JVM | Hadoop/Scala | Quatro saveAsHadoop* não têm runtime OutputFormat/Writable/Hadoop FS. Listeners/callbacks Scala não são hospedados pelo motor. | Implementar e validar somente pelo plugin existente; declarar o subset do plugin. Não introduzir JVM no motor Rust. |
+| P3 | JPEG YCCK | Testes aprovam tolerância; fixture tem diferenças de pixels. Igualdade exata universal não foi atingida. **Atualização 2026-12-26:** com o bridge JVM a fonte `image` usa o `ImageSchema.decode` do Spark (byte a byte); sem bridge continua aproximado. | Decoder/IDCT/conversão compatíveis e corpus com comparação pixel a pixel, sem tolerância quando o contrato exigir igualdade. |
+| Plugin JVM | Hadoop/Scala | Quatro saveAsHadoop* não têm runtime OutputFormat/Writable/Hadoop FS. Listeners/callbacks Scala não são hospedados pelo motor. **Atualização 2026-12-26:** resolvido; formatos Hadoop e `foreachBatch`/`foreach` Scala rodam no bridge, listeners rodam no cliente (ver `auditoria-paridade-2026-12-25.md`). | Implementar e validar somente pelo plugin existente; declarar o subset do plugin. Não introduzir JVM no motor Rust. |
 
 ## Lacunas de teste e confiabilidade da matriz
 

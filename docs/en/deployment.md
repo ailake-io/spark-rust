@@ -221,9 +221,13 @@ The lock needs a filesystem with working `flock` (local disks, NFSv4).
 | `SPARK_RUST_ALLOWED_BUCKETS` | all | allow-list for direct object storage paths |
 | `SPARK_RUST_WAREHOUSE_DIR` | connect | `saveAsTable` location |
 | `SPARK_RUST_ARTIFACT_DIR` | connect, worker | uploaded JARs (shared by all nodes on a cluster) |
-| `SPARK_RUST_PLUGIN_HOME` | connect, worker | installed JVM bridge; enables Java/Scala UDFs |
-| `SPARK_RUST_PLUGIN_CLASSPATH` | connect, worker | extra JARs for the JVM bridge |
+| `SPARK_RUST_PLUGIN_HOME` | connect, worker | installed JVM bridge (started on first use); enables Java/Scala UDFs, `CREATE FUNCTION ... AS 'class'`, JDBC, `reflect`, exact JPEG decoding, RDD Hadoop formats and Scala streaming callbacks |
+| `SPARK_RUST_PLUGIN_CLASSPATH` | connect, worker | extra JARs for the JVM bridge (JDBC drivers, UDFs) |
 | `SPARK_RUST_PLUGIN_TIMEOUT_SECONDS` | connect, worker | JVM call timeout (default 300) |
+| `SPARK_RUST_PLUGIN_ADDR` | connect, worker | address of a running bridge (default `http://127.0.0.1:15053`) |
+| `SPARK_RUST_PLUGIN_TOKEN` | connect, worker, bridge | bridge secret; generated per process when the engine starts the bridge, required on both sides when running it by hand |
+| `SPARK_RUST_PLUGIN_BIND` | bridge | bridge listen address (default `127.0.0.1`) |
+| `SPARK_HOME` | connect | Spark 4.3 distribution whose `jars/connect-repl` holds the Connect JVM client used by Scala callbacks |
 | `SPARK_RUST_DUCKDB` | connect | `duckdb` executable for the DuckDB/DuckLake plugin |
 | `SPARK_RUST_DUCKDB_QUERY` | connect | `1` enables `format("duckdb")` with client SQL |
 | `SPARK_RUST_PYTHON_EXECUTABLE` | connect, worker | Python used for Python UDFs |
