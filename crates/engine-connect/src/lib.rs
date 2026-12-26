@@ -23,6 +23,7 @@ mod sql_commands;
 mod sql_functions;
 mod sql_script;
 mod table_stats;
+mod temp_view_using;
 mod ml_command;
 mod local_relation_cache;
 mod python_cogroup_map;
@@ -385,6 +386,32 @@ pub(crate) const UNCLASSIFIED_ANALYSIS_ERROR: &str = "[_UNCLASSIFIED_ANALYSIS] "
 /// Prefix naming the JVM exception classes Spark throws for a message:
 /// `[_JVM_EXCEPTION:java.lang.IllegalArgumentException] requirement failed`.
 pub(crate) const JVM_EXCEPTION_PREFIX: &str = "[_JVM_EXCEPTION:";
+
+/// Short names of the data sources Spark or this engine knows; any other
+/// short name is Spark's DATA_SOURCE_NOT_FOUND (class names are left to
+/// the reader).
+fn data_source_not_found(format: &str) -> Option<ConnectError> {
+    const KNOWN: &[&str] = &[
+        "parquet", "csv", "json", "text", "orc", "avro", "xml", "binaryfile", "image", "libsvm", "jdbc",
+        "noop", "console", "memory", "kafka", "socket", "rate", "rate-micro-batch", "delta", "iceberg",
+        "ailake", "arrow", "arrow_ipc", "ducklake", "duckdb", "hive", "foreach", "foreachbatch",
+    ];
+    if format.contains('.') || KNOWN.iter().any(|k| format.eq_ignore_ascii_case(k)) {
+        return None;
+    }
+    Some(ConnectError::UnsupportedPlan(format!(
+        "{JVM_EXCEPTION_PREFIX}org.apache.spark.SparkClassNotFoundException,java.lang.ClassNotFoundException,java.lang.ReflectiveOperationException,java.lang.Exception,java.lang.Throwable] [DATA_SOURCE_NOT_FOUND] Failed to find the data source: {format}. Make sure the provider name is correct and the package is properly registered and compatible with your Spark version. SQLSTATE: 42K02"
+    )))
+}
+
+/// A bridge JDBC failure: the exception Spark throws when the bridge
+/// relays one (`[_JVM_EXCEPTION:...] message`), else the bridge's error.
+fn jdbc_error(error: String, action: &str) -> ConnectError {
+    match error.find(JVM_EXCEPTION_PREFIX) {
+        Some(at) => ConnectError::UnsupportedPlan(error[at..].to_owned()),
+        None => ConnectError::UnsupportedPlan(format!("JVM bridge JDBC {action} failed: {error}")),
+    }
+}
 
 /// Erros de adaptação entre a sessão Rust e o protocolo Connect.
 #[derive(Debug)]
@@ -4435,6 +4462,13 @@ impl ConnectSession {
         let query = file_tables.as_deref().unwrap_or(query);
         let binary_tables = self.binary_file_tables(query).await?;
         let query = binary_tables.as_deref().unwrap_or(query);
+        if let Some(view) = temp_view_using::parse(query) {
+            self.create_temp_view_using(view).await?;
+            return Ok(self.sql.read_batches(
+                Arc::new(datafusion::arrow::datatypes::Schema::empty()),
+                vec![Vec::new()],
+            )?);
+        }
         if let Some(view) = parse_temp_view_sql(query) {
             if view.if_not_exists
                 && self.sql.table(&view.name.to_lowercase()).await.is_ok()
@@ -9920,31 +9954,14 @@ impl ConnectSession {
 
     async fn execute_jdbc_write(&self, write: &proto::WriteOperation) -> Result<(), ConnectError> {
         use proto::write_operation::SaveMode;
-        let options_ci: std::collections::HashMap<String, String> = option_map(&write.options)
-            .iter()
-            .map(|(key, value)| (key.to_ascii_lowercase(), value.clone()))
-            .collect();
-        let get = |key: &str| options_ci.get(key).cloned();
-        let url = get("url").ok_or_else(|| {
-            ConnectError::UnsupportedPlan("JDBC writer requires the url option".into())
-        })?;
-        let dbtable = get("dbtable").ok_or_else(|| {
-            ConnectError::UnsupportedPlan("JDBC writer requires the dbtable option".into())
-        })?;
         let mode = match SaveMode::try_from(write.mode).unwrap_or(SaveMode::ErrorIfExists) {
             SaveMode::Overwrite => "overwrite",
             SaveMode::Append => "append",
             SaveMode::Ignore => "ignore",
             _ => "errorifexists",
         };
-        let config = serde_json::json!({
-            "url": url,
-            "dbtable": dbtable,
-            "user": get("user"),
-            "password": get("password"),
-            "driver": get("driver"),
-            "mode": mode,
-        });
+        let mut config = self.jdbc_config(option_map(&write.options));
+        config["mode"] = serde_json::json!(mode);
         let endpoint = jvm_plugin::bridge_endpoint();
         jvm_plugin::check_bridge(&endpoint).await.map_err(|error| {
             ConnectError::UnsupportedPlan(format!("JVM bridge unavailable at {endpoint}: {error}"))
@@ -9953,8 +9970,22 @@ impl ConnectSession {
             ConnectError::UnsupportedPlan("JDBC write has no input relation".into())
         })?;
         let query = self.plan_relation(input).await?;
-        let batches = query.collect().await.map_err(ConnectError::Sql)?;
-        let schema = query.arrow_schema();
+        let batches = query
+            .collect()
+            .await
+            .map_err(ConnectError::Sql)?
+            .iter()
+            .map(jvm_plugin::plain_string_types)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(ConnectError::Sql)?;
+        let schema = match batches.first() {
+            Some(batch) => batch.schema(),
+            None => jvm_plugin::plain_string_types(&datafusion::arrow::record_batch::RecordBatch::new_empty(
+                query.arrow_schema(),
+            ))
+            .map_err(ConnectError::Sql)?
+            .schema(),
+        };
         let mut ipc = Vec::new();
         {
             use datafusion::arrow::ipc::writer::StreamWriter;
@@ -9976,10 +10007,21 @@ impl ConnectSession {
             serde_json::to_vec(&config).unwrap_or_default(),
         )
         .await
-        .map_err(|error| {
-            ConnectError::UnsupportedPlan(format!("JVM bridge JDBC write failed: {error}"))
-        })?;
+        .map_err(|error| jdbc_error(error, "write"))?;
         Ok(())
+    }
+
+    /// The bridge's JDBC config: the data source options as given, the
+    /// session time zone and case sensitivity.
+    fn jdbc_config(&self, options: std::collections::HashMap<String, String>) -> serde_json::Value {
+        serde_json::json!({
+            "options": options,
+            "timeZone": self.sql.session_time_zone().unwrap_or_else(|| "UTC".into()),
+            "caseSensitive": self
+                .sql
+                .get_spark_config("spark.sql.caseSensitive")
+                .is_some_and(|v| v.eq_ignore_ascii_case("true")),
+        })
     }
 
     async fn execute_write_operation(
@@ -10031,6 +10073,9 @@ impl ConnectSession {
             return Err(ConnectError::UnsupportedPlan(format!(
                 "{JVM_EXCEPTION_PREFIX}org.apache.spark.SparkUnsupportedOperationException,java.lang.UnsupportedOperationException] [UNSUPPORTED_FEATURE.WRITE_FOR_BINARY_SOURCE] The feature is not supported: Write for the binary file data source. SQLSTATE: 0A000"
             )));
+        }
+        if let Some(error) = data_source_not_found(write.source.as_deref().unwrap_or("parquet")) {
+            return Err(error);
         }
         if !["parquet", "csv", "json", "text", "orc", "delta", "iceberg", "xml"]
             .iter()
@@ -11083,26 +11128,8 @@ impl ConnectSession {
         &self,
         source: &proto::read::DataSource,
     ) -> Result<NativeQuery, ConnectError> {
-        let options_ci: std::collections::HashMap<String, String> = source
-            .options
-            .iter()
-            .map(|(key, value)| (key.to_ascii_lowercase(), value.clone()))
-            .collect();
-        let get = |key: &str| options_ci.get(key).cloned();
-        let url = get("url").ok_or_else(|| {
-            ConnectError::UnsupportedPlan("JDBC data source requires the url option".into())
-        })?;
-        let dbtable = get("dbtable").ok_or_else(|| {
-            ConnectError::UnsupportedPlan("JDBC data source requires the dbtable option".into())
-        })?;
-        let config = serde_json::json!({
-            "url": url,
-            "dbtable": dbtable,
-            "user": get("user"),
-            "password": get("password"),
-            "driver": get("driver"),
-            "predicates": source.predicates.clone(),
-        });
+        let mut config = self.jdbc_config(source.options.clone().into_iter().collect());
+        config["predicates"] = serde_json::json!(source.predicates);
         let endpoint = jvm_plugin::bridge_endpoint();
         jvm_plugin::check_bridge(&endpoint).await.map_err(|error| {
             ConnectError::UnsupportedPlan(format!("JVM bridge unavailable at {endpoint}: {error}"))
@@ -11124,9 +11151,7 @@ impl ConnectSession {
             serde_json::to_vec(&config).unwrap_or_default(),
         )
         .await
-        .map_err(|error| {
-            ConnectError::UnsupportedPlan(format!("JVM bridge JDBC read failed: {error}"))
-        })?;
+        .map_err(|error| jdbc_error(error, "read"))?;
         let reader = datafusion::arrow::ipc::reader::StreamReader::try_new(
             std::io::Cursor::new(output_ipc),
             None,
@@ -12747,6 +12772,9 @@ impl ConnectSession {
                                 .sql
                                 .read_batches(schema, vec![Vec::new()])
                                 .map_err(ConnectError::Sql);
+                        }
+                        if let Some(error) = data_source_not_found(source.format.as_deref().unwrap_or("parquet")) {
+                            return Err(error);
                         }
                         let mut paths = source.paths.iter();
                         let first = paths.next().ok_or_else(|| {

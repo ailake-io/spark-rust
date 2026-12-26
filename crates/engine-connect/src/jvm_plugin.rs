@@ -326,7 +326,7 @@ impl ScalarUDFImpl for JvmScalarUdfFunction {
     }
 }
 
-fn plain_string_types(batch: &RecordBatch) -> Result<RecordBatch> {
+pub(crate) fn plain_string_types(batch: &RecordBatch) -> Result<RecordBatch> {
     let plain = |t: &DataType| match t {
         DataType::Utf8View | DataType::LargeUtf8 => Some(DataType::Utf8),
         DataType::BinaryView | DataType::LargeBinary => Some(DataType::Binary),

@@ -4,57 +4,67 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
-import java.math.BigDecimal;
+import java.lang.reflect.InvocationTargetException;
 import java.nio.channels.Channels;
-import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
-import java.sql.DatabaseMetaData;
-import java.sql.Date;
-import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
-import java.sql.ResultSetMetaData;
-import java.sql.SQLException;
-import java.sql.Timestamp;
-import java.sql.Types;
 import java.util.ArrayList;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Properties;
+import java.util.Map;
 import org.apache.arrow.memory.BufferAllocator;
-import org.apache.arrow.memory.RootAllocator;
-import org.apache.arrow.vector.BitVector;
-import org.apache.arrow.vector.DateDayVector;
-import org.apache.arrow.vector.DecimalVector;
 import org.apache.arrow.vector.FieldVector;
-import org.apache.arrow.vector.Float4Vector;
-import org.apache.arrow.vector.Float8Vector;
-import org.apache.arrow.vector.IntVector;
-import org.apache.arrow.vector.SmallIntVector;
-import org.apache.arrow.vector.TimeStampVector;
-import org.apache.arrow.vector.TinyIntVector;
-import org.apache.arrow.vector.VarBinaryVector;
-import org.apache.arrow.vector.VarCharVector;
 import org.apache.arrow.vector.VectorSchemaRoot;
 import org.apache.arrow.vector.ipc.ArrowReader;
 import org.apache.arrow.vector.ipc.ArrowStreamReader;
 import org.apache.arrow.vector.ipc.ArrowStreamWriter;
-import org.apache.arrow.vector.types.FloatingPointPrecision;
-import org.apache.arrow.vector.types.TimeUnit;
-import org.apache.arrow.vector.types.pojo.ArrowType;
-import org.apache.arrow.vector.types.pojo.Field;
-import org.apache.arrow.vector.types.pojo.FieldType;
-import org.apache.arrow.vector.types.pojo.Schema;
+import org.apache.spark.Partition;
+import org.apache.spark.sql.Row;
+import org.apache.spark.sql.catalyst.CatalystTypeConverters;
+import org.apache.spark.sql.catalyst.InternalRow;
+import org.apache.spark.sql.connector.expressions.filter.Predicate;
+import org.apache.spark.sql.errors.QueryCompilationErrors;
+import org.apache.spark.sql.execution.arrow.ArrowWriter;
+import org.apache.spark.sql.execution.datasources.jdbc.JDBCOptions;
+import org.apache.spark.sql.execution.datasources.jdbc.JDBCPartition;
+import org.apache.spark.sql.execution.datasources.jdbc.JDBCRelation$;
+import org.apache.spark.sql.execution.datasources.jdbc.JdbcOptionsInWrite;
+import org.apache.spark.sql.execution.datasources.jdbc.JdbcUtils;
+import org.apache.spark.sql.jdbc.JdbcDialect;
+import org.apache.spark.sql.jdbc.JdbcDialects;
+import org.apache.spark.sql.types.StructField;
+import org.apache.spark.sql.types.StructType;
+import org.apache.spark.sql.util.ArrowUtils;
+import org.apache.spark.sql.vectorized.ArrowColumnVector;
+import org.apache.spark.sql.vectorized.ColumnVector;
+import org.apache.spark.sql.vectorized.ColumnarBatch;
+import scala.Function1;
+import scala.Function2;
+import scala.Option;
+import scala.jdk.javaapi.CollectionConverters;
 
 /**
- * JDBC read/write provider for Spark Connect `jdbc` data sources.
- * Operations: {@code jdbc_read:} (aux = JSON config, Arrow IPC ignored,
- * returns the query result as one Arrow batch) and {@code jdbc_write:}
- * (aux = JSON config with mode, Arrow IPC = rows to insert).
- * Config keys: url, dbtable, user, password, driver, predicates (read),
- * mode (write: overwrite|append|errorifexists|ignore).
+ * Spark's own JDBC data source, run outside a Spark session: options,
+ * dialects, schema resolution, partitioning, CREATE TABLE and INSERT come
+ * from Spark 4.3's {@code JDBCOptions}, {@code JdbcUtils},
+ * {@code JDBCRelation} and {@code JdbcDialects}, so quoting, type mapping
+ * and errors are Spark's.
+ *
+ * <p>Operations: {@code jdbc_read:} (aux = JSON config, returns the rows as
+ * Arrow IPC) and {@code jdbc_write:} (aux = JSON config with the save
+ * mode, Arrow IPC = rows to write). Config: {@code options} (the data
+ * source options), {@code mode}, {@code predicates}, {@code timeZone},
+ * {@code caseSensitive}.
+ *
+ * <p>Errors come back as {@code [_JVM_EXCEPTION:class,superclass...] message},
+ * the exception Spark would throw.
  */
 public final class JdbcBridgeProvider implements OperationProvider {
     private static final ObjectMapper MAPPER = new ObjectMapper();
+    /** Rows per Arrow batch read back. */
+    private static final int BATCH_ROWS = 4096;
 
     @Override
     public String operation() {
@@ -63,363 +73,254 @@ public final class JdbcBridgeProvider implements OperationProvider {
 
     @Override
     public byte[] invoke(String operation, byte[] arrowIpc) throws Exception {
-        throw new IllegalArgumentException(
-                "jdbc operations require config in aux_payload");
+        throw new IllegalArgumentException("jdbc operations require config in aux_payload");
     }
 
     @Override
     public byte[] invoke(String operation, byte[] arrowIpc, byte[] auxPayload) throws Exception {
         JsonNode config = MAPPER.readTree(auxPayload);
-        ClassLoader loader = JavaScalarUdfProvider.userClassLoader();
-        String driver = text(config, "driver", null);
-        if (driver != null && !driver.isBlank()) {
-            Class.forName(driver, true, loader);
-        }
-        Properties props = new Properties();
-        String user = text(config, "user", null);
-        String password = text(config, "password", null);
-        if (user != null) {
-            props.setProperty("user", user);
-        }
-        if (password != null) {
-            props.setProperty("password", password);
-        }
-        String url = text(config, "url", null);
-        if (url == null || url.isBlank()) {
-            throw new IllegalArgumentException("jdbc config requires url");
-        }
-        String dbtable = text(config, "dbtable", null);
-        if (dbtable == null || dbtable.isBlank()) {
-            throw new IllegalArgumentException("jdbc config requires dbtable");
-        }
-        try (Connection conn = DriverManager.getConnection(url, props)) {
+        Thread thread = Thread.currentThread();
+        ClassLoader previous = thread.getContextClassLoader();
+        // Drivers from user jars: Spark's DriverRegistry loads through the context loader.
+        thread.setContextClassLoader(JavaScalarUdfProvider.userClassLoader());
+        // Spark's JDBC code records task metrics: give it an empty task.
+        org.apache.spark.TaskContext$.MODULE$.setTaskContext(org.apache.spark.TaskContext$.MODULE$.empty());
+        try {
             if (operation.startsWith("jdbc_read:")) {
-                return doRead(conn, config, dbtable);
-            } else if (operation.startsWith("jdbc_write:")) {
-                return doWrite(conn, config, dbtable, arrowIpc);
+                return read(config);
+            }
+            if (operation.startsWith("jdbc_write:")) {
+                return write(config, arrowIpc);
             }
             throw new IllegalArgumentException("unsupported jdbc operation: " + operation);
+        } catch (Throwable error) {
+            throw new RuntimeException(sparkError(error));
+        } finally {
+            org.apache.spark.TaskContext$.MODULE$.unset();
+            thread.setContextClassLoader(previous);
         }
     }
 
-    private static String text(JsonNode config, String key, String fallback) {
-        JsonNode node = config.get(key);
-        return node == null || node.isNull() ? fallback : node.asText();
+    /** The exception as the engine relays it: its classes, then its message. */
+    private static String sparkError(Throwable error) {
+        while ((error instanceof InvocationTargetException || error instanceof RuntimeException)
+                && error.getCause() != null
+                && error.getClass() == RuntimeException.class) {
+            error = error.getCause();
+        }
+        StringBuilder classes = new StringBuilder();
+        for (Class<?> c = error.getClass(); c != null && c != Object.class; c = c.getSuperclass()) {
+            if (classes.length() > 0) {
+                classes.append(',');
+            }
+            classes.append(c.getName());
+        }
+        String message = error.getMessage() == null ? error.getClass().getName() : error.getMessage();
+        return "[_JVM_EXCEPTION:" + classes + "] " + message;
     }
 
-    private static byte[] doRead(Connection conn, JsonNode config, String dbtable)
-            throws Exception {
-        String tableRef = dbtable.trim();
-        String sql;
+    private static scala.collection.immutable.Map<String, String> options(JsonNode config) {
+        Map<String, String> options = new LinkedHashMap<>();
+        JsonNode node = config.get("options");
+        if (node != null) {
+            node.fields().forEachRemaining(e -> options.put(e.getKey(), e.getValue().asText()));
+        }
+        return scala.collection.immutable.Map$.MODULE$.from(CollectionConverters.asScala(options));
+    }
+
+    private static Function2<String, String, Object> resolver(boolean caseSensitive) {
+        return caseSensitive
+                ? org.apache.spark.sql.catalyst.analysis.package$.MODULE$.caseSensitiveResolution()
+                : org.apache.spark.sql.catalyst.analysis.package$.MODULE$.caseInsensitiveResolution();
+    }
+
+    /** A task's failure as Spark's driver reports it (one task per partition, stage 0). */
+    private static org.apache.spark.SparkException stageFailure(int task, Throwable cause) {
+        String host;
+        try {
+            host = java.net.InetAddress.getLocalHost().getCanonicalHostName();
+        } catch (Exception e) {
+            host = "localhost";
+        }
+        return new org.apache.spark.SparkException(
+                "Job aborted due to stage failure: Task " + task + " in stage 0.0 failed 1 times, most recent failure: Lost task "
+                        + task + ".0 in stage 0.0 (TID " + task + ") (" + host + " executor driver): " + cause
+                        + "\nDriver stacktrace:",
+                cause);
+    }
+
+    private static Connection connect(JdbcDialect dialect, JDBCOptions options, int partition) {
+        Function1<Object, Connection> factory = dialect.createConnectionFactory(options);
+        return factory.apply(partition);
+    }
+
+    // ---- read: JDBCRelation + JDBCRDD.compute ----
+
+    private static byte[] read(JsonNode config) throws Exception {
+        JDBCOptions options = new JDBCOptions(options(config));
+        boolean caseSensitive = config.path("caseSensitive").asBoolean(false);
+        String timeZone = config.path("timeZone").asText("UTC");
+        StructType schema = JDBCRelation$.MODULE$.getSchema(resolver(caseSensitive), options);
+        List<JDBCPartition> partitions = new ArrayList<>();
         JsonNode predicates = config.get("predicates");
-        List<String> preds = new ArrayList<>();
-        if (predicates != null && predicates.isArray()) {
-            for (JsonNode p : predicates) {
-                preds.add(p.asText());
+        if (predicates != null && predicates.isArray() && predicates.size() > 0) {
+            int index = 0;
+            for (JsonNode predicate : predicates) {
+                partitions.add(new JDBCPartition(predicate.asText(), index++));
             }
-        }
-        String base = tableRef.startsWith("(") ? tableRef : "SELECT * FROM " + tableRef;
-        if (tableRef.startsWith("(")) {
-            sql = base;
         } else {
-            sql = base;
-        }
-        if (!preds.isEmpty()) {
-            if (tableRef.startsWith("(")) {
-                sql = "SELECT * FROM " + tableRef + " WHERE " + String.join(" AND ", preds);
-            } else {
-                sql = sql + " WHERE " + String.join(" AND ", preds);
+            for (Partition p : JDBCRelation$.MODULE$.columnPartition(
+                    schema, resolver(caseSensitive), timeZone, options)) {
+                partitions.add((JDBCPartition) p);
             }
         }
-        try (BufferAllocator allocator = new RootAllocator(Long.MAX_VALUE);
-                java.sql.Statement stmt = conn.createStatement();
-                ResultSet rs = stmt.executeQuery(sql)) {
-            ResultSetMetaData meta = rs.getMetaData();
-            int cols = meta.getColumnCount();
-            List<Field> fields = new ArrayList<>();
-            for (int i = 1; i <= cols; i++) {
-                fields.add(
-                        new Field(
-                                meta.getColumnLabel(i),
-                                FieldType.nullable(arrowTypeForJdbc(meta.getColumnType(i), meta.getPrecision(i), meta.getScale(i))),
-                                null));
-            }
-            Schema schema = new Schema(fields);
-            try (VectorSchemaRoot root = VectorSchemaRoot.create(schema, allocator);
-                    ByteArrayOutputStream buffer = new ByteArrayOutputStream();
-                    ArrowStreamWriter writer =
-                            new ArrowStreamWriter(root, null, Channels.newChannel(buffer))) {
-                int row = 0;
-                while (rs.next()) {
-                    for (int i = 1; i <= cols; i++) {
-                        setVectorValue(
-                                root.getVector(i - 1), row, rs, i, meta.getColumnType(i));
-                    }
-                    row++;
-                }
-                for (FieldVector v : root.getFieldVectors()) {
-                    v.setValueCount(row);
-                }
-                root.setRowCount(row);
-                writer.start();
-                writer.writeBatch();
-                writer.close();
-                return buffer.toByteArray();
-            }
+        JdbcDialect dialect = JdbcDialects.get(options.url());
+        StructField[] fields = schema.fields();
+        String[] columns = new String[fields.length];
+        for (int i = 0; i < fields.length; i++) {
+            columns[i] = dialect.quoteIdentifier(fields[i].name());
         }
-    }
-
-    private static ArrowType arrowTypeForJdbc(int jdbcType, int precision, int scale) {
-        switch (jdbcType) {
-            case Types.BOOLEAN:
-            case Types.BIT:
-                return new ArrowType.Bool();
-            case Types.TINYINT:
-                return new ArrowType.Int(8, true);
-            case Types.SMALLINT:
-                return new ArrowType.Int(16, true);
-            case Types.INTEGER:
-                return new ArrowType.Int(32, true);
-            case Types.BIGINT:
-                return new ArrowType.Int(64, true);
-            case Types.REAL:
-                return new ArrowType.FloatingPoint(FloatingPointPrecision.SINGLE);
-            case Types.FLOAT:
-            case Types.DOUBLE:
-                return new ArrowType.FloatingPoint(FloatingPointPrecision.DOUBLE);
-            case Types.DECIMAL:
-            case Types.NUMERIC:
-                return new ArrowType.Decimal(precision > 0 ? precision : 38, scale, 128);
-            case Types.DATE:
-                return new ArrowType.Date(org.apache.arrow.vector.types.DateUnit.DAY);
-            case Types.TIMESTAMP:
-                return new ArrowType.Timestamp(TimeUnit.MICROSECOND, null);
-            case Types.BINARY:
-            case Types.VARBINARY:
-            case Types.LONGVARBINARY:
-                return new ArrowType.Binary();
-            default:
-                return new ArrowType.Utf8();
-        }
-    }
-
-    private static void setVectorValue(
-            FieldVector vector, int row, ResultSet rs, int col, int jdbcType)
-            throws Exception {
-        Object value = rs.getObject(col);
-        if (value == null) {
-            vector.setNull(row);
-            return;
-        }
-        if (vector instanceof BitVector) {
-            ((BitVector) vector).setSafe(row, rs.getBoolean(col) ? 1 : 0);
-        } else if (vector instanceof TinyIntVector) {
-            ((TinyIntVector) vector).setSafe(row, rs.getByte(col));
-        } else if (vector instanceof SmallIntVector) {
-            ((SmallIntVector) vector).setSafe(row, rs.getShort(col));
-        } else if (vector instanceof IntVector) {
-            ((IntVector) vector).setSafe(row, rs.getInt(col));
-        } else if (vector instanceof org.apache.arrow.vector.BigIntVector) {
-            ((org.apache.arrow.vector.BigIntVector) vector).setSafe(row, rs.getLong(col));
-        } else if (vector instanceof Float4Vector) {
-            ((Float4Vector) vector).setSafe(row, rs.getFloat(col));
-        } else if (vector instanceof Float8Vector) {
-            ((Float8Vector) vector).setSafe(row, rs.getDouble(col));
-        } else if (vector instanceof DecimalVector) {
-            BigDecimal bd = rs.getBigDecimal(col);
-            if (bd == null) {
-                vector.setNull(row);
-            } else {
-                ((DecimalVector) vector).setSafe(row, bd);
-            }
-        } else if (vector instanceof DateDayVector) {
-            Date d = rs.getDate(col);
-            ((DateDayVector) vector).setSafe(
-                    row,
-                    (int) (d.getTime() / 86_400_000L));
-        } else if (vector instanceof TimeStampVector) {
-            Timestamp ts = rs.getTimestamp(col);
-            ((TimeStampVector) vector).setSafe(row, ts.getTime() * 1000L);
-        } else if (vector instanceof VarBinaryVector) {
-            ((VarBinaryVector) vector).setSafe(row, rs.getBytes(col));
-        } else if (vector instanceof VarCharVector) {
-            String s = rs.getString(col);
-            ((VarCharVector) vector).setSafe(
-                    row, s == null ? null : s.getBytes(StandardCharsets.UTF_8));
-        } else {
-            vector.setNull(row);
-        }
-    }
-
-    private static byte[] doWrite(
-            Connection conn, JsonNode config, String dbtable, byte[] arrowIpc) throws Exception {
-        String mode = text(config, "mode", "errorifexists").toLowerCase();
-        boolean exists = tableExists(conn, dbtable);
-        if ("ignore".equals(mode) && exists) {
-            return emptyResult();
-        }
-        if ("errorifexists".equals(mode) && exists) {
-            throw new SQLException("table already exists: " + dbtable);
-        }
-        try (BufferAllocator allocator = new RootAllocator(Long.MAX_VALUE);
-                ByteArrayInputStream input = new ByteArrayInputStream(arrowIpc);
-                ArrowReader reader = new ArrowStreamReader(input, allocator)) {
-            boolean created = exists;
-            if ("overwrite".equals(mode) && exists) {
-                try (java.sql.Statement stmt = conn.createStatement()) {
-                    stmt.execute("DROP TABLE " + dbtable);
-                }
-                created = false;
-            }
-            PreparedStatement ps = null;
-            try {
-                while (reader.loadNextBatch()) {
-                    VectorSchemaRoot root = reader.getVectorSchemaRoot();
-                    Schema schema = root.getSchema();
-                    if (!created) {
-                        StringBuilder ddl = new StringBuilder("CREATE TABLE ");
-                        ddl.append(dbtable).append(" (");
-                        for (int i = 0; i < schema.getFields().size(); i++) {
-                            if (i > 0) {
-                                ddl.append(", ");
-                            }
-                            Field f = schema.getFields().get(i);
-                            ddl.append(f.getName()).append(" ");
-                            ddl.append(jdbcTypeForArrow(f.getType()));
-                        }
-                        ddl.append(")");
-                        try (java.sql.Statement stmt = conn.createStatement()) {
-                            stmt.execute(ddl.toString());
-                        }
-                        created = true;
-                    }
-                    if (ps == null) {
-                        StringBuilder insert = new StringBuilder("INSERT INTO ");
-                        insert.append(dbtable).append(" VALUES (");
-                        for (int i = 0; i < schema.getFields().size(); i++) {
-                            if (i > 0) {
-                                insert.append(", ");
-                            }
-                            insert.append("?");
-                        }
-                        insert.append(")");
-                        ps = conn.prepareStatement(insert.toString());
-                    }
-                    int rows = root.getRowCount();
-                    for (int r = 0; r < rows; r++) {
-                        for (int c = 0; c < schema.getFields().size(); c++) {
-                            bindValue(ps, c + 1, root.getVector(c), r);
-                        }
-                        ps.addBatch();
-                    }
-                    ps.executeBatch();
-                }
-            } finally {
-                if (ps != null) {
-                    ps.close();
-                }
-            }
-            return emptyResult();
-        }
-    }
-
-    private static byte[] emptyResult() throws Exception {
-        try (BufferAllocator allocator = new RootAllocator(Long.MAX_VALUE);
+        Function1<Object, Object> toCatalyst = CatalystTypeConverters.createToCatalystConverter(schema);
+        try (BufferAllocator allocator =
+                        ArrowUtils.rootAllocator().newChildAllocator("jdbc_read", 0, Long.MAX_VALUE);
                 VectorSchemaRoot root =
-                        VectorSchemaRoot.create(new Schema(List.of()), allocator);
+                        VectorSchemaRoot.create(ArrowUtils.toArrowSchema(schema, timeZone, true), allocator);
                 ByteArrayOutputStream buffer = new ByteArrayOutputStream();
-                ArrowStreamWriter writer =
-                        new ArrowStreamWriter(root, null, Channels.newChannel(buffer))) {
-            root.setRowCount(0);
-            writer.start();
-            writer.writeBatch();
-            writer.close();
+                ArrowStreamWriter out = new ArrowStreamWriter(root, null, Channels.newChannel(buffer))) {
+            ArrowWriter writer = ArrowWriter.create(root);
+            out.start();
+            int pending = 0;
+            for (JDBCPartition partition : partitions) {
+                String sql = dialect.getJdbcSQLQueryBuilder(options)
+                        .withColumns(columns)
+                        .withPredicates(new Predicate[0], partition)
+                        .build();
+                try (Connection conn = connect(dialect, options, partition.idx())) {
+                  try {
+                    Option<String> init = options.sessionInitStatement();
+                    if (init.isDefined()) {
+                        try (PreparedStatement statement = conn.prepareStatement(init.get())) {
+                            statement.execute();
+                        }
+                    }
+                    try (PreparedStatement statement = conn.prepareStatement(
+                            sql, ResultSet.TYPE_FORWARD_ONLY, ResultSet.CONCUR_READ_ONLY)) {
+                        statement.setFetchSize(options.fetchSize());
+                        statement.setQueryTimeout(options.queryTimeout());
+                        try (ResultSet rs = statement.executeQuery()) {
+                            scala.collection.Iterator<Row> rows = JdbcUtils.resultSetToRows(rs, schema, dialect);
+                            while (rows.hasNext()) {
+                                writer.write((InternalRow) toCatalyst.apply(rows.next()));
+                                if (++pending == BATCH_ROWS) {
+                                    writer.finish();
+                                    out.writeBatch();
+                                    writer.reset();
+                                    pending = 0;
+                                }
+                            }
+                        }
+                    }
+                  } catch (Exception e) {
+                    throw stageFailure(partition.idx(), e);
+                  }
+                }
+            }
+            writer.finish();
+            out.writeBatch();
+            out.end();
             return buffer.toByteArray();
         }
     }
 
-    private static boolean tableExists(Connection conn, String dbtable) {
-        try (java.sql.Statement stmt = conn.createStatement()) {
-            stmt.executeQuery("SELECT 1 FROM " + dbtable + " WHERE 1 = 0");
-            return true;
-        } catch (SQLException e) {
-            return false;
-        }
-    }
+    // ---- write: JdbcRelationProvider.createRelation ----
 
-    private static String jdbcTypeForArrow(ArrowType type) {
-        if (type instanceof ArrowType.Bool) {
-            return "BOOLEAN";
-        }
-        if (type instanceof ArrowType.Int) {
-            int bits = ((ArrowType.Int) type).getBitWidth();
-            if (bits <= 8) return "TINYINT";
-            if (bits <= 16) return "SMALLINT";
-            if (bits <= 32) return "INTEGER";
-            return "BIGINT";
-        }
-        if (type instanceof ArrowType.FloatingPoint) {
-            return ((ArrowType.FloatingPoint) type).getPrecision()
-                            == FloatingPointPrecision.SINGLE
-                    ? "REAL"
-                    : "DOUBLE";
-        }
-        if (type instanceof ArrowType.Decimal) {
-            ArrowType.Decimal d = (ArrowType.Decimal) type;
-            return "DECIMAL(" + d.getPrecision() + "," + d.getScale() + ")";
-        }
-        if (type instanceof ArrowType.Date) {
-            return "DATE";
-        }
-        if (type instanceof ArrowType.Timestamp) {
-            return "TIMESTAMP";
-        }
-        if (type instanceof ArrowType.Binary) {
-            return "VARBINARY(4096)";
-        }
-        return "VARCHAR(4096)";
-    }
-
-    private static void bindValue(
-            PreparedStatement ps, int index, FieldVector vector, int row) throws Exception {
-        if (vector.isNull(row)) {
-            ps.setNull(index, Types.NULL);
-            return;
-        }
-        if (vector instanceof BitVector) {
-            ps.setBoolean(index, ((BitVector) vector).get(row) != 0);
-        } else if (vector instanceof TinyIntVector) {
-            ps.setByte(index, ((TinyIntVector) vector).get(row));
-        } else if (vector instanceof SmallIntVector) {
-            ps.setShort(index, ((SmallIntVector) vector).get(row));
-        } else if (vector instanceof IntVector) {
-            ps.setInt(index, ((IntVector) vector).get(row));
-        } else if (vector instanceof org.apache.arrow.vector.BigIntVector) {
-            ps.setLong(index, ((org.apache.arrow.vector.BigIntVector) vector).get(row));
-        } else if (vector instanceof Float4Vector) {
-            ps.setFloat(index, ((Float4Vector) vector).get(row));
-        } else if (vector instanceof Float8Vector) {
-            ps.setDouble(index, ((Float8Vector) vector).get(row));
-        } else if (vector instanceof DecimalVector) {
-            ps.setBigDecimal(index, ((DecimalVector) vector).getObject(row));
-        } else if (vector instanceof DateDayVector) {
-            int days = ((DateDayVector) vector).get(row);
-            ps.setDate(index, new Date(days * 86_400_000L));
-        } else if (vector instanceof TimeStampVector) {
-            ps.setTimestamp(index, new Timestamp(((TimeStampVector) vector).get(row) / 1000L));
-        } else if (vector instanceof VarBinaryVector) {
-            ps.setBytes(index, ((VarBinaryVector) vector).get(row));
-        } else if (vector instanceof VarCharVector) {
-            Object v = ((VarCharVector) vector).getObject(row);
-            if (v == null) {
-                ps.setString(index, null);
-            } else if (v instanceof byte[]) {
-                ps.setString(index, new String((byte[]) v, StandardCharsets.UTF_8));
-            } else {
-                ps.setString(index, v.toString());
+    private static byte[] write(JsonNode config, byte[] arrowIpc) throws Throwable {
+        JdbcOptionsInWrite options = new JdbcOptionsInWrite(options(config));
+        boolean caseSensitive = config.path("caseSensitive").asBoolean(false);
+        String mode = config.path("mode").asText("errorifexists");
+        JdbcDialect dialect = JdbcDialects.get(options.url());
+        // ponytail: all rows are held in memory and written as one partition.
+        List<Row> rows = new ArrayList<>();
+        StructType schema;
+        try (BufferAllocator allocator =
+                        ArrowUtils.rootAllocator().newChildAllocator("jdbc_write", 0, Long.MAX_VALUE);
+                ArrowReader reader = new ArrowStreamReader(new ByteArrayInputStream(arrowIpc), allocator)) {
+            VectorSchemaRoot root = reader.getVectorSchemaRoot();
+            schema = ArrowUtils.fromArrowSchema(root.getSchema());
+            Function1<Object, Object> toScala = CatalystTypeConverters.createToScalaConverter(schema);
+            while (reader.loadNextBatch()) {
+                List<FieldVector> vectors = root.getFieldVectors();
+                ColumnVector[] columns = new ColumnVector[vectors.size()];
+                for (int i = 0; i < columns.length; i++) {
+                    columns[i] = new ArrowColumnVector(vectors.get(i));
+                }
+                ColumnarBatch batch = new ColumnarBatch(columns, root.getRowCount());
+                Iterator<InternalRow> it = batch.rowIterator();
+                while (it.hasNext()) {
+                    rows.add((Row) toScala.apply(it.next()));
+                }
             }
-        } else {
-            ps.setObject(index, vector.getObject(row));
+        }
+        try (Connection conn = connect(dialect, options, -1)) {
+            boolean exists = JdbcUtils.tableExists(conn, options);
+            Option<StructType> tableSchema;
+            if (exists) {
+                switch (mode) {
+                    case "overwrite":
+                        if (options.isTruncate()
+                                && JdbcUtils.isCascadingTruncateTable(options.url())
+                                        .contains(Boolean.FALSE)) {
+                            JdbcUtils.truncateTable(conn, options);
+                            tableSchema = JdbcUtils.getSchemaOption(conn, options);
+                        } else {
+                            JdbcUtils.dropTable(conn, options.table(), options);
+                            JdbcUtils.createTable(conn, options.table(), schema, caseSensitive, options);
+                            tableSchema = Option.apply(schema);
+                        }
+                        break;
+                    case "append":
+                        tableSchema = JdbcUtils.getSchemaOption(conn, options);
+                        break;
+                    case "ignore":
+                        return emptyResult();
+                    default:
+                        throw QueryCompilationErrors.tableOrViewAlreadyExistsError(options.table());
+                }
+            } else {
+                JdbcUtils.createTable(conn, options.table(), schema, caseSensitive, options);
+                tableSchema = Option.apply(schema);
+            }
+            String insert = JdbcUtils.getInsertStatement(
+                    options.table(), schema, tableSchema, caseSensitive, dialect);
+            try {
+              JdbcUtils.savePartition(
+                    options.table(),
+                    CollectionConverters.asScala(rows.iterator()),
+                    schema,
+                    insert,
+                    options.batchSize(),
+                    dialect,
+                    options.isolationLevel(),
+                    options);
+            } catch (Exception e) {
+              throw stageFailure(0, e);
+            }
+        }
+        return emptyResult();
+    }
+
+    private static byte[] emptyResult() throws Exception {
+        try (BufferAllocator allocator =
+                        ArrowUtils.rootAllocator().newChildAllocator("jdbc_empty", 0, Long.MAX_VALUE);
+                VectorSchemaRoot root = VectorSchemaRoot.create(
+                        new org.apache.arrow.vector.types.pojo.Schema(List.of()), allocator);
+                ByteArrayOutputStream buffer = new ByteArrayOutputStream();
+                ArrowStreamWriter writer = new ArrowStreamWriter(root, null, Channels.newChannel(buffer))) {
+            root.setRowCount(0);
+            writer.start();
+            writer.writeBatch();
+            writer.end();
+            return buffer.toByteArray();
         }
     }
 }
