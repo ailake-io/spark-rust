@@ -784,10 +784,11 @@ pub(super) fn decode(origin: Option<String>, bytes: &[u8]) -> Result<ImageData, 
                 };
                 // Each scan walks the whole frame even without entropy data:
                 // bound the work (libjpeg-turbo's max_scans). Real files use
-                // a few dozen; refused files go to the JVM decoder.
+                // a few dozen. Final: such a file is an invalid row (ImageIO
+                // would grind through it; the bridge must not either).
                 scans += 1;
                 if scans > MAX_SCANS {
-                    return Err(ImageSchemaError::UnsupportedFormat(format!("JPEG with more than {MAX_SCANS} scans")));
+                    return Err(ImageSchemaError::ResourceLimit(format!("JPEG with more than {MAX_SCANS} scans")));
                 }
                 let n = usize::from(*segment.first().ok_or_else(|| corrupt("short SOS"))?);
                 if n == 0 || n > 4 || n > frame.comps.len() || segment.len() < 4 + n * 2 {

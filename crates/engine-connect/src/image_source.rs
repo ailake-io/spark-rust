@@ -54,9 +54,13 @@ fn origin(path: &str) -> String {
 /// Whether these bytes go to Spark's own decoder: only what the native
 /// decoder cannot read (it matches ImageIO pixel for pixel on the PNG and
 /// Huffman JPEG files it accepts). A JPEG whose dimensions cannot be read
-/// is invalid there too, never forwarded.
+/// is invalid there too, never forwarded, and so is a file past the
+/// native decode-work limits (a scan bomb would stall the JVM instead).
 fn needs_jvm(bytes: &[u8], native: &Result<engine_ml::ImageData, engine_ml::ImageSchemaError>) -> bool {
-    native.is_err() && (!bytes.starts_with(&[0xff, 0xd8]) || engine_ml::jpeg_dimensions(bytes).is_ok())
+    match native {
+        Ok(_) | Err(engine_ml::ImageSchemaError::ResourceLimit(_)) => false,
+        Err(_) => !bytes.starts_with(&[0xff, 0xd8]) || engine_ml::jpeg_dimensions(bytes).is_ok(),
+    }
 }
 
 /// Whether the header announces more pixel bytes than a Java array holds

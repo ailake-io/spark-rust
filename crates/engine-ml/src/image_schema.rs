@@ -62,6 +62,8 @@ pub enum ImageSchemaError {
     DataLengthMismatch { expected: usize, actual: usize },
     UnsupportedFormat(String),
     Corrupt(String),
+    /// Past a decode-work bound: an invalid row, never handed to the JVM.
+    ResourceLimit(String),
 }
 
 impl fmt::Display for ImageSchemaError {
@@ -83,6 +85,7 @@ impl fmt::Display for ImageSchemaError {
             }
             Self::UnsupportedFormat(detail) => write!(f, "unsupported image format: {detail}"),
             Self::Corrupt(detail) => write!(f, "corrupt image data: {detail}"),
+            Self::ResourceLimit(detail) => write!(f, "image exceeds decode limits: {detail}"),
         }
     }
 }

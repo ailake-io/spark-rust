@@ -3720,5 +3720,5 @@ fn jpeg_decode_matches_spark_imageio_bytes() {
         bomb.extend_from_slice(&jpg[sos..jpg.len() - 2]);
     }
     bomb.extend_from_slice(&[0xff, 0xd9]);
-    assert!(engine_ml::read_image(None, &bomb).is_err());
+    assert!(matches!(engine_ml::read_image(None, &bomb), Err(engine_ml::ImageSchemaError::ResourceLimit(_))));
 }
