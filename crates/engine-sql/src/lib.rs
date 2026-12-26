@@ -165,7 +165,7 @@ pub use spark_rejected_syntax::spark_rejected_syntax;
 mod spark_variant_colon;
 mod spark_session_variables;
 pub use spark_session_variables::{
-    literal_sql as spark_literal_sql, query_relations, substitute_session_variables,
+    literal_sql as spark_literal_sql, query_relations, substitute_session_variables, table_names,
     substitute_session_variables_over,
 };
 pub use spark_error_sql::type_sql as spark_type_sql;
@@ -238,6 +238,7 @@ mod spark_misc;
 pub mod spark_range;
 mod spark_rand;
 mod spark_reflect;
+pub use spark_reflect::{ReflectHook, set_reflect_hook};
 mod spark_round_scale;
 mod spark_next_day;
 mod spark_sentences;

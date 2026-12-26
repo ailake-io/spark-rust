@@ -147,6 +147,26 @@ pub fn query_relations(sql: &str) -> Vec<String> {
     relations.0
 }
 
+/// The table names a statement reads or writes, lowercase without quotes
+/// (`t`, `db.t`, `spark_catalog.db.t`).
+pub fn table_names(sql: &str) -> Vec<String> {
+    struct Names(Vec<String>);
+    impl sqlparser::ast::Visitor for Names {
+        type Break = ();
+        fn pre_visit_relation(&mut self, relation: &sqlparser::ast::ObjectName) -> ControlFlow<()> {
+            let name = relation.0.iter().map(|p| p.to_string().replace('`', "")).collect::<Vec<_>>().join(".");
+            self.0.push(name.to_ascii_lowercase());
+            ControlFlow::Continue(())
+        }
+    }
+    let Ok(statements) = Parser::parse_sql(&SparkDialect, sql) else {
+        return Vec::new();
+    };
+    let mut names = Names(Vec::new());
+    let _ = sqlparser::ast::Visit::visit(&statements, &mut names);
+    names.0
+}
+
 /// [`substitute_session_variables`] where a bare name that is one of
 /// `columns` (lowercase) stays the column, as Spark resolves it; a
 /// qualified `session.v` is always the variable.

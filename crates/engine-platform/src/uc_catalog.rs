@@ -1082,6 +1082,10 @@ impl RestrictedSessionRule {
     }
 
     fn builtin(&self, name: &str, kind: std::any::TypeId) -> Result<()> {
+        // reflect runs arbitrary static Java methods through the JVM bridge.
+        if matches!(name, "reflect" | "java_method" | "try_reflect") {
+            return Err(denied(format!("function {name} is not available to this user")));
+        }
         if self.builtins.contains(&(name.to_string(), kind)) {
             Ok(())
         } else {

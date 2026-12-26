@@ -4184,6 +4184,7 @@ impl ConnectSession {
             return Ok(self.sql.read_batches(Arc::new(Schema::empty()), vec![Vec::new()])?);
         }
         self.sql.set_sql_functions(self.sql_functions());
+        self.register_jdbc_tables(query).await?;
         let named = self.register_jvm_functions(query).await;
         let query = named.as_deref().unwrap_or(query);
         self.sql.set_table_collations(self.table_collations());
@@ -4270,6 +4271,59 @@ impl ConnectSession {
             }
         }
         out
+    }
+
+    /// Registers the catalog's JDBC tables that `query` names, read now
+    /// from the database (catalog sync never reads them).
+    async fn register_jdbc_tables(&self, query: &str) -> Result<(), ConnectError> {
+        let tables: Vec<catalog::CatalogTable> = self
+            .catalog
+            .lock()
+            .map_err(|_| ConnectError::UnsupportedPlan("catalog lock is poisoned".into()))?
+            .tables()
+            .filter(|table| table.provider == "jdbc")
+            .cloned()
+            .collect();
+        if tables.is_empty() {
+            return Ok(());
+        }
+        let names = engine_sql::table_names(query);
+        if names.is_empty() {
+            return Ok(());
+        }
+        let current = self.current_database()?;
+        for table in tables {
+            let qualified = format!("{}.{}", table.database, table.name);
+            let bare = table.database == current && names.iter().any(|n| *n == table.name);
+            let named = bare
+                || names.iter().any(|n| *n == qualified || *n == format!("spark_catalog.{qualified}"));
+            if !named {
+                continue;
+            }
+            let query = self.read_catalog_table(&table).await?;
+            self.sql
+                .sql(&format!("CREATE SCHEMA IF NOT EXISTS {}", quote_sql_identifier(&table.database)))
+                .await?
+                .collect()
+                .await?;
+            self.sql.register_view(&qualified, &query, true).map_err(ConnectError::Sql)?;
+            // Writes to these names go to the catalog table (the database).
+            if let Ok(mut registered) = self.catalog_registered.lock() {
+                registered.1.insert(qualified.clone());
+                if bare {
+                    registered.1.insert(table.name.clone());
+                }
+            }
+            let temporary = self
+                .temp_views
+                .lock()
+                .map_err(|_| ConnectError::UnsupportedPlan("temp view lock is poisoned".into()))?
+                .contains(&table.name);
+            if bare && !temporary {
+                self.sql.register_view(&table.name, &query, true).map_err(ConnectError::Sql)?;
+            }
+        }
+        Ok(())
     }
 
     /// Registers the JVM aggregate functions (`UserDefinedAggregateFunction`
@@ -4833,8 +4887,19 @@ impl ConnectSession {
                     )));
                 };
                 self.update_catalog(|catalog| catalog.remove(&database, &table))?;
-                if existing.managed {
+                // A JDBC table's rows live in the database: no local data to delete.
+                if existing.managed && existing.provider != "jdbc" {
                     catalog::remove_dir_if_exists(&existing.location)?;
+                }
+                if existing.provider == "jdbc" {
+                    // The views register_jdbc_tables made for it.
+                    for name in [format!("{}.{}", existing.database, existing.name), existing.name.clone()] {
+                        let temporary = self.temp_views.lock().map(|v| v.contains(&name)).unwrap_or(true);
+                        if !temporary {
+                            let quoted = name.split('.').map(quote_sql_identifier).collect::<Vec<_>>().join(".");
+                            self.sql.sql(&format!("DROP VIEW IF EXISTS {quoted}")).await?.collect().await?;
+                        }
+                    }
                 }
                 Ok(empty())
             }
@@ -6031,6 +6096,12 @@ impl ConnectSession {
                         table.quoted_name()
                     )));
                 }
+                if table.provider == "jdbc" {
+                    return Err(ConnectError::UnsupportedPlan(format!(
+                        "TRUNCATE TABLE on JDBC table {} is not supported: truncate it in the database",
+                        table.quoted_name()
+                    )));
+                }
                 catalog::remove_dir_if_exists(&table.location)?;
                 std::fs::create_dir_all(&table.location).map_err(|error| {
                     ConnectError::UnsupportedPlan(format!(
@@ -6681,6 +6752,11 @@ impl ConnectSession {
         }
         let mut registered = std::collections::HashSet::new();
         for table in tables {
+            // JDBC tables are read when a statement names them
+            // (register_jdbc_tables), never on every catalog sync.
+            if table.provider == "jdbc" {
+                continue;
+            }
             // One unreadable table must not break statements on the others.
             let query = match self.read_catalog_table(&table).await {
                 Ok(query) => query,
@@ -9431,7 +9507,7 @@ impl ConnectSession {
             // Overwrite: DROP TABLE seguido de CTAS; gerenciada apaga os dados.
             Self::ensure_not_reading_table(&query, existing)?;
             self.update_catalog(|catalog| catalog.remove(database, name))?;
-            if existing.managed && existing.location.exists() {
+            if existing.managed && existing.provider != "jdbc" && existing.location.exists() {
                 std::fs::remove_dir_all(&existing.location).map_err(|error| {
                     ConnectError::UnsupportedPlan(format!(
                         "could not drop managed table data at {}: {error}",
@@ -10057,6 +10133,9 @@ impl ConnectSession {
     }
 
     async fn execute_jdbc_write(&self, write: &proto::WriteOperation) -> Result<(), ConnectError> {
+        if self.restricted {
+            return Err(restricted_error("JDBC data sources"));
+        }
         use proto::write_operation::SaveMode;
         let mode = match SaveMode::try_from(write.mode).unwrap_or(SaveMode::ErrorIfExists) {
             SaveMode::Overwrite => "overwrite",
@@ -11241,6 +11320,9 @@ impl ConnectSession {
         source: &proto::read::DataSource,
         schema_only: bool,
     ) -> Result<NativeQuery, ConnectError> {
+        if self.restricted {
+            return Err(restricted_error("JDBC data sources"));
+        }
         let mut config = self.jdbc_config(source.options.clone().into_iter().collect());
         config["predicates"] = serde_json::json!(source.predicates);
         config["schemaOnly"] = serde_json::json!(schema_only);
@@ -12845,6 +12927,7 @@ impl ConnectSession {
                             }
                             _ => name.clone(),
                         };
+                        self.register_jdbc_tables(&format!("SELECT * FROM {}", quote_name_parts(name))).await?;
                         match self.sql.table(&candidate).await {
                             Ok(query) => Ok(query),
                             Err(_) => Err(Self::catalog_object_not_found(name, None)),

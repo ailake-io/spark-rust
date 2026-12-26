@@ -155,6 +155,51 @@ pub fn stage_jar(path: &str) -> Result<(), String> {
     })
 }
 
+/// `reflect` through the bridge, when a bridge is configured
+/// (SPARK_RUST_PLUGIN_HOME or SPARK_RUST_PLUGIN_ADDR); else `unavailable`
+/// and the engine's built-in methods answer.
+pub fn reflect_call(
+    class: &str,
+    method: &str,
+    try_mode: bool,
+    batch: RecordBatch,
+) -> std::result::Result<ArrayRef, String> {
+    if std::env::var_os("SPARK_RUST_PLUGIN_HOME").is_none() && std::env::var_os("SPARK_RUST_PLUGIN_ADDR").is_none() {
+        return Err("unavailable".into());
+    }
+    let mut ipc = Vec::new();
+    {
+        let mut writer = datafusion::arrow::ipc::writer::StreamWriter::try_new(&mut ipc, &batch.schema())
+            .map_err(|e| e.to_string())?;
+        writer.write(&batch).map_err(|e| e.to_string())?;
+        writer.finish().map_err(|e| e.to_string())?;
+    }
+    let config = serde_json::json!({ "class": class, "method": method, "try": try_mode });
+    let endpoint = bridge_endpoint();
+    let answer = block_on_bridge(async move {
+        check_bridge(&endpoint).await?;
+        invoke_bridge_aux(&endpoint, "reflect:", ipc, serde_json::to_vec(&config).unwrap_or_default()).await
+    })
+    .map_err(|e| {
+        let text = e.to_string();
+        for code in ["class_missing", "method_missing"] {
+            if text.ends_with(code) {
+                return code.to_owned();
+            }
+        }
+        match text.find(crate::JVM_EXCEPTION_PREFIX) {
+            Some(at) => text[at..].to_owned(),
+            None => text,
+        }
+    })?;
+    let mut reader = datafusion::arrow::ipc::reader::StreamReader::try_new(Cursor::new(answer), None)
+        .map_err(|e| e.to_string())?;
+    match reader.next() {
+        Some(batch) => Ok(batch.map_err(|e| e.to_string())?.column(0).clone()),
+        None => Err("JVM bridge reflect returned no rows".into()),
+    }
+}
+
 /// Whether `udf` is a JVM aggregate function this module registered.
 pub fn is_jvm_aggregate(udf: &datafusion::logical_expr::AggregateUDF) -> bool {
     let inner: &dyn std::any::Any = udf.inner().as_ref();

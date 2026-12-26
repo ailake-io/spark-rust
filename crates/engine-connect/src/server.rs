@@ -346,6 +346,7 @@ impl SparkConnectServer {
         if std::env::var_os("SPARK_RUST_CONNECT_URL").is_none() {
             std::env::set_var("SPARK_RUST_CONNECT_URL", format!("sc://{address}"));
         }
+        engine_sql::set_reflect_hook(Box::new(crate::jvm_plugin::reflect_call));
         let token = std::env::var("SPARK_RUST_TOKEN")
             .ok()
             .filter(|t| !t.is_empty());

@@ -1,10 +1,10 @@
-//! Spark `reflect` / `java_method` / `try_reflect` without a JVM.
+//! Spark `reflect` / `java_method` / `try_reflect`.
 //!
-//! ponytail: only the documented Java surface is supported —
-//! `java.util.UUID.randomUUID`, `java.util.UUID.fromString` and
-//! `java.net.URLDecoder.decode`. Everything else is an execution error
-//! (`reflect`/`java_method`) or NULL (`try_reflect`, mirroring Spark's
-//! try-mode failure semantics).
+//! With a JVM bridge (the hook set by the server) any public static method
+//! runs as Spark's `CallMethodViaReflection` does. Without one only the
+//! documented Java surface is supported (`java.util.UUID.randomUUID`,
+//! `java.util.UUID.fromString`, `java.net.URLDecoder.decode`); anything
+//! else is an execution error, or NULL for `try_reflect`.
 
 use std::sync::Arc;
 
@@ -16,38 +16,82 @@ use datafusion::logical_expr::{
     ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
 
+/// Calls `class.method` once per row of `args` through a JVM:
+/// `(class, method, try_mode, args) -> one string column`. The error
+/// `class_missing` / `method_missing` is Spark's analysis error;
+/// `unavailable` falls back to the built-in methods.
+pub type ReflectHook =
+    dyn Fn(&str, &str, bool, datafusion::arrow::record_batch::RecordBatch) -> std::result::Result<ArrayRef, String>
+        + Send
+        + Sync;
+
+static REFLECT_HOOK: std::sync::OnceLock<Box<ReflectHook>> = std::sync::OnceLock::new();
+
+/// Installs the JVM call behind `reflect` (once per process).
+pub fn set_reflect_hook(hook: Box<ReflectHook>) {
+    let _ = REFLECT_HOOK.set(hook);
+}
+
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub(crate) struct SparkReflectFunction {
+    name: &'static str,
     try_mode: bool,
     signature: Signature,
 }
 
 impl SparkReflectFunction {
     pub(crate) fn reflect() -> Self {
-        Self::new(false)
+        Self::new("reflect", false)
     }
 
     pub(crate) fn try_reflect() -> Self {
-        Self::new(true)
+        Self::new("try_reflect", true)
     }
 
-    fn new(try_mode: bool) -> Self {
-        Self {
-            try_mode,
-            signature: Signature::variadic(
-                vec![DataType::Utf8, DataType::Utf8],
-                Volatility::Volatile,
-            ),
-        }
+    fn new(name: &'static str, try_mode: bool) -> Self {
+        Self { name, try_mode, signature: Signature::variadic_any(Volatility::Volatile) }
     }
 
     fn name_for(&self) -> &'static str {
-        if self.try_mode {
-            "try_reflect"
-        } else {
-            "reflect"
-        }
+        self.name
     }
+}
+
+/// Spark's analysis errors of `reflect`, raised when it first runs.
+fn mismatch(display: &str, detail: String) -> DataFusionError {
+    DataFusionError::Execution(format!(
+        "[DATATYPE_MISMATCH.{detail}. SQLSTATE: 42K09",
+        detail = detail.replacen(' ', &format!(" Cannot resolve \"{display}\" due to data type mismatch: "), 1)
+    ))
+}
+
+fn ordinal(index: usize) -> String {
+    match index {
+        0 => "first".into(),
+        1 => "second".into(),
+        2 => "third".into(),
+        _ => format!("{}th", index + 1),
+    }
+}
+
+fn is_string(data_type: &DataType) -> bool {
+    matches!(data_type, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View)
+}
+
+/// The argument types Spark's reflect accepts (its typeMapping).
+fn accepted(data_type: &DataType) -> bool {
+    is_string(data_type)
+        || matches!(
+            data_type,
+            DataType::Boolean
+                | DataType::Int8
+                | DataType::Int16
+                | DataType::Int32
+                | DataType::Int64
+                | DataType::Float32
+                | DataType::Float64
+                | DataType::Null
+        )
 }
 
 fn random_uuid() -> Result<String> {
@@ -198,14 +242,97 @@ impl ScalarUDFImpl for SparkReflectFunction {
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         if args.args.len() < 2 {
-            return if self.try_mode {
-                Ok(ColumnarValue::Scalar(ScalarValue::Utf8(None)))
-            } else {
-                Err(DataFusionError::Execution(format!(
-                    "{} expects at least a class and a method name",
-                    self.name()
-                )))
+            return Err(DataFusionError::Execution(format!(
+                "[WRONG_NUM_ARGS.WITHOUT_SUGGESTION] The `{}` requires > 1 parameters but the actual number is {}. Please, refer to 'https://spark.apache.org/docs/latest/sql-ref-functions.html' for a fix. SQLSTATE: 42605",
+                self.name(),
+                args.args.len()
+            )));
+        }
+        // Each argument as Spark shows it: a literal's value, else the expression's name.
+        let shown: Vec<String> = args
+            .args
+            .iter()
+            .zip(&args.arg_fields)
+            .map(|(arg, field)| match arg {
+                ColumnarValue::Scalar(value) if value.is_null() && value.data_type() == DataType::Null => "NULL".to_owned(),
+                ColumnarValue::Scalar(value) if value.is_null() => {
+                    format!("CAST(NULL AS {})", crate::spark_error_sql::type_sql(&value.data_type()))
+                }
+                ColumnarValue::Scalar(value) => value.to_string(),
+                ColumnarValue::Array(_) => field.name().clone(),
+            })
+            .collect();
+        let display = format!("{}({})", self.name(), shown.join(", "));
+        for (index, input) in ["class", "method"].iter().enumerate() {
+            let foldable_string = matches!(&args.args[index], ColumnarValue::Scalar(v) if is_string(&v.data_type()) && !v.is_null());
+            if !foldable_string {
+                return Err(mismatch(
+                    &display,
+                    format!(
+                        "NON_FOLDABLE_INPUT] the input `{input}` should be a foldable \"STRING\" expression; however, got \"{}\"",
+                        shown[index]
+                    ),
+                ));
+            }
+        }
+        for (index, field) in args.arg_fields.iter().enumerate().skip(2) {
+            if !accepted(field.data_type()) {
+                return Err(mismatch(
+                    &display,
+                    format!(
+                        "UNEXPECTED_INPUT_TYPE] The {} parameter requires the (\"BOOLEAN\" or \"TINYINT\" or \"SMALLINT\" or \"INT\" or \"BIGINT\" or \"FLOAT\" or \"DOUBLE\" or \"STRING\") type, however \"{}\" has the type \"{}\"",
+                        ordinal(index),
+                        shown[index],
+                        crate::spark_error_sql::type_sql(field.data_type())
+                    ),
+                ));
+            }
+        }
+        if let Some(hook) = REFLECT_HOOK.get() {
+            let scalar_value = |index: usize| match &args.args[index] {
+                ColumnarValue::Scalar(v) => v.to_string(),
+                ColumnarValue::Array(_) => String::new(),
             };
+            let (class, method) = (scalar_value(0), scalar_value(1));
+            let mut fields = Vec::new();
+            let mut columns = Vec::new();
+            for (index, arg) in args.args.iter().enumerate().skip(2) {
+                let mut column = arg.to_array(args.number_rows)?;
+                if matches!(column.data_type(), DataType::Utf8View | DataType::LargeUtf8 | DataType::Null) {
+                    let target = if column.data_type() == &DataType::Null { DataType::Utf8 } else { DataType::Utf8 };
+                    column = cast(&column, &target)?;
+                }
+                fields.push(datafusion::arrow::datatypes::Field::new(format!("_{index}"), column.data_type().clone(), true));
+                columns.push(column);
+            }
+            let batch = datafusion::arrow::record_batch::RecordBatch::try_new_with_options(
+                Arc::new(datafusion::arrow::datatypes::Schema::new(fields)),
+                columns,
+                &datafusion::arrow::record_batch::RecordBatchOptions::new().with_row_count(Some(args.number_rows)),
+            )?;
+            match hook(&class, &method, self.try_mode, batch) {
+                Ok(array) => {
+                    let all_scalar = args.args.iter().all(|a| matches!(a, ColumnarValue::Scalar(_)));
+                    return if all_scalar && array.len() == 1 {
+                        ScalarValue::try_from_array(&array, 0).map(ColumnarValue::Scalar)
+                    } else {
+                        Ok(ColumnarValue::Array(array))
+                    };
+                }
+                Err(error) if error == "class_missing" => {
+                    return Err(mismatch(&display, format!("UNEXPECTED_CLASS_TYPE] class {class} not found")));
+                }
+                Err(error) if error == "method_missing" => {
+                    return Err(mismatch(
+                        &display,
+                        format!(
+                            "UNEXPECTED_STATIC_METHOD] cannot find a static method {method} that matches the argument types in {class}"
+                        ),
+                    ));
+                }
+                Err(error) if error == "unavailable" => {}
+                Err(error) => return Err(DataFusionError::Execution(error)),
+            }
         }
         let mut arrays: Vec<StringArray> = Vec::with_capacity(args.args.len());
         for argument in &args.args {
@@ -264,7 +391,7 @@ pub(crate) struct SparkJavaMethodFunction {
 impl SparkJavaMethodFunction {
     pub(crate) fn new() -> Self {
         Self {
-            inner: SparkReflectFunction::reflect(),
+            inner: SparkReflectFunction::new("java_method", false),
         }
     }
 }

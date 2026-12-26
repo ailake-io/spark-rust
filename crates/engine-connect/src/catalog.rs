@@ -550,7 +550,16 @@ impl SessionCatalog {
         let temporary = dir.join(format!(".{METASTORE_FILE}.{}", uuid::Uuid::new_v4()));
         let text = serde_json::to_string_pretty(&document)
             .map_err(|error| ConnectError::UnsupportedPlan(error.to_string()))?;
-        std::fs::write(&temporary, text)
+        // Owner-only: table options may hold credentials (a JDBC password).
+        let write = |path: &std::path::Path, text: &str| -> std::io::Result<()> {
+            use std::io::Write;
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+            options.open(path)?.write_all(text.as_bytes())
+        };
+        write(&temporary, &text)
             .and_then(|()| std::fs::rename(&temporary, &file))
             .map_err(|error| {
                 let _ = std::fs::remove_file(&temporary);
