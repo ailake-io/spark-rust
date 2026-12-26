@@ -173,6 +173,53 @@ fn function_args(args: &FunctionArguments) -> &[FunctionArg] {
     }
 }
 
+/// `sql` with each unaliased select item that calls one of `names`
+/// (lowercase name as called, display name) named as Spark shows it, the
+/// call written with its display name (`spark_catalog.default.f(id)`);
+/// `None` when nothing changed.
+pub fn name_display_calls(sql: &str, names: &[(String, String)], zone: Option<&str>) -> Option<String> {
+    struct Rename<'a>(&'a [(String, String)], bool);
+    impl VisitorMut for Rename<'_> {
+        type Break = ();
+        fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+            if let Expr::Function(call) = expr {
+                let called = call.name.to_string().replace('`', "").to_ascii_lowercase();
+                if let Some((_, display)) = self.0.iter().find(|(n, _)| *n == called) {
+                    call.name = sqlparser::ast::ObjectName::from(
+                        display.split('.').map(|p| Ident::with_quote('`', p)).collect::<Vec<_>>(),
+                    );
+                    self.1 = true;
+                }
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    struct Name<'a>(&'a [(String, String)], Option<&'a str>, bool);
+    impl VisitorMut for Name<'_> {
+        type Break = ();
+        fn pre_visit_select(&mut self, select: &mut sqlparser::ast::Select) -> ControlFlow<()> {
+            for item in &mut select.projection {
+                let SelectItem::UnnamedExpr(expr) = item else { continue };
+                let mut shown = expr.clone();
+                let mut rename = Rename(self.0, false);
+                let _ = VisitMut::visit(&mut shown, &mut rename);
+                if !rename.1 {
+                    continue;
+                }
+                if let Some(name) = name_of(&shown, self.1) {
+                    *item = SelectItem::ExprWithAlias { expr: expr.clone(), alias: Ident::with_quote('`', name) };
+                    self.2 = true;
+                }
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let mut statements = crate::spark_names::parse_spark_sql(sql)?;
+    let mut name = Name(names, zone, false);
+    let _ = VisitMut::visit(&mut statements, &mut name);
+    name.2.then(|| statements.iter().map(ToString::to_string).collect::<Vec<_>>().join("; "))
+}
+
 fn name_of(expr: &Expr, zone: Option<&str>) -> Option<String> {
     let named = crate::spark_names::name_select_items_in_zone(&format!("SELECT {expr}"), zone)?;
     let statements = crate::spark_names::parse_spark_sql(&named)?;

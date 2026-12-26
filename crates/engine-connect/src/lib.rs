@@ -4157,6 +4157,8 @@ impl ConnectSession {
             return Ok(self.sql.read_batches(Arc::new(Schema::empty()), vec![Vec::new()])?);
         }
         self.sql.set_sql_functions(self.sql_functions());
+        let named = self.register_jvm_functions(query).await;
+        let query = named.as_deref().unwrap_or(query);
         self.sql.set_table_collations(self.table_collations());
         if let Some(result) = Box::pin(self.run_sql_command(query)).await? {
             return Ok(result);
@@ -4201,9 +4203,121 @@ impl ConnectSession {
         }
     }
 
+    /// `CREATE FUNCTION ... AS 'class'` functions the query calls, with
+    /// their class and (display name, other names): temporary ones, then
+    /// those of the current database.
+    fn jvm_functions_in(&self, query: &str) -> Vec<(String, String, Vec<String>)> {
+        let lower = query.to_ascii_lowercase();
+        let called = |name: &str| lower.contains(name);
+        let mut out = Vec::new();
+        if let Ok(temporary) = self.temp_functions.lock() {
+            for (name, class_name) in temporary.iter() {
+                if called(name) && !sql_functions::is_sql_function(class_name) {
+                    out.push((class_name.clone(), name.clone(), Vec::new()));
+                }
+            }
+        }
+        let Ok(database) = self.current_database() else { return out };
+        if let Ok(catalog) = self.catalog.lock() {
+            for name in catalog.functions_in(&database) {
+                let Some(function) = catalog.function(&database, &name) else { continue };
+                if !called(&name) || sql_functions::is_sql_function(&function.class_name) {
+                    continue;
+                }
+                for (kind, path) in &function.resources {
+                    if kind == "jar" {
+                        let _ = jvm_plugin::stage_jar(path);
+                    }
+                }
+                let shadowed = out.iter().any(|(_, shown, _)| *shown == name);
+                let mut aliases = vec![format!("{database}.{name}")];
+                if !shadowed {
+                    aliases.push(name.clone());
+                }
+                out.push((function.class_name.clone(), format!("spark_catalog.{database}.{name}"), aliases));
+            }
+        }
+        out
+    }
+
+    /// Registers the JVM aggregate functions (`UserDefinedAggregateFunction`
+    /// classes run by the bridge) that `query` calls; the query with their
+    /// calls named as Spark shows them, when that changes it.
+    async fn register_jvm_functions(&self, query: &str) -> Option<String> {
+        let functions = self.jvm_functions_in(query);
+        if functions.is_empty() {
+            return None;
+        }
+        let endpoint = jvm_plugin::bridge_endpoint();
+        let names: Vec<(String, String)> = functions
+            .iter()
+            .flat_map(|(_, shown, aliases)| aliases.iter().map(move |a| (a.clone(), shown.clone())))
+            .collect();
+        for (class_name, shown, aliases) in functions {
+            let Ok(jvm_plugin::FunctionClass::Udaf(result)) = jvm_plugin::function_class(&endpoint, &class_name).await
+            else {
+                continue;
+            };
+            let Ok(output_type) = parse_spark_ddl_type(&result) else { continue };
+            let udaf = datafusion::logical_expr::AggregateUDF::new_from_impl(
+                jvm_plugin::JvmAggregateUdfFunction::new(shown, class_name, output_type, endpoint.clone())
+                    .with_aliases(aliases),
+            );
+            let _ = self.sql.register_aggregate_udf(udaf);
+        }
+        if names.is_empty() {
+            return None;
+        }
+        engine_sql::name_display_calls(query, &names, self.sql.session_time_zone().as_deref())
+    }
+
+    /// Spark's NO_HANDLER_FOR_UDAF for a called function whose class is
+    /// not a `UserDefinedAggregateFunction`.
+    fn no_handler_error(&self, error: ConnectError, query: &str) -> ConnectError {
+        let text = error.to_string();
+        let Some(name) = text
+            .split_once("[UNRESOLVED_ROUTINE] Cannot resolve routine `")
+            .and_then(|(_, rest)| rest.split_once('`'))
+            .map(|(name, _)| name.to_ascii_lowercase())
+        else {
+            return error;
+        };
+        let bare = name.rsplit('.').next().unwrap_or(&name).to_owned();
+        let Some((class_name, _, _)) = self
+            .jvm_functions_in(query)
+            .into_iter()
+            .find(|(_, shown, aliases)| *shown == name || *shown == bare || aliases.contains(&name))
+        else {
+            return error;
+        };
+        if jvm_plugin::known_function_class(&class_name) != Some(jvm_plugin::FunctionClass::Other) {
+            return error;
+        }
+        let lower = query.to_ascii_lowercase();
+        let position = lower
+            .match_indices(&name)
+            .find(|(at, _)| {
+                lower[at + name.len()..].trim_start().starts_with('(')
+                    && !lower[..*at].ends_with(|c: char| c.is_alphanumeric() || c == '_' || c == '.')
+            })
+            .map(|(at, _)| {
+                let before = &query[..at];
+                format!(
+                    "; line {} pos {}",
+                    before.matches('\n').count() + 1,
+                    before.rsplit('\n').next().unwrap_or(before).chars().count()
+                )
+            })
+            .unwrap_or_default();
+        ConnectError::UnsupportedPlan(format!(
+            "[NO_HANDLER_FOR_UDAF] No handler for UDAF '{class_name}'. Use sparkSession.udf.register(...) instead. SQLSTATE: 42000{position}"
+        ))
+    }
+
     /// A call to a `CREATE FUNCTION` function: its JVM class cannot be loaded
     /// here, as Spark reports for a class missing from the classpath.
     fn user_function_error(&self, error: ConnectError, query: &str) -> ConnectError {
+        let error = self.no_handler_error(error, query);
         let text = error.to_string();
         if let Some((_, rest)) = text.split_once("table function '") {
             let name = rest.split('\'').next().unwrap_or_default();
@@ -7234,11 +7348,21 @@ impl ConnectSession {
                 temporary: true,
                 name,
                 class_name,
+                resources,
                 ..
             } => {
                 let _ = replace;
                 let endpoint = jvm_plugin::bridge_endpoint();
-                if jvm_plugin::check_bridge(&endpoint).await.is_err() {
+                for (kind, path) in &resources {
+                    if kind == "jar" {
+                        jvm_plugin::stage_jar(path).map_err(ConnectError::UnsupportedPlan)?;
+                    }
+                }
+                // Spark loads the class when it registers a temporary function.
+                if !matches!(
+                    jvm_plugin::function_class(&endpoint, &class_name).await,
+                    Ok(jvm_plugin::FunctionClass::Udaf(_) | jvm_plugin::FunctionClass::Other)
+                ) {
                     return Err(ConnectError::UnsupportedPlan(format!(
                         "[CANNOT_LOAD_FUNCTION_CLASS] Cannot load class {class_name} when registering the function `{}`, please make sure it is on the classpath. SQLSTATE: 46103",
                         name.to_ascii_lowercase()
@@ -7275,6 +7399,11 @@ impl ConnectSession {
                         name.to_ascii_lowercase()
                     )));
                 }
+                for (kind, path) in &resources {
+                    if kind == "jar" {
+                        jvm_plugin::stage_jar(path).map_err(ConnectError::UnsupportedPlan)?;
+                    }
+                }
                 self.update_catalog(|catalog| {
                     catalog.put_function(
                         &database,
@@ -7305,6 +7434,7 @@ impl ConnectSession {
                         name.to_ascii_lowercase()
                     )));
                 }
+                self.sql.deregister_aggregate_udf(&name.to_ascii_lowercase());
                 empty()
             }
             FunctionStatement::Drop {
@@ -7336,6 +7466,10 @@ impl ConnectSession {
                     )));
                 }
                 self.update_catalog(|catalog| catalog.remove_function(&database, &name).map(|_| ()))?;
+                // ponytail: only this session's JVM function goes; another
+                // session that called it keeps it until it restarts.
+                self.sql
+                    .deregister_aggregate_udf(&format!("spark_catalog.{database}.{}", name.to_ascii_lowercase()));
                 empty()
             }
             FunctionStatement::Show {

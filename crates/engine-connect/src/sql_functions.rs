@@ -239,6 +239,11 @@ fn to_function(name: &str, display: &str, definition: &Value) -> Option<engine_s
     })
 }
 
+/// Whether a stored function class is a SQL function's definition (not a JVM class).
+pub(crate) fn is_sql_function(class_name: &str) -> bool {
+    class_name.starts_with(SQL_FUNCTION_MARKER)
+}
+
 fn definition(class_name: &str) -> Option<Value> {
     serde_json::from_str(class_name.strip_prefix(SQL_FUNCTION_MARKER)?).ok()
 }

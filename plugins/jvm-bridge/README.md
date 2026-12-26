@@ -37,6 +37,13 @@ plugin automaticamente; a integração cliente Rust ainda será implementada.
   fallback) via `aux_payload` do contrato e invoca `eval(InternalRow)`
   por linha. Classes da aplicação do usuário devem estar em
   `SPARK_RUST_PLUGIN_CLASSPATH`.
+- `FunctionClassProvider` (operação `function_class:<fqcn>`): diz ao motor
+  o que `CREATE [TEMPORARY] FUNCTION ... AS 'classe'` faz com a classe, como
+  o catálogo em memória do Spark: `missing` (CANNOT_LOAD_FUNCTION_CLASS),
+  `udaf\t<tipo SQL>` para `UserDefinedAggregateFunction` (o motor registra a
+  função e a roda por `aggregate_udf:`) ou `other` (NO_HANDLER_FOR_UDAF).
+  Os jars de `USING JAR` e de `ADD JAR` são copiados para
+  `SPARK_RUST_PLUGIN_JAR_DIR` e entram no classpath do bridge.
 - `samples.AddUDF`: UDF2 de soma usado nos testes.
 - `samples.SumLongUDAF`: UDAF de soma de longs usado nos testes.
 

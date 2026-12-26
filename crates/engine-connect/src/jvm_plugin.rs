@@ -88,6 +88,61 @@ fn start_bridge(endpoint: &str) -> Result<bool, String> {
     Ok(true)
 }
 
+/// What `CREATE FUNCTION ... AS 'class'` can do with a class (Spark's
+/// in-memory catalog: only `UserDefinedAggregateFunction`s).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FunctionClass {
+    Missing,
+    /// A UDAF and its result type in Spark SQL (`BIGINT`).
+    Udaf(String),
+    Other,
+}
+
+/// Kinds already asked, by class: the bridge loads each class once.
+static FUNCTION_CLASSES: std::sync::Mutex<Vec<(String, FunctionClass)>> = std::sync::Mutex::new(Vec::new());
+
+/// The kind already known for `class_name`, without asking the bridge.
+pub fn known_function_class(class_name: &str) -> Option<FunctionClass> {
+    FUNCTION_CLASSES.lock().ok()?.iter().find(|(c, _)| c == class_name).map(|(_, k)| k.clone())
+}
+
+/// The kind of `class_name` the bridge (starting it if need be) reports.
+pub async fn function_class(endpoint: &str, class_name: &str) -> Result<FunctionClass, String> {
+    if let Some(known) = known_function_class(class_name) {
+        return Ok(known);
+    }
+    check_bridge(endpoint).await?;
+    let answer = invoke_bridge(endpoint, &format!("function_class:{class_name}"), Vec::new()).await?;
+    let answer = String::from_utf8_lossy(&answer).into_owned();
+    let kind = match answer.split_once('\t') {
+        Some(("udaf", sql)) => FunctionClass::Udaf(sql.to_owned()),
+        _ if answer == "missing" => FunctionClass::Missing,
+        _ => FunctionClass::Other,
+    };
+    // A missing class may come with a later jar: ask again then.
+    if kind != FunctionClass::Missing {
+        if let Ok(mut classes) = FUNCTION_CLASSES.lock() {
+            classes.push((class_name.to_owned(), kind.clone()));
+        }
+    }
+    Ok(kind)
+}
+
+/// Puts a local jar (`path` or `file:path`) where the bridge loads user
+/// classes from (`<artifact dir>/jars`, the bridge's SPARK_RUST_PLUGIN_JAR_DIR).
+pub fn stage_jar(path: &str) -> Result<(), String> {
+    let local = path.strip_prefix("file:").unwrap_or(path);
+    let source = std::path::Path::new(local);
+    let name = source.file_name().ok_or_else(|| format!("not a jar path: {path}"))?;
+    let dir = crate::server::artifact_dir().join("jars");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let target = dir.join(name);
+    if target.exists() && std::fs::canonicalize(source).ok() == std::fs::canonicalize(&target).ok() {
+        return Ok(());
+    }
+    std::fs::copy(source, &target).map(|_| ()).map_err(|e| format!("cannot stage {path}: {e}"))
+}
+
 /// Describe handshake: fails unless the bridge answers protocol major 1.
 pub async fn check_bridge(endpoint: &str) -> Result<(), String> {
     let mut client = match connect(endpoint).await {
@@ -420,6 +475,7 @@ impl ScalarUDFImpl for JvmScalaUdfFunction {
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct JvmAggregateUdfFunction {
     name: String,
+    aliases: Vec<String>,
     class_name: String,
     signature: Signature,
     output_type: DataType,
@@ -430,6 +486,7 @@ impl JvmAggregateUdfFunction {
     pub fn new(name: String, class_name: String, output_type: DataType, endpoint: String) -> Self {
         Self {
             name,
+            aliases: Vec::new(),
             class_name,
             signature: Signature::variadic_any(Volatility::Volatile),
             output_type,
@@ -438,9 +495,21 @@ impl JvmAggregateUdfFunction {
     }
 }
 
+impl JvmAggregateUdfFunction {
+    /// Other names the function is called by (`f` for `spark_catalog.default.f`).
+    pub fn with_aliases(mut self, aliases: Vec<String>) -> Self {
+        self.aliases = aliases;
+        self
+    }
+}
+
 impl AggregateUDFImpl for JvmAggregateUdfFunction {
     fn name(&self) -> &str {
         &self.name
+    }
+
+    fn aliases(&self) -> &[String] {
+        &self.aliases
     }
 
     fn signature(&self) -> &Signature {

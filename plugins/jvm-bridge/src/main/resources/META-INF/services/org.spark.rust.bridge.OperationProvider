@@ -2,3 +2,4 @@ org.spark.rust.bridge.JavaScalarUdfProvider
 org.spark.rust.bridge.JavaAggregateUdfProvider
 org.spark.rust.bridge.ScalaUdfProvider
 org.spark.rust.bridge.JdbcBridgeProvider
+org.spark.rust.bridge.FunctionClassProvider

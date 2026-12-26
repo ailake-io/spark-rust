@@ -665,6 +665,10 @@ impl ConnectSession {
                     let absolute = std::fs::canonicalize(&local)
                         .map(|p| p.to_string_lossy().into_owned())
                         .unwrap_or(local);
+                    if kind == "jar" {
+                        // The JVM bridge loads user classes from its jar directory.
+                        crate::jvm_plugin::stage_jar(&absolute).map_err(error)?;
+                    }
                     let uri = if kind == "jar" {
                         // Spark serves jars from the driver: spark://host:port/jars/name.
                         let name = absolute.rsplit('/').next().unwrap_or(&absolute);
