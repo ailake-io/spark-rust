@@ -11624,6 +11624,11 @@ impl ConnectSession {
         schema: Option<SchemaRef>,
         avro: &engine_sql::spark_avro::AvroFileOptions,
     ) -> Result<NativeQuery, ConnectError> {
+        // The per-file read is eager (rows into memory), before the
+        // restricted analyzer rule could see a file scan.
+        if self.restricted {
+            return Err(restricted_error("reading files"));
+        }
         self.read_selected_files_with("Avro", files, schema, Some(avro)).await
     }
 
