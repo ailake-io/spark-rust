@@ -67,7 +67,7 @@ fn unpivot_common_type(schema: &Schema, values: &[String]) -> Result<(), Connect
         .collect::<Vec<_>>()
         .join(", ");
     Err(ConnectError::UnsupportedPlan(format!(
-        "[UNPIVOT_VALUE_DATA_TYPE_MISMATCH] Unpivot value columns must share a least common type, some types do not: [{shown}]. SQLSTATE: 42K09"
+        "[UNPIVOT_VALUE_DATA_TYPE_MISMATCH] Unpivot value columns must share a least common type, some types do not: [{shown}]. SQLSTATE: 42K09;"
     )))
 }
 
@@ -2210,7 +2210,7 @@ impl ConnectSession {
                 let existing_index = registry.plans.iter().position(|(name, _, _)| name == &key);
                 if !view.replace && existing_index.is_some() {
                     return Err(ConnectError::UnsupportedPlan(format!(
-                        "[TEMP_TABLE_OR_VIEW_ALREADY_EXISTS] Cannot create the temporary view {} because it already exists.",
+                        "[TEMP_TABLE_OR_VIEW_ALREADY_EXISTS] Cannot create the temporary view {} because it already exists. Choose a different name, drop or replace the existing view.",
                         quote_sql_identifier(&view.name)
                     )));
                 }

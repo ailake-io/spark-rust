@@ -74,6 +74,112 @@ pub(crate) fn rewrite_unpivots(sql: &str, columns: &[Vec<String>]) -> Option<Str
     Some(statements.iter().map(ToString::to_string).collect::<Vec<_>>().join(";\n"))
 }
 
+/// Spark's `UNPIVOT_VALUE_DATA_TYPE_MISMATCH` when the columns unpivoted
+/// into one value have no least common type (numbers widen, dates and
+/// timestamps widen, NULL fits anything, nothing promotes to STRING), given
+/// every source's fields. Several value columns compare as structs.
+pub(crate) fn unpivot_type_error(sql: &str, sources: &[Vec<datafusion::arrow::datatypes::Field>]) -> Option<String> {
+    use datafusion::arrow::datatypes::{DataType as T, Field};
+    struct Finder<'a> {
+        sources: std::slice::Iter<'a, Vec<Field>>,
+        error: Option<String>,
+    }
+    fn compatible(types: &[&T]) -> bool {
+        let types: Vec<&T> = types.iter().copied().filter(|t| !matches!(t, T::Null)).collect();
+        let text = |t: &T| matches!(t, T::Utf8 | T::LargeUtf8 | T::Utf8View);
+        let datetime = |t: &T| matches!(t, T::Date32 | T::Date64 | T::Timestamp(..));
+        types.windows(2).all(|pair| pair[0] == pair[1])
+            || types.iter().all(|t| t.is_numeric())
+            || types.iter().all(|t| datetime(t))
+            || types.iter().all(|t| text(t))
+    }
+    impl Visitor for Finder<'_> {
+        type Break = ();
+        fn post_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
+            let TableFactor::Unpivot { table, value, columns, .. } = factor else {
+                return ControlFlow::Continue(());
+            };
+            let Some(source) = self.sources.next() else {
+                return ControlFlow::Continue(());
+            };
+            let field = |expr: &Expr| {
+                let name = column_name(expr)?;
+                source.iter().find(|f| f.name().eq_ignore_ascii_case(&name))
+            };
+            // Each entry's fields, in value order (unknown columns: no check).
+            let mut entries: Vec<Vec<&Field>> = Vec::new();
+            for ExprWithAlias { expr, .. } in columns {
+                match tuple(expr).into_iter().map(field).collect::<Option<Vec<_>>>() {
+                    Some(fields) => entries.push(fields),
+                    None => return ControlFlow::Continue(()),
+                }
+            }
+            let width = tuple(value).len();
+            let fine = (0..width).all(|position| {
+                compatible(&entries.iter().filter_map(|e| e.get(position).map(|f| f.data_type())).collect::<Vec<_>>())
+            });
+            if fine {
+                return ControlFlow::Continue(());
+            }
+            let type_sql = crate::spark_error_sql::type_sql;
+            // Spark's qualifier of the source columns in the struct's name.
+            let qualifier = match table.as_ref() {
+                TableFactor::Derived { alias: Some(alias), .. } | TableFactor::Table { alias: Some(alias), .. } => {
+                    alias.name.value.clone()
+                }
+                TableFactor::Table { name, .. } => name.0.last().map(|part| part.to_string()).unwrap_or_default(),
+                _ => "__auto_generated_subquery_name".to_owned(),
+            };
+            let mut groups: Vec<(String, Vec<String>)> = Vec::new();
+            for fields in &entries {
+                let (sql, column) = match fields.as_slice() {
+                    [only] if width == 1 => {
+                        if matches!(only.data_type(), T::Null) {
+                            continue;
+                        }
+                        (type_sql(only.data_type()), quote(only.name()))
+                    }
+                    _ => {
+                        let members = fields
+                            .iter()
+                            .map(|f| {
+                                format!("{}: {}{}", f.name(), type_sql(f.data_type()), if f.is_nullable() { "" } else { " NOT NULL" })
+                            })
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        let args = fields
+                            .iter()
+                            .map(|f| format!("'{}', {qualifier}.{}", f.name(), f.name()))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        // `toSQLId` of the name: each `.` part quoted.
+                        let name = format!("named_struct({args})");
+                        (format!("STRUCT<{members}>"), format!("`{}`", name.split('.').collect::<Vec<_>>().join("`.`")))
+                    }
+                };
+                match groups.iter_mut().find(|(known, _)| *known == sql) {
+                    Some((_, columns)) => columns.push(column),
+                    None => groups.push((sql, vec![column])),
+                }
+            }
+            groups.sort();
+            let shown = groups
+                .iter()
+                .map(|(sql, columns)| format!("\"{sql}\" ({})", columns.join(", ")))
+                .collect::<Vec<_>>()
+                .join(", ");
+            self.error = Some(format!(
+                "[UNPIVOT_VALUE_DATA_TYPE_MISMATCH] Unpivot value columns must share a least common type, some types do not: [{shown}]. SQLSTATE: 42K09;"
+            ));
+            ControlFlow::Break(())
+        }
+    }
+    let statements = parse(sql)?;
+    let mut finder = Finder { sources: sources.iter(), error: None };
+    let _ = statements.visit(&mut finder);
+    finder.error
+}
+
 fn quote(name: &str) -> String {
     format!("`{}`", name.replace('`', "``"))
 }

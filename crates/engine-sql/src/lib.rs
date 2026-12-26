@@ -22120,9 +22120,14 @@ impl NativeSession {
         }
         if let Some(sources) = spark_unpivot::unpivot_sources(query) {
             let mut columns = Vec::with_capacity(sources.len());
+            let mut typed = Vec::with_capacity(sources.len());
             for source in sources {
                 let planned = Box::pin(self.sql_normalized(&format!("SELECT * FROM {source}"))).await?;
                 columns.push(planned.schema().fields().iter().map(|f| f.name().clone()).collect::<Vec<_>>());
+                typed.push(planned.schema().fields().iter().map(|f| f.as_ref().clone()).collect::<Vec<_>>());
+            }
+            if let Some(error) = spark_unpivot::unpivot_type_error(query, &typed) {
+                return Err(DataFusionError::Plan(error));
             }
             if let Some(rewritten) = spark_unpivot::rewrite_unpivots(query, &columns) {
                 return Box::pin(self.sql_normalized(&rewritten)).await;
