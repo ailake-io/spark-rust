@@ -3277,84 +3277,6 @@ fn r_formula_loads_spark_nested_pipeline_fixture() {
 }
 
 #[test]
-fn jpeg_decode_matches_ffmpeg_reference() {
-    use engine_ml::read_image;
-    // Grayscale 16x16.
-    let gray_jpg = std::fs::read(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/tests/fixtures/jpeg_gray_4_3_0/image.jpg"
-    ))
-    .unwrap();
-    let gray_expected = std::fs::read(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/tests/fixtures/jpeg_gray_4_3_0/expected_gray.raw"
-    ))
-    .unwrap();
-    let decoded = read_image(Some("gray.jpg".to_string()), &gray_jpg).unwrap();
-    assert_eq!(
-        (
-            decoded.width,
-            decoded.height,
-            decoded.n_channels,
-            decoded.mode
-        ),
-        (16, 16, 1, 0)
-    );
-    assert_eq!(decoded.data.len(), gray_expected.len());
-    for (i, (a, b)) in decoded.data.iter().zip(&gray_expected).enumerate() {
-        assert!(
-            (*a as i32 - *b as i32).abs() <= 3,
-            "gray sample {i}: {} vs {b}",
-            a
-        );
-    }
-
-    for fixture in ["jpeg_rgb444_4_3_0", "jpeg_rgb420_4_3_0"] {
-        let jpg = std::fs::read(format!(
-            "{}/tests/fixtures/{fixture}/image.jpg",
-            env!("CARGO_MANIFEST_DIR")
-        ))
-        .unwrap();
-        let expected_rgb = std::fs::read(format!(
-            "{}/tests/fixtures/{fixture}/expected_rgb.raw",
-            env!("CARGO_MANIFEST_DIR")
-        ))
-        .unwrap();
-        let decoded = read_image(Some("img.jpg".to_string()), &jpg).unwrap();
-        assert_eq!(
-            (
-                decoded.width,
-                decoded.height,
-                decoded.n_channels,
-                decoded.mode
-            ),
-            (16, 16, 3, 16),
-            "{fixture}"
-        );
-        assert_eq!(decoded.data.len(), expected_rgb.len(), "{fixture}");
-        // Decoder emits BGR (OpenCV/Spark order); reference is RGB.
-        for pixel in 0..decoded.width as usize * decoded.height as usize {
-            let (b, g, r) = (
-                decoded.data[pixel * 3],
-                decoded.data[pixel * 3 + 1],
-                decoded.data[pixel * 3 + 2],
-            );
-            let (er, eg, eb) = (
-                expected_rgb[pixel * 3],
-                expected_rgb[pixel * 3 + 1],
-                expected_rgb[pixel * 3 + 2],
-            );
-            assert!(
-                (r as i32 - er as i32).abs() <= 4
-                    && (g as i32 - eg as i32).abs() <= 4
-                    && (b as i32 - eb as i32).abs() <= 4,
-                "{fixture} pixel {pixel}: got rgb({r},{g},{b}) expected rgb({er},{eg},{eb})"
-            );
-        }
-    }
-}
-
-#[test]
 fn rformula_dataframe_stage_end_to_end() {
     use engine_ml::{DataFramePipeline, MlColumn, MlDataFrame, PipelineStage, RFormulaEstimator};
     let df = MlDataFrame::new(vec![
@@ -3442,102 +3364,6 @@ fn png16_decoding_matches_spark_probe() {
 }
 
 #[test]
-fn jpeg_progressive_decode_matches_ffmpeg_reference() {
-    use engine_ml::read_image;
-    let jpg = std::fs::read(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/tests/fixtures/jpeg_prog_4_3_0/image.jpg"
-    ))
-    .unwrap();
-    let expected_rgb = std::fs::read(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/tests/fixtures/jpeg_prog_4_3_0/expected_rgb.raw"
-    ))
-    .unwrap();
-    let decoded = read_image(Some("prog.jpg".to_string()), &jpg).unwrap();
-    assert_eq!(
-        (
-            decoded.width,
-            decoded.height,
-            decoded.n_channels,
-            decoded.mode
-        ),
-        (16, 16, 3, 16)
-    );
-    assert_eq!(decoded.data.len(), expected_rgb.len());
-    for pixel in 0..decoded.width as usize * decoded.height as usize {
-        let (b, g, r) = (
-            decoded.data[pixel * 3],
-            decoded.data[pixel * 3 + 1],
-            decoded.data[pixel * 3 + 2],
-        );
-        let (er, eg, eb) = (
-            expected_rgb[pixel * 3],
-            expected_rgb[pixel * 3 + 1],
-            expected_rgb[pixel * 3 + 2],
-        );
-        assert!(
-            (r as i32 - er as i32).abs() <= 4
-                && (g as i32 - eg as i32).abs() <= 4
-                && (b as i32 - eb as i32).abs() <= 4,
-            "pixel {pixel}: got rgb({r},{g},{b}) expected rgb({er},{eg},{eb})"
-        );
-    }
-}
-
-#[test]
-fn jpeg_cmyk_decode_matches_spark_probe() {
-    use engine_ml::read_image;
-    let jpg = std::fs::read(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/tests/fixtures/jpeg_cmyk_4_3_0/image.jpg"
-    ))
-    .unwrap();
-    let decoded = read_image(Some("cmyk.jpg".to_string()), &jpg).unwrap();
-    assert_eq!(
-        (
-            decoded.width,
-            decoded.height,
-            decoded.n_channels,
-            decoded.mode
-        ),
-        (16, 16, 3, 16)
-    );
-    // Spark 4.3.0 probe (BGR): pixel0 (223,224,224), pixel1 (220,224,216),
-    // pixel2 (217,224,210).
-    for (pixel, expected_bgr) in [
-        (0_usize, (223_u8, 224_u8, 224_u8)),
-        (1, (220, 224, 216)),
-        (2, (217, 224, 210)),
-    ] {
-        let (b, g, r) = (
-            decoded.data[pixel * 3],
-            decoded.data[pixel * 3 + 1],
-            decoded.data[pixel * 3 + 2],
-        );
-        for (got, expected) in [
-            (b, expected_bgr.0),
-            (g, expected_bgr.1),
-            (r, expected_bgr.2),
-        ] {
-            assert!(
-                (got as i32 - expected as i32).abs() <= 4,
-                "pixel {pixel}: got bgr({b},{g},{r}) expected {expected_bgr:?}"
-            );
-        }
-    }
-
-    let jpg = std::fs::read(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/tests/fixtures/jpeg_cmyk_k128_4_3_0/image.jpg"
-    ))
-    .unwrap();
-    let decoded = read_image(Some("cmyk_k128.jpg".to_string()), &jpg).unwrap();
-    // Spark probe: solid 188 gray.
-    assert!(decoded.data.iter().all(|v| (*v as i32 - 188).abs() <= 4));
-}
-
-#[test]
 fn streaming_ks_exact_p_values() {
     use engine_ml::{BinarySample, StreamingTest, StreamingTestMethod};
     // No-tie samples with D=1.0, n=m=4: exact p = 2/70 (brute-force verified).
@@ -3573,95 +3399,6 @@ fn streaming_ks_exact_p_values() {
         "p={}",
         result.p_value
     );
-}
-
-#[test]
-fn jpeg_restart_interval_decode_matches_ffmpeg_reference() {
-    use engine_ml::read_image;
-    let jpg = std::fs::read(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/tests/fixtures/jpeg_restart_4_3_0/image.jpg"
-    ))
-    .unwrap();
-    let expected_rgb = std::fs::read(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/tests/fixtures/jpeg_restart_4_3_0/expected_rgb.raw"
-    ))
-    .unwrap();
-    let decoded = read_image(Some("restart.jpg".to_string()), &jpg).unwrap();
-    assert_eq!(
-        (
-            decoded.width,
-            decoded.height,
-            decoded.n_channels,
-            decoded.mode
-        ),
-        (32, 16, 3, 16)
-    );
-    assert_eq!(decoded.data.len(), expected_rgb.len());
-    for pixel in 0..decoded.width as usize * decoded.height as usize {
-        let (b, g, r) = (
-            decoded.data[pixel * 3],
-            decoded.data[pixel * 3 + 1],
-            decoded.data[pixel * 3 + 2],
-        );
-        let (er, eg, eb) = (
-            expected_rgb[pixel * 3],
-            expected_rgb[pixel * 3 + 1],
-            expected_rgb[pixel * 3 + 2],
-        );
-        assert!(
-            (r as i32 - er as i32).abs() <= 4
-                && (g as i32 - eg as i32).abs() <= 4
-                && (b as i32 - eb as i32).abs() <= 4,
-            "pixel {pixel}: got rgb({r},{g},{b}) expected rgb({er},{eg},{eb})"
-        );
-    }
-}
-
-#[test]
-fn jpeg_ycck_decode_matches_spark_probe() {
-    use engine_ml::read_image;
-    let jpg = std::fs::read(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/tests/fixtures/jpeg_ycck_4_3_0/image.jpg"
-    ))
-    .unwrap();
-    let decoded = read_image(Some("ycck.jpg".to_string()), &jpg).unwrap();
-    assert_eq!(
-        (
-            decoded.width,
-            decoded.height,
-            decoded.n_channels,
-            decoded.mode
-        ),
-        (16, 16, 3, 16)
-    );
-    // Spark 4.3.0 probe (BGR): p0 (197,197,197), p1 (193,196,190),
-    // p2 (188,196,180), p3 (184,196,172), p4 (180,197,166).
-    for (pixel, expected_bgr) in [
-        (0_usize, (197_u8, 197_u8, 197_u8)),
-        (1, (193, 196, 190)),
-        (2, (188, 196, 180)),
-        (3, (184, 196, 172)),
-        (4, (180, 197, 166)),
-    ] {
-        let (b, g, r) = (
-            decoded.data[pixel * 3],
-            decoded.data[pixel * 3 + 1],
-            decoded.data[pixel * 3 + 2],
-        );
-        for (got, expected) in [
-            (b, expected_bgr.0),
-            (g, expected_bgr.1),
-            (r, expected_bgr.2),
-        ] {
-            assert!(
-                (got as i32 - expected as i32).abs() <= 5,
-                "pixel {pixel}: got bgr({b},{g},{r}) expected {expected_bgr:?}"
-            );
-        }
-    }
 }
 
 #[test]
@@ -3777,139 +3514,6 @@ fn streaming_ks_exact_with_ties_and_timed_windows() {
     // peace-period emission (dropped); t=3000 is kept.
     assert_eq!(results.len(), 1);
     assert_eq!(results[0].statistic, 1.0);
-}
-
-#[test]
-fn jpeg_progressive_restart_decode_matches_ffmpeg_reference() {
-    use engine_ml::read_image;
-    let jpg = std::fs::read(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/tests/fixtures/jpeg_prog_restart_4_3_0/image.jpg"
-    ))
-    .unwrap();
-    let expected_rgb = std::fs::read(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/tests/fixtures/jpeg_prog_restart_4_3_0/expected_rgb.raw"
-    ))
-    .unwrap();
-    let decoded = read_image(Some("prog_restart.jpg".to_string()), &jpg).unwrap();
-    jpeg_assert_matches_ffmpeg(&decoded, &expected_rgb, 16, 16);
-}
-
-fn jpeg_assert_matches_ffmpeg(
-    decoded: &engine_ml::ImageData,
-    expected_rgb: &[u8],
-    width: i32,
-    height: i32,
-) {
-    assert_eq!(
-        (
-            decoded.width,
-            decoded.height,
-            decoded.n_channels,
-            decoded.mode
-        ),
-        (width, height, 3, 16)
-    );
-    assert_eq!(decoded.data.len(), expected_rgb.len());
-    for pixel in 0..decoded.width as usize * decoded.height as usize {
-        let (b, g, r) = (
-            decoded.data[pixel * 3],
-            decoded.data[pixel * 3 + 1],
-            decoded.data[pixel * 3 + 2],
-        );
-        let (er, eg, eb) = (
-            expected_rgb[pixel * 3],
-            expected_rgb[pixel * 3 + 1],
-            expected_rgb[pixel * 3 + 2],
-        );
-        assert!(
-            (r as i32 - er as i32).abs() <= 4
-                && (g as i32 - eg as i32).abs() <= 4
-                && (b as i32 - eb as i32).abs() <= 4,
-            "pixel {pixel}: got rgb({r},{g},{b}) expected rgb({er},{eg},{eb})"
-        );
-    }
-}
-
-#[test]
-fn jpeg_progressive_restart_interval3_decode_matches_ffmpeg_reference() {
-    use engine_ml::read_image;
-    let jpg = std::fs::read(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/tests/fixtures/jpeg_prog_restart3_4_3_0/image.jpg"
-    ))
-    .unwrap();
-    let expected_rgb = std::fs::read(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/tests/fixtures/jpeg_prog_restart3_4_3_0/expected_rgb.raw"
-    ))
-    .unwrap();
-    let decoded = read_image(Some("prog_restart3.jpg".to_string()), &jpg).unwrap();
-    jpeg_assert_matches_ffmpeg(&decoded, &expected_rgb, 128, 96);
-}
-
-#[test]
-fn jpeg_ycck_probe_decode_matches_spark_bytes() {
-    use engine_ml::read_image;
-    let jpg = std::fs::read(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/tests/fixtures/jpeg_ycck_probe_4_3_0/image.jpg"
-    ))
-    .unwrap();
-    let expected_bgr = std::fs::read(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/tests/fixtures/jpeg_ycck_probe_4_3_0/expected_bgr.bin"
-    ))
-    .unwrap();
-    let decoded = read_image(Some("ycck_probe.jpg".to_string()), &jpg).unwrap();
-    assert_eq!(decoded.data.len(), expected_bgr.len());
-    let mut diffs: Vec<i32> = decoded
-        .data
-        .iter()
-        .zip(&expected_bgr)
-        .map(|(got, expected)| (*got as i32 - *expected as i32).abs())
-        .collect();
-    diffs.sort_unstable();
-    let median = diffs[diffs.len() / 2];
-    let p95 = diffs[(diffs.len() as f64 * 0.95) as usize];
-    assert!(median <= 2, "median channel diff {median}");
-    assert!(p95 <= 5, "p95 channel diff {p95}");
-}
-
-#[test]
-fn jpeg_ycck_full_decode_matches_spark_bytes() {
-    use engine_ml::read_image;
-    let jpg = std::fs::read(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/tests/fixtures/jpeg_ycck_4_3_0/image.jpg"
-    ))
-    .unwrap();
-    let expected_bgr = std::fs::read(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/tests/fixtures/jpeg_ycck_4_3_0/expected_bgr.bin"
-    ))
-    .unwrap();
-    let decoded = read_image(Some("ycck.jpg".to_string()), &jpg).unwrap();
-    assert_eq!(decoded.data.len(), expected_bgr.len());
-    // Spark/OpenCV's saturated-region YCCK conversion diverges from the
-    // libjpeg-style multiplicative+gamma form used here by up to ~39 in
-    // fully-clipped areas; the bulk of pixels tracks within noise.
-    let mut diffs: Vec<i32> = decoded
-        .data
-        .iter()
-        .zip(&expected_bgr)
-        .map(|(got, expected)| (*got as i32 - *expected as i32).abs())
-        .collect();
-    diffs.sort_unstable();
-    let median = diffs[diffs.len() / 2];
-    let p95 = diffs[(diffs.len() as f64 * 0.95) as usize];
-    eprintln!(
-        "YCCKSTATS median={median} p95={p95} max={}",
-        diffs[diffs.len() - 1]
-    );
-    assert!(median <= 4, "median channel diff {median}");
-    assert!(p95 <= 25, "p95 channel diff {p95}");
 }
 
 #[test]
@@ -4087,4 +3691,25 @@ fn binary_curves_follow_spark_binary_classification_metrics() {
         curves.by_threshold,
         vec![(0.9, 1.0, 0.5), (0.8, 0.5, 0.5), (0.7, 2.0 / 3.0, 1.0), (0.6, 0.5, 1.0)]
     );
+}
+
+/// Every JPEG decodes to exactly the bytes Spark 4.3.0 (JDK ImageIO)
+/// produced for it; a case without a .bin is an invalid row there.
+#[test]
+fn jpeg_decode_matches_spark_imageio_bytes() {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/jpeg_imageio_4_3_0");
+    let mut cases = 0;
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|e| e.to_str()) != Some("jpg") {
+            continue;
+        }
+        let decoded = engine_ml::read_image(None, &std::fs::read(&path).unwrap());
+        match std::fs::read(path.with_extension("bin")) {
+            Ok(expected) => assert!(decoded.unwrap().data == expected, "{} differs", path.display()),
+            Err(_) => assert!(decoded.is_err(), "{} should be invalid", path.display()),
+        }
+        cases += 1;
+    }
+    assert_eq!(cases, 31);
 }

@@ -51,18 +51,12 @@ fn origin(path: &str) -> String {
     }
 }
 
-/// Whether these bytes go to Spark's own decoder: every JPEG (ImageIO's
-/// IDCT, upsampling and color conversion, which the native decoder only
-/// approximates for progressive, RGB and CMYK/YCCK files) and anything the
-/// native decoder cannot read.
-// ponytail: all JPEGs cross the bridge; route only the non-exact kinds if
-// image reading throughput matters.
+/// Whether these bytes go to Spark's own decoder: only what the native
+/// decoder cannot read (it matches ImageIO pixel for pixel on the PNG and
+/// Huffman JPEG files it accepts). A JPEG whose dimensions cannot be read
+/// is invalid there too, never forwarded.
 fn needs_jvm(bytes: &[u8], native: &Result<engine_ml::ImageData, engine_ml::ImageSchemaError>) -> bool {
-    // A JPEG whose dimensions cannot be read is invalid, never forwarded.
-    if bytes.starts_with(&[0xff, 0xd8]) {
-        return engine_ml::jpeg_dimensions(bytes).is_ok();
-    }
-    native.is_err()
+    native.is_err() && (!bytes.starts_with(&[0xff, 0xd8]) || engine_ml::jpeg_dimensions(bytes).is_ok())
 }
 
 /// Whether the header announces more pixel bytes than a Java array holds
