@@ -19,6 +19,20 @@ with SparkContext(appName="RddSipHash13Reference") as sc:
     left = sc.parallelize([("alpha", 1), ("beta", 2), ("é", 3)], 3)
     right = sc.parallelize([("beta", None)], 2)
     difference = layout(left.subtractByKey(right, 13))
+    grouped = (
+        sc.parallelize([("alpha", 1), ("beta", 2)], 4)
+        .groupWith(
+            sc.parallelize([("alpha", "x")], 4),
+            sc.parallelize([("é", "y"), ("alpha", "z")], 5),
+        )
+        .mapValues(lambda values: tuple(map(list, values)))
+    )
+    groups = grouped.glom().collect()
+    ordered = (
+        sc.parallelize([("gamma", 3), ("beta", 2), ("alpha", 1)], 2)
+        .repartitionAndSortWithinPartitions(13)
+        .glom().collect()
+    )
     print("ORACLE", sc.version, sys.version, sys.hash_info.algorithm, flush=True)
     print("ORACLE", strings, tuples, difference, portable_hash(None), flush=True)
 
@@ -27,3 +41,9 @@ with SparkContext(appName="RddSipHash13Reference") as sc:
         assert [tuples[(key, 7)] for key in keys] == [4, 10, 2, 0, 3, 3, 1, 9, 8]
         assert difference == {"alpha": 8, "é": 1}
         assert portable_hash(None) == 0
+        assert groups[8] == [("alpha", ([1], ["x"], ["z"]))]
+        assert groups[11] == [("beta", ([2], [], []))]
+        assert groups[1] == [("é", ([], [], ["y"]))]
+        assert ordered[8] == [("alpha", 1), ("gamma", 3)]
+        assert ordered[11] == [("beta", 2)]
+        print("ORACLE groupWith and repartitionAndSortWithinPartitions matched", flush=True)

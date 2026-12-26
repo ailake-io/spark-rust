@@ -4007,8 +4007,11 @@ pub(crate) fn precision_for_relative_sd(relative_sd: f64) -> Option<u8> {
 /// `portable_hash`. NaN and unknown Rust types return `None`; CPython 3.10
 /// hashes each NaN from its object address, so that result is not portable.
 pub(crate) fn spark_hash(value: &dyn Any) -> Option<u64> {
-    let portable = portable_hash(value)? as u32;
-    Some(streamlib_murmur64(portable.to_string().as_bytes()))
+    portable_hash(value).map(streamlib_hash_from_portable)
+}
+
+pub(crate) fn streamlib_hash_from_portable(portable: i64) -> u64 {
+    streamlib_murmur64((portable as u32).to_string().as_bytes())
 }
 
 pub(crate) fn portable_hash(value: &dyn Any) -> Option<i64> {
@@ -4353,6 +4356,7 @@ impl SparkHllPlus {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn offer(&mut self, value: &dyn Any) -> bool {
         let Some(hash) = spark_hash(value) else {
             return false;

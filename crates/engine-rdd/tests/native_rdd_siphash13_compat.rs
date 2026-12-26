@@ -57,3 +57,73 @@ fn subtract_by_key_keeps_the_selected_worker_hash() {
     assert_eq!(result.lookup(&"alpha").unwrap(), [1]);
     assert!(result.lookup(&"beta").unwrap().is_empty());
 }
+
+#[test]
+fn hll_matches_spark_with_cpython_311() {
+    let strings = Rdd::parallelize((0..1000).map(|i| format!("key-{i:04}")).collect(), 4).unwrap();
+    let tuples = Rdd::parallelize(
+        (0_i32..1000)
+            .map(|i| (i % 17, format!("group-{}", i % 11), i))
+            .collect(),
+        4,
+    )
+    .unwrap();
+    for (rsd, string_estimate, tuple_estimate) in
+        [(0.05, 1006, 979), (0.1, 971, 1109), (0.01, 1002, 1001)]
+    {
+        assert_eq!(
+            strings.count_approx_distinct_with_siphash13(rsd).unwrap(),
+            string_estimate
+        );
+        assert_eq!(
+            tuples.count_approx_distinct_with_siphash13(rsd).unwrap(),
+            tuple_estimate
+        );
+    }
+    let none = Rdd::parallelize(vec![None::<String>, None], 2).unwrap();
+    assert_eq!(none.count_approx_distinct_with_siphash13(0.05), Ok(1));
+    let nan = Rdd::parallelize(vec![f64::NAN], 1).unwrap();
+    assert_eq!(
+        nan.count_approx_distinct_with_siphash13(0.05),
+        Err(RddError::UnsupportedApproximationType)
+    );
+}
+
+#[test]
+fn group_with_many_keeps_the_selected_worker_hash() {
+    let left = Rdd::parallelize(vec![("alpha", 1), ("beta", 2)], 2).unwrap();
+    let middle = Rdd::parallelize(vec![("alpha", "x")], 1).unwrap();
+    let right = Rdd::parallelize(vec![("é", "y"), ("alpha", "z")], 2).unwrap();
+    let result = left
+        .group_with_many_with_partitioner(
+            &[middle, right],
+            PySparkSipHash13Partitioner::new(13).unwrap(),
+        )
+        .unwrap();
+    let buckets = result.collect_partitions().unwrap();
+    assert_eq!(
+        buckets[8],
+        [("alpha", (vec![1], vec![vec!["x"], vec!["z"]]))]
+    );
+    assert_eq!(buckets[11], [("beta", (vec![2], vec![vec![], vec![]]))]);
+    assert_eq!(buckets[1], [("é", (vec![], vec![vec![], vec!["y"]]))]);
+    assert_eq!(
+        result.lookup(&"alpha").unwrap(),
+        [(vec![1], vec![vec!["x"], vec!["z"]])]
+    );
+}
+
+#[test]
+fn repartition_and_sort_keeps_the_selected_worker_hash() {
+    let input = Rdd::parallelize(vec![("gamma", 3), ("beta", 2), ("alpha", 1)], 2).unwrap();
+    let sorted = input
+        .repartition_and_sort_within_partitions_using(
+            PySparkSipHash13Partitioner::new(13).unwrap(),
+            true,
+        )
+        .unwrap();
+    let buckets = sorted.collect_partitions().unwrap();
+    assert_eq!(buckets[8], [("alpha", 1), ("gamma", 3)]);
+    assert_eq!(buckets[11], [("beta", 2)]);
+    assert_eq!(sorted.lookup(&"gamma").unwrap(), [3]);
+}

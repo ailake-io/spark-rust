@@ -118,6 +118,29 @@ where
     }
 }
 
+impl<A, B, C> RddSparkValueKey for (A, B, C)
+where
+    A: RddSparkValueKey,
+    B: RddSparkValueKey,
+    C: RddSparkValueKey,
+{
+    fn spark_portable_hash(&self) -> Option<i64> {
+        Some(spark_hll::tuple_hash_from_hashes(&[
+            self.0.spark_portable_hash()?,
+            self.1.spark_portable_hash()?,
+            self.2.spark_portable_hash()?,
+        ]))
+    }
+
+    fn spark_portable_hash_siphash13(&self) -> Option<i64> {
+        Some(spark_hll::tuple_hash_from_hashes(&[
+            self.0.spark_portable_hash_siphash13()?,
+            self.1.spark_portable_hash_siphash13()?,
+            self.2.spark_portable_hash_siphash13()?,
+        ]))
+    }
+}
+
 impl<T> RddSparkValueKey for Option<T>
 where
     T: RddSparkValueKey,
@@ -2686,6 +2709,30 @@ where
         &self,
         relative_sd: f64,
     ) -> Result<u64, RddError> {
+        self.count_approx_distinct_with_hash(relative_sd, |value| spark_hll::spark_hash(value))
+    }
+
+    /// Estimates distinct values using the PySpark worker profile with
+    /// SipHash-1-3 and PYTHONHASHSEED=0.
+    pub fn count_approx_distinct_with_siphash13(
+        &self,
+        relative_sd: f64,
+    ) -> Result<u64, RddError>
+    where
+        T: RddSparkValueKey,
+    {
+        self.count_approx_distinct_with_hash(relative_sd, |value| {
+            value
+                .spark_portable_hash_siphash13()
+                .map(spark_hll::streamlib_hash_from_portable)
+        })
+    }
+
+    fn count_approx_distinct_with_hash(
+        &self,
+        relative_sd: f64,
+        hash_value: impl Fn(&T) -> Option<u64>,
+    ) -> Result<u64, RddError> {
         let precision = spark_hll::precision_for_relative_sd(relative_sd)
             .ok_or(RddError::InvalidApproximationError)?;
         let mut summary = spark_hll::SparkHllPlus::with_precision(precision)
@@ -2694,9 +2741,8 @@ where
             let mut partial = spark_hll::SparkHllPlus::with_precision(precision)
                 .ok_or(RddError::InvalidApproximationError)?;
             for value in self.compute_partition(partition)? {
-                if !partial.offer(&value) {
-                    return Err(RddError::UnsupportedApproximationType);
-                }
+                let hash = hash_value(&value).ok_or(RddError::UnsupportedApproximationType)?;
+                partial.offer_hash(hash);
             }
             if !summary.merge(&partial) {
                 return Err(RddError::InvalidApproximationError);
@@ -3830,7 +3876,27 @@ where
     where
         K: Ord,
     {
-        let partitioner: Arc<dyn RddPartitioner<K>> = Arc::new(HashPartitioner::new(partitions)?);
+        self.repartition_and_sort_within_partitions_using(
+            HashPartitioner::new(partitions)?,
+            ascending,
+        )
+    }
+
+    /// Sorts each output partition after routing keys through the given partitioner.
+    pub fn repartition_and_sort_within_partitions_using<P>(
+        &self,
+        partitioner: P,
+        ascending: bool,
+    ) -> Result<Self, RddError>
+    where
+        K: Ord,
+        P: RddPartitioner<K>,
+    {
+        let partitions = partitioner.num_partitions();
+        if partitions == 0 || partitions > i32::MAX as usize {
+            return Err(RddError::InvalidPartitionCount);
+        }
+        let partitioner: Arc<dyn RddPartitioner<K>> = Arc::new(partitioner);
         let parent = self.clone();
         Ok(Self {
             partition_count: partitions,
@@ -3840,7 +3906,7 @@ where
                 let mut output = Vec::new();
                 for partition in 0..parent.partition_count {
                     for pair in parent.compute_partition(partition)? {
-                        if partitioner.get_partition(&pair.0) == requested {
+                        if partitioner.try_get_partition(&pair.0)? == requested {
                             output.push(pair);
                         }
                     }
@@ -4407,17 +4473,38 @@ where
         K: RddSparkValueKey,
         W: Clone + Send + Sync + 'static,
     {
-        let left = self.clone();
-        let others = others.to_vec();
         let output_partitions = others
             .iter()
             .map(Rdd::num_partitions)
             .try_fold(self.partition_count, usize::checked_add)
             .filter(|count| *count <= i32::MAX as usize)
             .expect("the default groupWith partition count fits Spark's i32 limit");
-        let partitioner: Arc<dyn RddPartitioner<K>> = Arc::new(PySparkHashPartitioner {
-            partitions: output_partitions,
-        });
+        self.group_with_many_with_partitioner(
+            others,
+            PySparkHashPartitioner {
+                partitions: output_partitions,
+            },
+        )
+        .expect("the default groupWith partition count is valid")
+    }
+
+    /// Groups multiple pair RDDs using the given output partitioner.
+    pub fn group_with_many_with_partitioner<W, P>(
+        &self,
+        others: &[Rdd<(K, W)>],
+        partitioner: P,
+    ) -> Result<Rdd<(K, (Vec<V>, Vec<Vec<W>>))>, RddError>
+    where
+        W: Clone + Send + Sync + 'static,
+        P: RddPartitioner<K>,
+    {
+        let output_partitions = partitioner.num_partitions();
+        if output_partitions > i32::MAX as usize {
+            return Err(RddError::InvalidPartitionCount);
+        }
+        let left = self.clone();
+        let others = others.to_vec();
+        let partitioner: Arc<dyn RddPartitioner<K>> = Arc::new(partitioner);
         let mut metadata = RddMetadata::derived_from(
             std::iter::once((Arc::clone(&left.metadata), left.partition_count))
                 .chain(
@@ -4431,7 +4518,7 @@ where
             .expect("new groupWith metadata has no aliases")
             .partitioner = Some(Arc::new(TypedRddPartitioner(Arc::clone(&partitioner))));
         let other_count = others.len();
-        Rdd {
+        Ok(Rdd {
             partition_count: output_partitions,
             cache_clear: None,
             metadata,
@@ -4482,7 +4569,7 @@ where
                 }
                 Ok(output)
             }),
-        }
+        })
     }
 
     /// Agrupa os valores de dois RDDs pelas chaves, incluindo chaves presentes
