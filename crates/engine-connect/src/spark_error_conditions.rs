@@ -158,7 +158,9 @@ pub(crate) fn spark_condition(message: &str) -> Option<(String, Vec<(&'static st
         return None;
     }
     let (state, template) = condition(class)?;
-    let (body, written_state, suffix) = match rest.find(" SQLSTATE: ") {
+    // The condition's own SQLSTATE is the last: a wrapped message
+    // (STREAM_FAILED's <message>) keeps its own.
+    let (body, written_state, suffix) = match rest.rfind(" SQLSTATE: ") {
         Some(at) => {
             let tail = &rest[at + " SQLSTATE: ".len()..];
             (&rest[..at], tail.get(..5), tail.get(5..)?)

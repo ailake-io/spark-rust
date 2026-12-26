@@ -136,6 +136,7 @@ pub use spark_collation::{
 
 /// Spark configs accepted with no engine effect, read back as set.
 const RETAINED_SPARK_CONFIGS: &[&str] = &[
+    "spark.sql.streaming.stateStore.providerClass",
     "spark.sql.execution.arrow.maxRecordsPerBatch",
     "spark.sql.shuffle.partitions",
     "spark.default.parallelism",
@@ -20050,6 +20051,11 @@ impl NativeSession {
             }
             "spark.sql.execution.pythonUDF.arrow.enabled" => Some("true".to_string()),
             "spark.sql.execution.arrow.maxRecordsPerBatch" => Some("10000".to_string()),
+            // State lives in this engine's own store; the name decides only
+            // what transformWithState accepts, as in Spark.
+            "spark.sql.streaming.stateStore.providerClass" => Some(
+                "org.apache.spark.sql.execution.streaming.state.HDFSBackedStateStoreProvider".to_string(),
+            ),
             // Spark's default is true; this engine implements the
             // row-based UDTF transport (eval_type 300), so it negotiates
             // arrow UDTFs off (results are identical).
@@ -20207,6 +20213,9 @@ impl NativeSession {
                         DataFusionError::Execution("Avro session config lock is poisoned".into())
                     })?;
             *configured_mode = mode;
+            return Ok(());
+        }
+        if key == "spark.sql.streaming.stateStore.providerClass" {
             return Ok(());
         }
         if key == "spark.sql.execution.arrow.maxRecordsPerBatch" {

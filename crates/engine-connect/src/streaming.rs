@@ -2202,10 +2202,12 @@ fn unsupported_streaming(message: &str) -> ConnectError {
 
 /// Whether `rel` runs `applyInPandasWithState` (per-group state with timeouts).
 fn contains_group_state(rel: &proto::Relation) -> bool {
-    matches!(
-        rel.rel_type,
-        Some(proto::relation::RelType::ApplyInPandasWithState(_))
-    ) || relation_children(rel).into_iter().any(contains_group_state)
+    let here = match &rel.rel_type {
+        Some(proto::relation::RelType::ApplyInPandasWithState(_)) => true,
+        Some(proto::relation::RelType::GroupMap(map)) => map.transform_with_state_info.is_some(),
+        _ => false,
+    };
+    here || relation_children(rel).into_iter().any(contains_group_state)
 }
 
 pub(crate) fn relation_children(rel: &proto::Relation) -> Vec<&proto::Relation> {
@@ -5184,6 +5186,8 @@ async fn run_streaming_loop(
                 || contains_aggregate(&input_relation) && !complete_mode
                 || contains_group_state(&input_relation));
         let mut batch_watermark_ms = checkpoint_watermark_ms;
+        let group_state = contains_group_state(&input_relation);
+        let mut source_schema: Option<SchemaRef> = None;
         let mut data_batches: u64 = 0;
         let mut partial = if complete_mode || update_snapshot_mode || append_watermark.is_some() {
             innermost_aggregate(&input_relation).and_then(|aggregate| {
@@ -5205,6 +5209,9 @@ async fn run_streaming_loop(
             let mut output_rows = 0usize;
             // Collect new source rows for this trigger.
             let (new_batches, exhausted) = collect_trigger(&session, &mut source).await?;
+            if let Some(batch) = new_batches.first() {
+                source_schema = Some(batch.schema());
+            }
             // A stream-stream join's watermark (the minimum over its sides)
             // moves with each join step, even one without output rows.
             let previous_watermark_ms = checkpoint_watermark_ms;
@@ -5277,8 +5284,10 @@ async fn run_streaming_loop(
                     }
                     checkpoint_watermark_ms =
                         advance_watermark_ms(checkpoint_watermark_ms, max_event_ms, spec.delay);
+                    // Stateful Python callbacks see the watermark this batch
+                    // started with, 0 in the first, as Spark's.
                     if let Ok(mut guard) = session.current_tws_watermark_ms.lock() {
-                        *guard = checkpoint_watermark_ms;
+                        *guard = Some(filtering_watermark_ms.unwrap_or(0));
                     }
                 }
                 if let Some(watermark) = composite_watermark_ms(&source) {
@@ -5304,13 +5313,18 @@ async fn run_streaming_loop(
                     checkpoint_watermark_ms,
                 )?;
                 let deduplicated_rows: usize = deduplicated.iter().map(RecordBatch::num_rows).sum();
-                let filtered = if let Some(spec) = append_watermark.as_ref().or(update_watermark.as_ref()) {
+                let mut filtered = if let Some(spec) = append_watermark.as_ref().or(update_watermark.as_ref()) {
                     // Previously finalized event keys must never be reopened,
                     // including events exactly equal to the watermark.
                     spec.drop_late(deduplicated, filtering_watermark_ms)?
                 } else {
                     deduplicated
                 };
+                // A no-data batch still runs a group-state operator, for its
+                // timeouts: on an empty batch of the source's rows.
+                if let Some(schema) = source_schema.as_ref().filter(|_| filtered.is_empty() && group_state) {
+                    filtered.push(RecordBatch::new_empty(Arc::clone(schema)));
+                }
                 let append_batch_committed = match checkpoint.as_ref() {
                     None => false,
                     Some(checkpoint) => if let Some(output_root) = local_partitioned_file_batch_output_root(
@@ -5760,6 +5774,17 @@ fn extract_plan_specs(rel: &proto::Relation) -> (Option<WatermarkSpec>, Option<D
             }
             Some(proto::relation::RelType::SubqueryAlias(a)) => {
                 if let Some(i) = &a.input {
+                    walk(i, watermark, dedup)
+                }
+            }
+            // Stateful Python operators keep the watermark below them.
+            Some(proto::relation::RelType::ApplyInPandasWithState(a)) => {
+                if let Some(i) = &a.input {
+                    walk(i, watermark, dedup)
+                }
+            }
+            Some(proto::relation::RelType::GroupMap(g)) => {
+                if let Some(i) = &g.input {
                     walk(i, watermark, dedup)
                 }
             }

@@ -28,12 +28,6 @@ const SQL_TRANSFORM_WITH_STATE_PANDAS_INIT_STATE_UDF: i32 = 212;
 const SQL_TRANSFORM_WITH_STATE_PYTHON_ROW_UDF: i32 = 213;
 const SQL_TRANSFORM_WITH_STATE_PYTHON_ROW_INIT_STATE_UDF: i32 = 214;
 const MAX_COMMAND_BYTES: usize = 64 * 1024 * 1024;
-const MAX_ROWS: usize = 1_000_000;
-const MAX_BATCHES: usize = 100_000;
-const MAX_ARROW_BYTES: usize = 128 * 1024 * 1024;
-const MAX_GROUPS: usize = 4_096;
-const MAX_GROUP_ROWS: usize = 1_000_000;
-const MAX_GROUP_ARROW_BYTES: usize = 128 * 1024 * 1024;
 
 const PYTHON_GROUP_MAP_SCRIPT: &str = r#"
 import atexit
@@ -684,8 +678,12 @@ pub(super) struct GroupPool {
     output: crate::python_map_partitions::OutputBudget,
 }
 
-/// One group: its index in key order, the rows of each input and its key.
-type GroupJob = (usize, Vec<Vec<RecordBatch>>, Vec<ScalarValue>);
+/// One group: its index in key order, the rows of each input, its key
+/// (Arrow IPC) and its state frame (applyInPandasWithState; else empty).
+type GroupJob = (usize, Vec<Vec<RecordBatch>>, Vec<u8>, Vec<u8>);
+
+/// One group's result: its state frame (applyInPandasWithState) and rows.
+type GroupOutput = (Vec<u8>, Vec<RecordBatch>);
 
 impl GroupPool {
     pub(super) fn new(
@@ -717,13 +715,23 @@ impl GroupPool {
         &self,
         groups: impl Iterator<Item = Result<(Vec<ScalarValue>, Vec<Vec<RecordBatch>>), ConnectError>>,
     ) -> Result<Vec<RecordBatch>, ConnectError> {
+        let jobs = groups.map(|group| group.and_then(|(key, sides)| Ok((encode_group_key(&key)?, sides, Vec::new()))));
+        Ok(self.run_jobs(jobs)?.into_iter().flat_map(|(_, batches)| batches).collect())
+    }
+
+    /// Each job's output, in job order. A job: key (Arrow IPC), the rows of
+    /// each input and a state frame.
+    fn run_jobs(
+        &self,
+        groups: impl Iterator<Item = Result<(Vec<u8>, Vec<Vec<RecordBatch>>, Vec<u8>), ConnectError>>,
+    ) -> Result<Vec<GroupOutput>, ConnectError> {
         let workers = crate::python_map_partitions::python_worker_concurrency();
         std::thread::scope(|scope| {
             let mut senders: Vec<std::sync::mpsc::SyncSender<GroupJob>> = Vec::new();
             let mut handles = Vec::new();
             let mut produced = Ok(());
             for (index, group) in groups.enumerate() {
-                let (key, sides) = match group {
+                let (key, sides, state) = match group {
                     Ok(group) => group,
                     Err(error) => {
                         produced = Err(error);
@@ -737,7 +745,7 @@ impl GroupPool {
                     senders.push(sender);
                     handles.push(scope.spawn(move || self.worker(receiver)));
                 }
-                if senders[slot].send((index, sides, key)).is_err() {
+                if senders[slot].send((index, sides, key, state)).is_err() {
                     // That worker failed; its error is reported below.
                     break;
                 }
@@ -757,20 +765,19 @@ impl GroupPool {
             }
             produced?;
             outputs.sort_by_key(|(index, _)| *index);
-            Ok(outputs.into_iter().flat_map(|(_, batches)| batches).collect())
+            Ok(outputs.into_iter().map(|(_, output)| output).collect())
         })
     }
 
     /// Writes one group's frames.
-    fn write_group(&self, stdin: &mut impl Write, sides: &[Vec<RecordBatch>], key: &[ScalarValue]) -> Result<(), String> {
+    fn write_group(&self, stdin: &mut impl Write, sides: &[Vec<RecordBatch>], key: Vec<u8>, state: Vec<u8>) -> Result<(), String> {
         let mut frames = Vec::with_capacity(4);
         for (schema, rows) in self.input_schemas.iter().zip(sides) {
             let rows = self.split(schema, rows).map_err(|error| error.to_string())?;
             frames.push(encode_batches(schema, &rows).map_err(|error| error.to_string())?);
         }
-        let key = encode_group_key(key).map_err(|error| error.to_string())?;
         match self.layout {
-            Layout::Group => frames.extend([key, self.schema_ipc.clone(), Vec::new()]),
+            Layout::Group => frames.extend([key, self.schema_ipc.clone(), state]),
             Layout::Cogroup => frames.extend([key, self.schema_ipc.clone()]),
         }
         stdin.write_all(b"G").map_err(|error| error.to_string())?;
@@ -782,7 +789,7 @@ impl GroupPool {
 
     /// One Python process: feeds it the groups it receives, returns each
     /// group's output with the group's index.
-    fn worker(&self, groups: std::sync::mpsc::Receiver<GroupJob>) -> Result<Vec<(usize, Vec<RecordBatch>)>, ConnectError> {
+    fn worker(&self, groups: std::sync::mpsc::Receiver<GroupJob>) -> Result<Vec<(usize, GroupOutput)>, ConnectError> {
         let name = self.function_name.as_str();
         let failed = |detail: String| ConnectError::UnsupportedPlan(detail);
         let executable =
@@ -806,8 +813,8 @@ impl GroupPool {
                 let mut stdin = std::io::BufWriter::with_capacity(1 << 20, stdin);
                 let mut order = Vec::new();
                 write_hex(&mut stdin, &self.command).and_then(|()| stdin.write_all(b"\n")).map_err(|error| error.to_string())?;
-                for (index, sides, key) in groups {
-                    self.write_group(&mut stdin, &sides, &key)?;
+                for (index, sides, key, state) in groups {
+                    self.write_group(&mut stdin, &sides, key, state)?;
                     order.push(index);
                 }
                 stdin.write_all(b"E").and_then(|()| stdin.flush()).map_err(|error| error.to_string())?;
@@ -843,35 +850,52 @@ impl GroupPool {
         Ok(order.into_iter().zip(outputs).collect())
     }
 
-    /// Each group's output: a length-prefixed Arrow stream.
-    fn read_outputs(&self, stdout: std::process::ChildStdout) -> Result<Vec<Vec<RecordBatch>>, ConnectError> {
-        use std::io::Read;
+    /// Each group's output: a length-prefixed Arrow stream, after a
+    /// length-prefixed state frame for applyInPandasWithState.
+    fn read_outputs(&self, stdout: std::process::ChildStdout) -> Result<Vec<GroupOutput>, ConnectError> {
         let mut stdout = std::io::BufReader::with_capacity(1 << 20, stdout);
         let mut outputs = Vec::new();
         loop {
-            let mut header = [0_u8; 8];
-            match stdout.read_exact(&mut header) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(outputs),
-                Err(error) => return Err(ConnectError::UnsupportedPlan(format!("could not read Python worker output: {error}"))),
-            }
-            let length = u64::from_be_bytes(header);
-            if length > self.output.remaining() as u64 {
-                self.output.spend(usize::try_from(length).unwrap_or(usize::MAX))?;
-            }
-            // Read what arrives, not what the header claims.
-            let mut payload = Vec::new();
-            (&mut stdout)
-                .take(length)
-                .read_to_end(&mut payload)
-                .map_err(|error| ConnectError::UnsupportedPlan(format!("could not read Python worker output: {error}")))?;
-            if payload.len() as u64 != length {
-                return Err(ConnectError::UnsupportedPlan("truncated Python worker output frame".into()));
-            }
+            let state = if self.eval_type == SQL_GROUPED_MAP_PANDAS_UDF_WITH_STATE {
+                match self.read_frame(&mut stdout)? {
+                    Some(state) => state,
+                    None => return Ok(outputs),
+                }
+            } else {
+                Vec::new()
+            };
+            let Some(payload) = self.read_frame(&mut stdout)? else {
+                return if state.is_empty() { Ok(outputs) } else { Err(ConnectError::UnsupportedPlan("truncated Python worker output".into())) };
+            };
             let batches = decode_group(&self.function_name, &self.output_schema, &payload)?;
             self.output.spend(batches.iter().map(RecordBatch::get_array_memory_size).sum())?;
-            outputs.push(batches);
+            outputs.push((state, batches));
         }
+    }
+
+    /// One length-prefixed frame; `None` at the end of the stream.
+    fn read_frame(&self, stdout: &mut impl std::io::Read) -> Result<Option<Vec<u8>>, ConnectError> {
+        use std::io::Read;
+        let mut header = [0_u8; 8];
+        match stdout.read_exact(&mut header) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+            Err(error) => return Err(ConnectError::UnsupportedPlan(format!("could not read Python worker output: {error}"))),
+        }
+        let length = u64::from_be_bytes(header);
+        if length > self.output.remaining() as u64 {
+            self.output.spend(usize::try_from(length).unwrap_or(usize::MAX))?;
+        }
+        // Read what arrives, not what the header claims.
+        let mut payload = Vec::new();
+        stdout
+            .take(length)
+            .read_to_end(&mut payload)
+            .map_err(|error| ConnectError::UnsupportedPlan(format!("could not read Python worker output: {error}")))?;
+        if payload.len() as u64 != length {
+            return Err(ConnectError::UnsupportedPlan("truncated Python worker output frame".into()));
+        }
+        Ok(Some(payload))
     }
 
     /// A group's rows as maxRecordsPerBatch-row batches (one if unlimited).
@@ -925,9 +949,6 @@ async fn collect_group_rows(
     let mut source_batches = Vec::new();
     let mut group_rows: Vec<GroupRows> = Vec::new();
     let mut group_indices = HashMap::<GroupKey, usize>::new();
-    let mut total_rows = 0_usize;
-    let mut total_batches = 0_usize;
-    let mut total_bytes = 0_usize;
     for (partition_index, (partition, key_partition)) in
         input_partitions.iter().zip(&key_batches).enumerate()
     {
@@ -959,15 +980,6 @@ async fn collect_group_rows(
         }
         let mut key_index = 0_usize;
         for batch in partition {
-            total_rows = total_rows.saturating_add(batch.num_rows());
-            total_batches = total_batches.saturating_add(1);
-            total_bytes = total_bytes.saturating_add(batch.get_array_memory_size());
-            if total_rows > MAX_ROWS || total_batches > MAX_BATCHES || total_bytes > MAX_ARROW_BYTES
-            {
-                return Err(ConnectError::UnsupportedPlan(format!(
-                    "{label} input exceeds local limit ({MAX_ROWS} rows, {MAX_BATCHES} batches, {MAX_ARROW_BYTES} Arrow bytes)"
-                )));
-            }
             let batch_index = source_batches.len();
             for row in 0..batch.num_rows() {
                 let key = partition_keys.get(key_index).ok_or_else(|| {
@@ -979,11 +991,6 @@ async fn collect_group_rows(
                 let group_index = match group_indices.get(key) {
                     Some(index) => *index,
                     None => {
-                        if group_rows.len() >= MAX_GROUPS {
-                            return Err(ConnectError::UnsupportedPlan(format!(
-                                "{label} exceeds local limit of {MAX_GROUPS} groups"
-                            )));
-                        }
                         let index = group_rows.len();
                         group_rows.push(GroupRows {
                             key: key.clone(),
@@ -1098,19 +1105,12 @@ pub(super) async fn execute_with_state(
         let bytes = snapshots.get(&(context.clone(), format!("{STATE_PREFIX}{fingerprint}")))?;
         serde_json::from_slice(bytes).ok()
     };
-    let schema_ipc = encode_schema(&output_schema)?;
-    // (fingerprint, key IPC, input IPC, timed out)
-    let mut calls: Vec<(String, Vec<u8>, Vec<u8>, bool)> = Vec::new();
+    // (fingerprint, key IPC, rows, timed out)
+    let mut calls: Vec<(String, Vec<u8>, Vec<RecordBatch>, bool)> = Vec::new();
     for group in &group_rows {
         let batches = group_record_batches(&input_schema, &source_batches, &group.rows)?;
-        let (input_ipc, input_rows, input_bytes) = encode_group(&input_schema, &batches)?;
-        if input_rows > MAX_GROUP_ROWS || input_bytes > MAX_GROUP_ARROW_BYTES {
-            return Err(ConnectError::UnsupportedPlan(format!(
-                "applyInPandasWithState group exceeds local limit ({MAX_GROUP_ROWS} rows, {MAX_GROUP_ARROW_BYTES} Arrow bytes)"
-            )));
-        }
         let key_ipc = encode_group_key(&group.key.0)?;
-        calls.push((format!("{:?}", group.key.0), key_ipc, input_ipc, false));
+        calls.push((format!("{:?}", group.key.0), key_ipc, batches, false));
     }
     // Groups without new data whose timeout passed are called with an empty
     // iterator and `hasTimedOut`, as Spark's FlatMapGroupsWithStateExec does.
@@ -1140,37 +1140,40 @@ pub(super) async fn execute_with_state(
             }
         }
         timed_out.sort();
-        let (empty_ipc, _, _) = encode_group(&input_schema, &[])?;
         for (fingerprint, key_ipc) in timed_out {
-            calls.push((fingerprint, key_ipc, empty_ipc.clone(), true));
+            calls.push((fingerprint, key_ipc, Vec::new(), true));
         }
     }
+    let jobs = calls
+        .iter()
+        .map(|(fingerprint, key_ipc, batches, timed_out)| {
+            let previous = stored_state(fingerprint);
+            let state_json = serde_json::json!({
+                "value_hex": previous.as_ref().and_then(|state| state.get("value_hex").cloned()),
+                "timeout_conf": timeout_conf,
+                "timed_out": timed_out,
+                "watermark_ms": watermark_ms,
+                "processing_ms": processing_ms,
+            });
+            (key_ipc.clone(), vec![batches.clone()], state_json.to_string().into_bytes())
+        })
+        .collect::<Vec<_>>();
+    let pool = GroupPool::new(
+        session,
+        PYTHON_GROUP_MAP_SCRIPT,
+        Layout::Group,
+        function.function_name.clone(),
+        python,
+        vec![Arc::clone(&input_schema)],
+        Arc::clone(&output_schema),
+    )?;
+    let results = tokio::task::spawn_blocking(move || pool.run_jobs(jobs.into_iter().map(Ok)))
+        .await
+        .map_err(|error| ConnectError::UnsupportedPlan(format!("applyInPandasWithState workers panicked: {error}")))??;
     let mut output_batches = Vec::new();
-    let mut total_output_rows = 0_usize;
-    let mut total_output_bytes = 0_usize;
-    let mut total_output_batches = 0_usize;
     let mut new_states: Vec<(String, Option<Vec<u8>>)> = Vec::new();
-    for (fingerprint, key_ipc, input_ipc, timed_out) in calls {
-        let previous = stored_state(&fingerprint);
-        let state_json = serde_json::json!({
-            "value_hex": previous.as_ref().and_then(|state| state.get("value_hex").cloned()),
-            "timeout_conf": timeout_conf,
-            "timed_out": timed_out,
-            "watermark_ms": watermark_ms,
-            "processing_ms": processing_ms,
-        });
-        let output = run_worker(
-            &function.function_name,
-            &python.command,
-            &python.python_ver,
-            python.eval_type,
-            &input_ipc,
-            &key_ipc,
-            &schema_ipc,
-            state_json.to_string().as_bytes(),
-        )?;
-        let (state_out, output_ipc) = split_state_frame(&output)?;
-        let state_out: serde_json::Value = serde_json::from_slice(state_out).map_err(|error| {
+    for ((fingerprint, key_ipc, _, _), (state_out, group_output)) in calls.into_iter().zip(results) {
+        let state_out: serde_json::Value = serde_json::from_slice(&state_out).map_err(|error| {
             ConnectError::UnsupportedPlan(format!(
                 "applyInPandasWithState worker returned invalid state: {error}"
             ))
@@ -1188,21 +1191,7 @@ pub(super) async fn execute_with_state(
                 .into_bytes()
             });
         new_states.push((fingerprint, saved));
-        let group_output = decode_group(&function.function_name, &output_schema, output_ipc)?;
-        for batch in group_output {
-            total_output_rows = total_output_rows.saturating_add(batch.num_rows());
-            total_output_bytes = total_output_bytes.saturating_add(batch.get_array_memory_size());
-            total_output_batches = total_output_batches.saturating_add(1);
-            if total_output_rows > MAX_ROWS
-                || total_output_bytes > MAX_ARROW_BYTES
-                || total_output_batches > MAX_BATCHES
-            {
-                return Err(ConnectError::UnsupportedPlan(format!(
-                    "applyInPandasWithState output exceeds local limit ({MAX_ROWS} rows, {MAX_BATCHES} batches, {MAX_ARROW_BYTES} Arrow bytes)"
-                )));
-            }
-            output_batches.push(batch);
-        }
+        output_batches.extend(group_output);
     }
     if let Some(context) = &query_context {
         let mut snapshots = session.tws_snapshots.write().map_err(|_| {
@@ -1224,15 +1213,6 @@ pub(super) async fn execute_with_state(
         .sql
         .read_batches(output_schema, vec![output_batches])
         .map_err(ConnectError::Sql)
-}
-
-fn split_state_frame(output: &[u8]) -> Result<(&[u8], &[u8]), ConnectError> {
-    let invalid =
-        || ConnectError::UnsupportedPlan("applyInPandasWithState worker output has no state".into());
-    let header: [u8; 8] = output.get(..8).ok_or_else(invalid)?.try_into().map_err(|_| invalid())?;
-    let length = usize::try_from(u64::from_be_bytes(header)).map_err(|_| invalid())?;
-    let end = 8usize.checked_add(length).filter(|end| *end <= output.len()).ok_or_else(invalid)?;
-    Ok((&output[8..end], &output[end..]))
 }
 
 fn hex_encode(bytes: &[u8]) -> String {
@@ -1304,19 +1284,9 @@ pub(super) fn encode_group(
         for batch in batches {
             rows = rows.saturating_add(batch.num_rows());
             bytes = bytes.saturating_add(batch.get_array_memory_size());
-            if rows > MAX_GROUP_ROWS || bytes > MAX_GROUP_ARROW_BYTES {
-                return Err(ConnectError::UnsupportedPlan(format!(
-                    "GroupMap group exceeds local limit ({MAX_GROUP_ROWS} rows, {MAX_GROUP_ARROW_BYTES} Arrow bytes)"
-                )));
-            }
             writer.write(batch)?;
         }
         writer.finish()?;
-    }
-    if output.len() > MAX_GROUP_ARROW_BYTES {
-        return Err(ConnectError::UnsupportedPlan(format!(
-            "GroupMap input IPC exceeds local limit of {MAX_GROUP_ARROW_BYTES} bytes"
-        )));
     }
     Ok((output, rows, bytes))
 }
@@ -1355,11 +1325,6 @@ pub(super) fn encode_group_key(values: &[ScalarValue]) -> Result<Vec<u8>, Connec
         writer.write(&batch)?;
         writer.finish()?;
     }
-    if output.len() > MAX_GROUP_ARROW_BYTES {
-        return Err(ConnectError::UnsupportedPlan(format!(
-            "GroupMap key IPC exceeds local limit of {MAX_GROUP_ARROW_BYTES} bytes"
-        )));
-    }
     Ok(output)
 }
 
@@ -1377,87 +1342,6 @@ pub(super) fn decode_group(
     reader
         .map(|batch| batch.map_err(ConnectError::Arrow))
         .collect()
-}
-
-fn run_worker(
-    function_name: &str,
-    command: &[u8],
-    python_version: &str,
-    eval_type: i32,
-    input_ipc: &[u8],
-    key_ipc: &[u8],
-    schema_ipc: &[u8],
-    state_json: &[u8],
-) -> Result<Vec<u8>, ConnectError> {
-    let executable =
-        std::env::var_os("SPARK_RUST_PYTHON_EXECUTABLE").unwrap_or_else(|| "python3".into());
-    let mut child = crate::python_udf::worker_command(&executable)
-        .arg("-c")
-        .arg(PYTHON_GROUP_MAP_SCRIPT)
-        .arg(python_version)
-        .arg(eval_type.to_string())
-        .arg(MAX_GROUP_ARROW_BYTES.to_string())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|error| {
-            ConnectError::UnsupportedPlan(format!(
-                "could not start Python GroupMap worker for {function_name}: {error}"
-            ))
-        })?;
-    let Some(mut stdin) = child.stdin.take() else {
-        return Err(ConnectError::UnsupportedPlan(
-            "Python GroupMap worker has no stdin".into(),
-        ));
-    };
-    write_hex(&mut stdin, command).map_err(|error| {
-        ConnectError::UnsupportedPlan(format!(
-            "could not write Python GroupMap command for {function_name}: {error}"
-        ))
-    })?;
-    stdin
-        .write_all(b"\nG")
-        .and_then(|_| write_frame(&mut stdin, input_ipc))
-        .and_then(|_| write_frame(&mut stdin, key_ipc))
-        .and_then(|_| write_frame(&mut stdin, schema_ipc))
-        .and_then(|_| write_frame(&mut stdin, state_json))
-        .and_then(|_| stdin.write_all(b"E"))
-        .map_err(|error| {
-            ConnectError::UnsupportedPlan(format!(
-                "could not write Python GroupMap input for {function_name}: {error}"
-            ))
-        })?;
-    drop(stdin);
-    let output = child.wait_with_output().map_err(|error| {
-        ConnectError::UnsupportedPlan(format!(
-            "could not wait for Python GroupMap worker {function_name}: {error}"
-        ))
-    })?;
-    if !output.status.success() {
-        let message = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-        return Err(ConnectError::UnsupportedPlan(crate::python_udf::python_exception(&message).unwrap_or_else(|| format!(
-            "Python GroupMap worker {function_name} failed: {message}"
-        ))));
-    }
-    if output.stdout.len() > MAX_GROUP_ARROW_BYTES {
-        return Err(ConnectError::UnsupportedPlan(format!(
-            "Python GroupMap output exceeds local limit of {MAX_GROUP_ARROW_BYTES} bytes"
-        )));
-    }
-    // The worker frames the group's Arrow stream (after the state frame of
-    // applyInPandasWithState); callers take it bare.
-    let mut stdout = output.stdout;
-    let at = if eval_type == SQL_GROUPED_MAP_PANDAS_UDF_WITH_STATE {
-        split_state_frame(&stdout)?.0.len() + 8
-    } else {
-        0
-    };
-    if stdout.len() < at + 8 {
-        return Err(ConnectError::UnsupportedPlan(format!("Python GroupMap worker {function_name} returned no output")));
-    }
-    stdout.drain(at..at + 8);
-    Ok(stdout)
 }
 
 fn write_frame(writer: &mut impl Write, payload: &[u8]) -> std::io::Result<()> {
@@ -1646,30 +1530,36 @@ try:
                     processor.handleInitialState(key, Row(**d), tv)
             else:
                 processor.handleInitialState(key, itable.to_pandas(), tv)
+        # As Spark's TransformWithStateExec: new rows first, then the timers
+        # that expired; a key without new rows only has its timers run.
+        if not group.get("timer_only"):
+            table = pa.ipc.open_stream(io.BytesIO(base64.b64decode(group["input_ipc_b64"]))).read_all()
+            if is_row:
+                rows_in = [Row(**d) for d in table.to_pylist()]
+                out_batches.extend(_collect_rows(processor.handleInputRows(key, iter(rows_in), tv)))
+            else:
+                pdf = table.to_pandas()
+                out_batches.extend(_collect_pandas(processor.handleInputRows(key, iter([pdf]), tv)))
         threshold = meta["watermark_ms"] if meta["time_mode"] == "event" else meta["processing_ms"]
         if threshold is not None:
             expired = sorted(t for t in store["timers"] if t <= threshold)
             store["timers"] = [t for t in store["timers"] if t > threshold]
             for ts in expired:
                 out_batches.extend(_collect(processor.handleExpiredTimer(key, tv, _ExpiredTimerInfo(ts))))
-        table = pa.ipc.open_stream(io.BytesIO(base64.b64decode(group["input_ipc_b64"]))).read_all()
-        if is_row:
-            rows_in = [Row(**d) for d in table.to_pylist()]
-            out_batches.extend(_collect_rows(processor.handleInputRows(key, iter(rows_in), tv)))
-        else:
-            pdf = table.to_pandas()
-            out_batches.extend(_collect_pandas(processor.handleInputRows(key, iter([pdf]), tv)))
         buf = io.BytesIO()
         with pa.ipc.new_stream(buf, output_schema) as writer:
             for b in out_batches:
                 writer.write_batch(b)
-        out_groups.append({"state_hex": cloudpickle.dumps(store).hex(), "output_ipc_b64": base64.b64encode(buf.getvalue()).decode()})
+        out_groups.append({"state_hex": cloudpickle.dumps(store).hex(), "output_ipc_b64": base64.b64encode(buf.getvalue()).decode(), "next_timer": min(store["timers"]) if store["timers"] else None})
     print(json.dumps({"groups": out_groups}), flush=True)
 except BaseException:
     traceback.print_exc()
     os._exit(1)
 os._exit(0)
 "#;
+
+/// Snapshot name prefix of a transformWithState key's `{key, next_timer}`.
+const TWS_KEY_PREFIX: &str = "transformWithState key\u{0}";
 
 fn tws_key_json_value(value: &ScalarValue) -> serde_json::Value {
     match value {
@@ -1780,6 +1670,15 @@ async fn execute_tws(
     session: &ConnectSession,
     plan: &proto::GroupMap,
 ) -> Result<NativeQuery, ConnectError> {
+    let provider = session
+        .sql
+        .get_spark_config("spark.sql.streaming.stateStore.providerClass")
+        .unwrap_or_default();
+    if provider != "org.apache.spark.sql.execution.streaming.state.RocksDBStateStoreProvider" {
+        return Err(ConnectError::UnsupportedPlan(format!(
+            "[UNSUPPORTED_FEATURE.STORE_BACKEND_NOT_SUPPORTED_FOR_TWS] The feature is not supported: Store backend {provider} is not supported by TransformWithState operator. Please use RocksDBStateStoreProvider. SQLSTATE: 0A000"
+        )));
+    }
     let info = plan.transform_with_state_info.as_ref().ok_or_else(|| {
         ConnectError::UnsupportedPlan(
             "transformWithState requires transform_with_state_info".into(),
@@ -1972,15 +1871,11 @@ async fn execute_tws(
     let schema_ipc = encode_schema(&output_schema)?;
     let mut groups_meta: Vec<serde_json::Value> = Vec::with_capacity(group_rows.len());
     let mut fingerprints: Vec<String> = Vec::with_capacity(group_rows.len());
+    let mut key_values: Vec<serde_json::Value> = Vec::with_capacity(group_rows.len());
     for group in &group_rows {
         let fingerprint = format!("{:?}", group.key.0);
         let batches = group_record_batches(&input_schema, &source_batches, &group.rows)?;
-        let (input_ipc, input_rows, input_bytes) = encode_group(&input_schema, &batches)?;
-        if input_rows > MAX_GROUP_ROWS || input_bytes > MAX_GROUP_ARROW_BYTES {
-            return Err(ConnectError::UnsupportedPlan(format!(
-                "transformWithState group exceeds local limit ({MAX_GROUP_ROWS} rows, {MAX_GROUP_ARROW_BYTES} Arrow bytes)"
-            )));
-        }
+        let (input_ipc, _, _) = encode_group(&input_schema, &batches)?;
         let state_hex = {
             let snapshots = session.tws_snapshots.read().map_err(|_| {
                 ConnectError::UnsupportedPlan("transformWithState registry lock is poisoned".into())
@@ -1997,6 +1892,7 @@ async fn execute_tws(
             }
             None => None,
         };
+        key_values.push(serde_json::Value::Array(group.key.0.iter().map(tws_key_json_value).collect()));
         groups_meta.push(serde_json::json!({
             "key_names": key_names,
             "key_values": group.key.0.iter().map(tws_key_json_value).collect::<Vec<_>>(),
@@ -2005,6 +1901,42 @@ async fn execute_tws(
             "state_hex": state_hex,
         }));
         fingerprints.push(fingerprint);
+    }
+    // Keys without new rows whose next timer is due run their timers too.
+    let threshold = if time_mode == "event" { watermark_ms } else { Some(processing_ms) };
+    if let Some(threshold) = threshold {
+        let snapshots = session.tws_snapshots.read().map_err(|_| {
+            ConnectError::UnsupportedPlan("transformWithState registry lock is poisoned".into())
+        })?;
+        let seen = fingerprints.iter().cloned().collect::<std::collections::HashSet<_>>();
+        let mut due = snapshots
+            .iter()
+            .filter(|((query, _), _)| *query == query_context)
+            .filter_map(|((_, name), bytes)| {
+                let fingerprint = name.strip_prefix(TWS_KEY_PREFIX)?;
+                let entry: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+                let next = entry.get("next_timer")?.as_i64()?;
+                if next > threshold || seen.contains(fingerprint) {
+                    return None;
+                }
+                let state = snapshots.get(&(query_context.clone(), fingerprint.to_owned()))?;
+                Some((fingerprint.to_owned(), entry.get("key")?.clone(), hex_encode(state)))
+            })
+            .collect::<Vec<_>>();
+        due.sort_by(|left, right| left.0.cmp(&right.0));
+        let (empty_ipc, _, _) = encode_group(&input_schema, &[])?;
+        for (fingerprint, key, state_hex) in due {
+            groups_meta.push(serde_json::json!({
+                "key_names": key_names,
+                "key_values": key,
+                "input_ipc_b64": base64_encode(&empty_ipc),
+                "initial_ipc_b64": null,
+                "state_hex": state_hex,
+                "timer_only": true,
+            }));
+            fingerprints.push(fingerprint);
+            key_values.push(key);
+        }
     }
     let meta = serde_json::json!({
         "eval_type": python.eval_type,
@@ -2049,13 +1981,19 @@ async fn execute_tws(
         let mut snapshots = session.tws_snapshots.write().map_err(|_| {
             ConnectError::UnsupportedPlan("transformWithState registry lock is poisoned".into())
         })?;
-        for (fingerprint, group_result) in fingerprints.iter().zip(result_groups.iter()) {
+        for ((fingerprint, group_result), key) in fingerprints.iter().zip(result_groups.iter()).zip(&key_values) {
             if let Some(state_hex) = group_result.pointer("/state_hex").and_then(|v| v.as_str()) {
                 let bytes = (0..state_hex.len())
                     .step_by(2)
                     .filter_map(|i| u8::from_str_radix(state_hex.get(i..i + 2)?, 16).ok())
                     .collect::<Vec<u8>>();
                 snapshots.insert((query_context.clone(), fingerprint.clone()), bytes);
+                // The key and its next timer, for batches without its rows.
+                let entry = serde_json::json!({ "key": key, "next_timer": group_result.get("next_timer") });
+                snapshots.insert(
+                    (query_context.clone(), format!("{TWS_KEY_PREFIX}{fingerprint}")),
+                    entry.to_string().into_bytes(),
+                );
             }
         }
     }

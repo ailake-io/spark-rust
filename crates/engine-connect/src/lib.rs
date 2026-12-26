@@ -1280,6 +1280,32 @@ impl ConnectSession {
                 }
             }
         }
+        // Python callbacks run when planned: their schema is the declared one.
+        let python_output = |function: Option<&proto::CommonInlineUserDefinedFunction>| {
+            match function.and_then(|f| f.function.as_ref()) {
+                Some(proto::common_inline_user_defined_function::Function::PythonUdf(python)) => {
+                    python.output_type.clone()
+                }
+                _ => None,
+            }
+        };
+        let declared = match &relation.rel_type {
+            Some(proto::relation::RelType::GroupMap(map)) => map
+                .transform_with_state_info
+                .as_ref()
+                .and_then(|info| info.output_schema.clone())
+                .or_else(|| python_output(map.func.as_ref())),
+            Some(proto::relation::RelType::CoGroupMap(map)) => python_output(map.func.as_ref()),
+            _ => None,
+        };
+        if let Some(output) = declared {
+            if let ArrowDataType::Struct(fields) = connect_data_type(&output)? {
+                return empty(Arc::new(Schema::new(fields)));
+            }
+        }
+        if let Some(proto::relation::RelType::ApplyInPandasWithState(map)) = &relation.rel_type {
+            return empty(parse_spark_schema(&map.output_schema)?);
+        }
         let mut result = relation.clone();
         macro_rules! input {
             ($node:expr) => {
