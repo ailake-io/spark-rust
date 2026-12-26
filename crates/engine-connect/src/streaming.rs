@@ -4099,6 +4099,10 @@ impl ConnectSession {
                 Some(proto::streaming_foreach_function::Function::PythonFunction(py)) => {
                     Some((py.command.clone(), py.python_ver.clone()))
                 }
+                // JVM clients' functions run on the JVM bridge.
+                Some(proto::streaming_foreach_function::Function::ScalaFunction(scala)) => {
+                    Some((scala.payload.clone(), SCALA_FUNCTION.to_owned()))
+                }
                 _ => None,
             });
         let foreach_writer = start
@@ -4107,6 +4111,9 @@ impl ConnectSession {
             .and_then(|f| match &f.function {
                 Some(proto::streaming_foreach_function::Function::PythonFunction(py)) => {
                     Some((py.command.clone(), py.python_ver.clone()))
+                }
+                Some(proto::streaming_foreach_function::Function::ScalaFunction(scala)) => {
+                    Some((scala.payload.clone(), SCALA_FUNCTION.to_owned()))
                 }
                 _ => None,
             });
@@ -6209,9 +6216,15 @@ async fn write_sink(
         return Ok(());
     }
     if let Some((command, python_ver)) = foreach_batch {
+        if python_ver == SCALA_FUNCTION {
+            return run_scala_foreach(session, "scala_foreach_batch:", command, batch_id, &batches).await;
+        }
         return run_foreach_worker(command, python_ver, true, batch_id, &batches).await;
     }
     if let Some((command, python_ver)) = foreach_writer {
+        if python_ver == SCALA_FUNCTION {
+            return run_scala_foreach(session, "scala_foreach_writer:", command, batch_id, &batches).await;
+        }
         return run_foreach_worker(command, python_ver, false, batch_id, &batches).await;
     }
     if let Some(output_root) = partitioned_root {
@@ -7264,6 +7277,58 @@ if spark is not None:
         pass
 os._exit(0)
 "#;
+
+/// Marks a JVM client's foreach function (its payload is a serialized
+/// `UdfPacket`, run by the JVM bridge) among the Python ones.
+const SCALA_FUNCTION: &str = "__scala__";
+
+/// A Scala/Java `foreachBatch` function or `foreach` writer: the JVM bridge
+/// calls it with the batch as a DataFrame of a Spark Connect session to
+/// this engine (as Spark's StreamingForeachBatchHelper / ForeachWriterTable
+/// call them with the batch).
+async fn run_scala_foreach(
+    _session: &ConnectSession,
+    operation: &str,
+    payload: &[u8],
+    batch_id: u64,
+    batches: &[RecordBatch],
+) -> Result<(), ConnectError> {
+    use base64::Engine as _;
+    let url = std::env::var("SPARK_RUST_CONNECT_URL").map_err(|_| {
+        ConnectError::UnsupportedPlan("SPARK_RUST_CONNECT_URL is not set; cannot run foreachBatch".into())
+    })?;
+    let batches = batches
+        .iter()
+        .map(crate::jvm_plugin::plain_string_types)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(ConnectError::Sql)?;
+    let schema = batches[0].schema();
+    let mut ipc = Vec::new();
+    {
+        let mut writer = datafusion::arrow::ipc::writer::StreamWriter::try_new(&mut ipc, &schema)?;
+        for batch in &batches {
+            writer.write(batch)?;
+        }
+        writer.finish()?;
+    }
+    let config = serde_json::json!({
+        "payload": base64::engine::general_purpose::STANDARD.encode(payload),
+        "url": url,
+        "batchId": batch_id,
+    });
+    crate::jvm_plugin::invoke_bridge_aux(
+        &crate::jvm_plugin::bridge_endpoint(),
+        operation,
+        ipc,
+        serde_json::to_vec(&config).unwrap_or_default(),
+    )
+    .await
+    .map(|_| ())
+    .map_err(|error| match error.find(crate::JVM_EXCEPTION_PREFIX) {
+        Some(at) => ConnectError::UnsupportedPlan(error[at..].to_owned()),
+        None => ConnectError::UnsupportedPlan(format!("foreachBatch function failed: {error}")),
+    })
+}
 
 async fn run_foreach_worker(
     command: &[u8],

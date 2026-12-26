@@ -98,6 +98,28 @@ fn authorized(message: InvokeRequest) -> tonic::Request<InvokeRequest> {
     request
 }
 
+/// The Spark Connect JVM client jar of SPARK_HOME (jars/connect-repl),
+/// which Scala streaming functions run on, unless
+/// SPARK_RUST_PLUGIN_CONNECT_CLIENT names one.
+fn connect_client_classpath() -> String {
+    if let Ok(given) = std::env::var("SPARK_RUST_PLUGIN_CONNECT_CLIENT") {
+        return given;
+    }
+    let mut entries: Vec<String> = Vec::new();
+    if let Some(home) = std::env::var_os("SPARK_HOME") {
+        let repl = std::path::Path::new(&home).join("jars").join("connect-repl");
+        if let Ok(files) = std::fs::read_dir(&repl) {
+            for file in files.flatten() {
+                let name = file.file_name().to_string_lossy().into_owned();
+                if name.starts_with("spark-connect-client-jvm") && name.ends_with(".jar") {
+                    entries.push(file.path().to_string_lossy().into_owned());
+                }
+            }
+        }
+    }
+    entries.join(":")
+}
+
 /// The bridge process this engine started, if any.
 static STARTED_BRIDGE: std::sync::Mutex<Option<std::process::Child>> = std::sync::Mutex::new(None);
 
@@ -131,6 +153,15 @@ fn start_bridge(endpoint: &str) -> Result<bool, String> {
         .env("SPARK_RUST_PLUGIN_PORT", port)
         .env("SPARK_RUST_PLUGIN_TOKEN", bridge_token())
         .env("SPARK_RUST_PLUGIN_PARENT_PID", std::process::id().to_string())
+        // Classes uploaded with addArtifact (Scala REPL lambdas).
+        .env(
+            "SPARK_RUST_PLUGIN_CLASS_DIR",
+            crate::server::private_artifact_root()
+                .map_err(|e| e.message().to_owned())?
+                .join("classes"),
+        )
+        // The Spark Connect JVM client, for Scala foreachBatch functions.
+        .env("SPARK_RUST_PLUGIN_CONNECT_CLIENT", connect_client_classpath())
         // JARs uploaded with spark.addArtifacts / ADD JAR, from the checked
         // private artifact directory.
         .env(

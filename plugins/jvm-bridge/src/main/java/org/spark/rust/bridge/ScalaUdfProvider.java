@@ -140,7 +140,7 @@ public final class ScalaUdfProvider implements OperationProvider {
                 "UDF function " + cls.getName() + " has no apply/call method taking " + arity + " arguments");
     }
 
-    private static Object deserializePayload(ClassLoader loader, byte[] auxPayload)
+    static Object deserializePayload(ClassLoader loader, byte[] auxPayload)
             throws Exception {
         try {
             return deserializeKryo(loader, auxPayload);

@@ -6,3 +6,4 @@ org.spark.rust.bridge.FunctionClassProvider
 org.spark.rust.bridge.ReflectProvider
 org.spark.rust.bridge.ImageDecodeProvider
 org.spark.rust.bridge.HadoopProvider
+org.spark.rust.bridge.ScalaForeachProvider

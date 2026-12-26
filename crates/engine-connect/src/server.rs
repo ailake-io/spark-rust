@@ -897,6 +897,9 @@ fn spark_status(code: tonic::Code, message: String) -> Status {
 fn spark_display_config_default(key: &str) -> Option<String> {
     Some(
         match key {
+            // Spark Connect defaults; clients compress plans above the threshold.
+            "spark.connect.session.planCompression.threshold" => "10485760",
+            "spark.connect.session.planCompression.defaultAlgorithm" => "ZSTD",
             "spark.sql.repl.eagerEval.enabled" => "false",
             "spark.sql.repl.eagerEval.maxNumRows" => "20",
             "spark.sql.repl.eagerEval.truncate" => "20",
@@ -2425,16 +2428,7 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
                         .map_err(connect_status)?
                         .or_else(|| configs.get(&key).filter(|_| session.connect.is_config_set(&key)).cloned())
                         .or_else(|| session.connect.sql_session().get_spark_config(&key))
-                        .or_else(|| match key.as_str() {
-                            // Spark Connect defaults; PySpark compresses plans above the threshold.
-                            "spark.connect.session.planCompression.threshold" => {
-                                Some("10485760".to_owned())
-                            }
-                            "spark.connect.session.planCompression.defaultAlgorithm" => {
-                                Some("ZSTD".to_owned())
-                            }
-                            _ => spark_display_config_default(&key),
-                        })
+                        .or_else(|| spark_display_config_default(&key))
                         .ok_or_else(|| {
                             spark_status(
                                 tonic::Code::NotFound,

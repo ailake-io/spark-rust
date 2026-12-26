@@ -76,6 +76,11 @@ public final class JavaScalarUdfProvider implements OperationProvider {
                 }
             }
             entries.addAll(jars);
+            // Class files uploaded with addArtifact (Scala REPL lambdas).
+            String classDir = System.getenv("SPARK_RUST_PLUGIN_CLASS_DIR");
+            if (classDir != null && !classDir.isBlank()) {
+                entries.add(classDir.endsWith("/") ? classDir : classDir + "/");
+            }
             for (String entry : entries) {
                 try {
                     urls.add(Path.of(entry).toUri().toURL());
@@ -94,7 +99,7 @@ public final class JavaScalarUdfProvider implements OperationProvider {
         }
     }
 
-    private static List<String> jarDirEntries() {
+    static List<String> jarDirEntries() {
         String dir = System.getenv("SPARK_RUST_PLUGIN_JAR_DIR");
         if (dir == null || dir.isBlank()) {
             return List.of();
