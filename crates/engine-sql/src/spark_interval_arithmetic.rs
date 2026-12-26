@@ -152,10 +152,21 @@ impl ScalarUDFImpl for SparkMakeIntervalFunction {
             .iter()
             .map(|f| f.data_type().clone())
             .collect();
+        // Spark casts a seconds column to DECIMAL(18, 6); a cast that may
+        // overflow (bigint, floating point, wider decimals) is nullable.
+        // Literals here are folded constants (`1` arrives as Int64).
+        let secs_may_overflow = args.scalar_arguments.get(6).is_some_and(|s| s.is_none())
+            && args.arg_fields.get(6).is_some_and(|f| match f.data_type() {
+                DataType::Int64 | DataType::UInt64 | DataType::Float32 | DataType::Float64 => true,
+                DataType::Decimal128(p, s) | DataType::Decimal256(p, s) => {
+                    i16::from(*p) - i16::from(*s) > 12 || *s > 6
+                }
+                _ => false,
+            });
         Ok(Arc::new(Field::new(
             self.name(),
             self.return_type(&types)?,
-            args.arg_fields.iter().any(|f| f.is_nullable()),
+            secs_may_overflow || args.arg_fields.iter().any(|f| f.is_nullable()),
         )))
     }
 
