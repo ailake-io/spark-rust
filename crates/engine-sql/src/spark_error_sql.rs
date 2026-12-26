@@ -842,7 +842,7 @@ pub(crate) fn group_by_is_empty(select: &Select) -> bool {
     matches!(&select.group_by, GroupByExpr::Expressions(exprs, _) if exprs.is_empty())
 }
 
-fn is_aggregate(function: &Function) -> bool {
+pub(crate) fn is_aggregate(function: &Function) -> bool {
     function.over.is_none() && AGGREGATES.contains(&format!(" {} ", function_name(function)))
 }
 

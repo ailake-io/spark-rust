@@ -22035,10 +22035,17 @@ impl NativeSession {
 
     /// [`Self::sql`] for text whose literals are already normalized.
     async fn sql_normalized_with_lateral(&self, query: &str) -> Result<NativeQuery> {
-        let result = self.sql_normalized(query).await;
         if !query.to_ascii_lowercase().contains("lateral") {
-            return result;
+            return self.sql_normalized(query).await;
         }
+        // Spark's decorrelation first where DataFusion's own refuses the
+        // shape or loses a count's empty groups (aggregates, LIMIT).
+        if spark_lateral::split(query).is_some_and(|lateral| lateral.aggregates_or_limits()) {
+            if let Some(query) = Box::pin(self.lateral_decorrelated(query)).await? {
+                return Ok(query);
+            }
+        }
+        let result = self.sql_normalized(query).await;
         // Correlated LATERAL subqueries DataFusion cannot decorrelate fail
         // at physical planning: run them per outer binding instead.
         let undecorrelated = |error: &DataFusionError| {
@@ -22056,11 +22063,59 @@ impl NativeSession {
             Err(error) => undecorrelated(error),
         };
         if fallback {
+            if let Some(query) = Box::pin(self.lateral_decorrelated(query)).await? {
+                return Ok(query);
+            }
             if let Some(query) = Box::pin(self.lateral_by_binding(query)).await? {
                 return Ok(query);
             }
         }
         result
+    }
+
+    /// See [`spark_lateral::Lateral::decorrelate`]: the subquery runs once,
+    /// over the distinct outer values, and joins the left side on them.
+    /// `None` when the shape is not covered or the plan fails (the
+    /// per-binding path then runs).
+    async fn lateral_decorrelated(&self, query: &str) -> Result<Option<NativeQuery>> {
+        let Some(lateral) = spark_lateral::split(query) else {
+            return Ok(None);
+        };
+        let Ok(left) = Box::pin(self.sql_normalized_with_lateral(&lateral.left_sql)).await else {
+            return Ok(None);
+        };
+        let mut left_columns: Vec<spark_lateral::LeftColumn> = Vec::new();
+        for (qualifier, field) in left.schema().iter() {
+            if field.name() == spark_lateral::ROW_ID {
+                continue;
+            }
+            let Some(alias) = qualifier.and_then(|qualifier| {
+                lateral.left_aliases.iter().find(|alias| alias.eq_ignore_ascii_case(qualifier.table())).cloned()
+            }) else {
+                return Ok(None);
+            };
+            left_columns.push((alias, field.name().clone()));
+        }
+        let Some(right) = lateral.decorrelate(&left_columns).map_err(DataFusionError::Plan)? else {
+            return Ok(None);
+        };
+        let Ok(planned) = Box::pin(self.sql_normalized_with_lateral(&right.sql)).await else {
+            return Ok(None);
+        };
+        let fields = planned.arrow_schema().fields().iter().map(|field| field.name().clone()).collect::<Vec<_>>();
+        let Some(visible) = fields.len().checked_sub(right.hidden) else {
+            return Ok(None);
+        };
+        let Some(rewritten) = lateral.rewrite_decorrelated(&right, &left_columns, &fields[..visible]) else {
+            return Ok(None);
+        };
+        let Ok(planned) = Box::pin(self.sql_normalized_with_lateral(&rewritten)).await else {
+            return Ok(None);
+        };
+        if planned.0.clone().create_physical_plan().await.is_err() {
+            return Ok(None);
+        }
+        Ok(Some(planned))
     }
 
     /// See [`spark_lateral`]: the subquery runs once per distinct outer
