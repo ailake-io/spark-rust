@@ -191,3 +191,28 @@ fn value_shuffles_match_spark_with_cpython_311() {
         expected(&[(0, vec![None]), (8, survivors)]),
     );
 }
+
+#[test]
+fn subtract_by_key_reuses_the_shuffle_across_actions() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let observe = {
+        let calls = calls.clone();
+        move |pair| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            pair
+        }
+    };
+    let left = Rdd::parallelize(vec![("alpha", 1), ("alpha", 2), ("beta", 3)], 3)
+        .unwrap()
+        .map(observe.clone());
+    let right = Rdd::parallelize(vec![("beta", 4)], 2).unwrap().map(observe);
+    let result = left.subtract_by_key_with_partitions(&right, 13).unwrap();
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+    for _ in 0..2 {
+        assert_eq!(result.collect().unwrap(), [("alpha", 1), ("alpha", 2)]);
+        assert_eq!(calls.load(Ordering::Relaxed), 4);
+    }
+}
