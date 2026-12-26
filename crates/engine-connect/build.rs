@@ -10,6 +10,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     tonic_prost_build::configure()
         .build_server(true)
         .build_client(true)
+        // Buffered for ReattachExecute: clones share the bytes.
+        .bytes(".spark.connect.ExecutePlanResponse.ArrowBatch.data")
         .compile_protos(&["../../proto/spark/connect/base.proto"], &include_dirs)?;
     tonic_prost_build::configure()
         .build_server(true)

@@ -15,9 +15,11 @@ use uuid::Uuid;
 pub struct SparkConnectServer {
     sessions: Arc<RwLock<HashMap<(SessionOwner, String), Arc<SessionState>>>>,
     running: Arc<std::sync::Mutex<RunningOperations>>,
+    /// Reattachable executions' responses.
+    reattach: crate::reattach::Operations,
 }
 
-type SessionKey = (SessionOwner, String);
+pub(crate) type SessionKey = (SessionOwner, String);
 
 /// ExecutePlan calls in flight, by session and operation id, so Interrupt
 /// can cancel them (dropping the execution also cancels cluster jobs).
@@ -321,7 +323,7 @@ fn check_token(token: Option<&str>, mut request: Request<()>) -> Result<Request<
 /// user_id a client claims (shared token or no token). Separate variants,
 /// so no claimed user_id can name an authenticated user's sessions.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-enum SessionOwner {
+pub(crate) enum SessionOwner {
     /// User name and whether the session is restricted.
     User(String, bool),
     Claimed(String),
@@ -349,6 +351,7 @@ impl SparkConnectServer {
         Self {
             sessions: Arc::new(RwLock::new(HashMap::new())),
             running: Arc::default(),
+            reattach: Default::default(),
         }
     }
 
@@ -813,7 +816,7 @@ fn exception_override(class: &str, message: &str) -> Option<&'static [&'static s
 
 /// gRPC status carrying a `google.rpc.ErrorInfo` like Spark Connect's, so
 /// clients raise AnalysisException/ParseException/... with errorClass and SQLSTATE.
-fn spark_status(code: tonic::Code, message: String) -> Status {
+pub(crate) fn spark_status(code: tonic::Code, message: String) -> Status {
     // `[_JVM_EXCEPTION:a.B,c.D] rest`: Spark throws a.B (a subclass of c.D).
     let jvm = message
         .strip_prefix(crate::JVM_EXCEPTION_PREFIX)
@@ -1920,7 +1923,7 @@ impl SparkConnectServer {
                 response_type: Some(proto::execute_plan_response::ResponseType::ArrowBatch(
                     proto::execute_plan_response::ArrowBatch {
                         row_count,
-                        data,
+                        data: data.into(),
                         start_offset: Some(start_offset),
                         chunk_index: None,
                         num_chunks_in_batch: None,
@@ -2149,7 +2152,7 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
     type ExecutePlanStream =
         std::pin::Pin<Box<dyn tokio_stream::Stream<Item = Result<proto::ExecutePlanResponse, Status>> + Send>>;
     type ReattachExecuteStream =
-        Iter<std::vec::IntoIter<Result<proto::ExecutePlanResponse, Status>>>;
+        std::pin::Pin<Box<dyn tokio_stream::Stream<Item = Result<proto::ExecutePlanResponse, Status>> + Send>>;
 
     async fn execute_plan(
         &self,
@@ -2157,6 +2160,48 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
     ) -> Result<Response<Self::ExecutePlanStream>, Status> {
         if let Some(stream) = self.listener_bus_stream(&request)? {
             return Ok(Response::new(stream));
+        }
+        let reattachable = request.get_ref().request_options.iter().any(|option| {
+            matches!(
+                &option.request_option,
+                Some(proto::execute_plan_request::request_option::RequestOption::ReattachOptions(options))
+                    if options.reattachable
+            )
+        });
+        if reattachable {
+            // Runs apart from this RPC: a broken stream or the client's
+            // per-RPC deadline does not cancel it; ReattachExecute resumes.
+            let mut request = request;
+            let operation_id = request
+                .get_ref()
+                .operation_id
+                .clone()
+                .unwrap_or_else(|| Uuid::new_v4().to_string());
+            request.get_mut().operation_id = Some(operation_id.clone());
+            let caller = request.extensions().get::<Caller>().cloned().unwrap_or_default();
+            let key = (
+                (session_owner(&caller, request.get_ref().user_context.as_ref()), request.get_ref().session_id.clone()),
+                operation_id.clone(),
+            );
+            let Some(operation) = self.reattach.insert(key) else {
+                return Err(spark_status(
+                    tonic::Code::AlreadyExists,
+                    format!(
+                        "[INVALID_HANDLE.OPERATION_ALREADY_EXISTS] The handle {operation_id} is invalid. Operation already exists. SQLSTATE: HY000"
+                    ),
+                ));
+            };
+            let server = self.clone();
+            let running = Arc::clone(&operation);
+            tokio::spawn(async move {
+                use tokio_stream::StreamExt;
+                let items = match server.execute_plan_batch(request).await {
+                    Ok(response) => response.into_inner().collect::<Vec<_>>().await,
+                    Err(status) => vec![Err(status)],
+                };
+                running.finish(items);
+            });
+            return Ok(Response::new(Box::pin(operation.stream(0)) as Self::ExecutePlanStream));
         }
         let response = self.execute_plan_batch(request).await?;
         Ok(response.map(|stream| Box::pin(stream) as Self::ExecutePlanStream))
@@ -2851,14 +2896,12 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
             &session,
             request.client_observed_server_side_session_id.as_deref(),
         )?;
-        // Executions run synchronously to completion on ExecutePlan; a
-        // reattach therefore only needs the terminal ResultComplete marker.
-        let complete = result_complete_response(
-            &request.session_id,
-            &session.server_side_session_id,
-            &request.operation_id,
+        let key = (
+            (session_owner(&caller, request.user_context.as_ref()), request.session_id.clone()),
+            request.operation_id.clone(),
         );
-        Ok(Response::new(tokio_stream::iter(vec![Ok(complete)])))
+        let stream = self.reattach.reattach(&key, request.last_response_id.as_deref())?;
+        Ok(Response::new(Box::pin(stream) as Self::ReattachExecuteStream))
     }
 
     async fn release_execute(
@@ -2876,6 +2919,18 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
             &session,
             request.client_observed_server_side_session_id.as_deref(),
         )?;
+        let session_key = (session_owner(&caller, request.user_context.as_ref()), request.session_id.clone());
+        let until = match &request.release {
+            Some(proto::release_execute_request::Release::ReleaseUntil(until)) => Some(until.response_id.as_str()),
+            _ => None,
+        };
+        let key = (session_key.clone(), request.operation_id.clone());
+        // Releasing a running execution abandons it, as in Spark.
+        if self.reattach.release(&key, until) {
+            if let Ok(mut running) = self.running.lock() {
+                running.interrupt(&session_key, |id, _| id == request.operation_id);
+            }
+        }
         Ok(Response::new(proto::ReleaseExecuteResponse {
             session_id: request.session_id.clone(),
             server_side_session_id: session.server_side_session_id.clone(),
@@ -2898,6 +2953,7 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
             session_owner(&caller, request.user_context.as_ref()),
             request.session_id.clone(),
         );
+        self.reattach.release_session(&key);
         if let Ok(mut running) = self.running.lock() {
             running.interrupt(&key, |_, _| true);
         }

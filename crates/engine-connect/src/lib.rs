@@ -104,6 +104,7 @@ mod xml_source;
 mod json_source;
 mod csv_source;
 mod python_udf;
+mod reattach;
 mod rdd_accumulator_updates;
 mod spark_functions;
 mod spark_first_last;
