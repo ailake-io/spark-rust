@@ -49,6 +49,14 @@ enum Rule {
     Pmod,
     /// `shiftleft`/`shiftright`: STRING becomes INT.
     Shift,
+    /// `substring(STRING, INT, INT)`: a number or boolean input is its text.
+    TextSlice,
+    /// `lpad`/`rpad(STRING, INT, STRING)`.
+    Pad,
+    /// The first `n` arguments as `NumberText`, the rest STRING -> INT.
+    TextThenInt(usize),
+    /// `round`/`bround`: a STRING value becomes DOUBLE (the scale stays).
+    FirstStringToDouble,
 }
 
 const FUNCTIONS: &[(&str, Rule)] = &[
@@ -104,8 +112,27 @@ const FUNCTIONS: &[(&str, Rule)] = &[
     ("try_validate_utf8", Rule::NumberText),
     ("substring_index", Rule::SubstringIndex),
     ("slice", Rule::Slice),
-    ("substr", Rule::Slice),
-    ("substring", Rule::Slice),
+    ("substr", Rule::TextSlice),
+    ("substring", Rule::TextSlice),
+    ("lpad", Rule::Pad),
+    ("rpad", Rule::Pad),
+    ("trim", Rule::NumberText),
+    ("ltrim", Rule::NumberText),
+    ("rtrim", Rule::NumberText),
+    ("btrim", Rule::NumberText),
+    ("instr", Rule::TextThenInt(2)),
+    ("startswith", Rule::NumberText),
+    ("endswith", Rule::NumberText),
+    ("contains", Rule::NumberText),
+    ("octet_length", Rule::NumberText),
+    ("bit_length", Rule::NumberText),
+    ("reverse", Rule::NumberText),
+    ("locate", Rule::TextThenInt(2)),
+    ("left", Rule::TextThenInt(1)),
+    ("right", Rule::TextThenInt(1)),
+    ("round", Rule::FirstStringToDouble),
+    ("to_date", Rule::NumberText),
+    ("bround", Rule::FirstStringToDouble),
     ("date_add", Rule::Slice),
     ("date_sub", Rule::Slice),
     ("hex", Rule::BooleanText),
@@ -172,6 +199,22 @@ fn map_type(rule: Rule, index: usize, data_type: &DataType, args: &[DataType]) -
             }
         }
         Rule::Shift if is_string(data_type) => DataType::Int32,
+        Rule::TextSlice | Rule::Pad | Rule::TextThenInt(_) => {
+            let text = match rule {
+                Rule::TextSlice => index == 0,
+                Rule::Pad => index != 1,
+                Rule::TextThenInt(n) => index < n,
+                _ => false,
+            };
+            if text {
+                map_type(Rule::NumberText, index, data_type, args)
+            } else if is_string(data_type) {
+                DataType::Int32
+            } else {
+                data_type.clone()
+            }
+        }
+        Rule::FirstStringToDouble if index == 0 && is_string(data_type) => DataType::Float64,
         _ => data_type.clone(),
     }
 }
@@ -247,8 +290,17 @@ impl ScalarUDFImpl for SparkCoerced {
         })
     }
 
-    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+    fn invoke_with_args(&self, mut args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         let rows = args.number_rows;
+        // Spark's one-argument `log` is the natural logarithm; DataFusion's
+        // is base 10.
+        if self.inner.name() == "log" && args.args.len() == 1 {
+            args.args.insert(
+                0,
+                ColumnarValue::Scalar(datafusion::common::ScalarValue::Float64(Some(std::f64::consts::E))),
+            );
+            args.arg_fields.insert(0, Arc::new(Field::new("base", DataType::Float64, false)));
+        }
         if let Some(result) = strict_math(self.inner.name(), &args.args, rows)? {
             return Ok(result);
         }
@@ -328,6 +380,7 @@ pub(crate) fn wrap_registered(context: &datafusion::prelude::SessionContext) {
 const AGGREGATES: &[&str] = &[
     "regr_avgx",
     "regr_avgy",
+    "percentile",
     "regr_count",
     "regr_intercept",
     "regr_slope",
@@ -338,6 +391,8 @@ const AGGREGATES: &[&str] = &[
 struct SparkCoercedAggregate {
     inner: datafusion::logical_expr::AggregateUDF,
     signature: Signature,
+    /// The type a STRING input becomes.
+    target: DataType,
 }
 
 impl datafusion::logical_expr::AggregateUDFImpl for SparkCoercedAggregate {
@@ -359,7 +414,7 @@ impl datafusion::logical_expr::AggregateUDFImpl for SparkCoercedAggregate {
             .enumerate()
             .map(|(index, data_type)| {
                 let data_type = if is_string(data_type) {
-                    DataType::Float64
+                    self.target.clone()
                 } else {
                     data_type.clone()
                 };
@@ -419,7 +474,13 @@ impl datafusion::logical_expr::AggregateUDFImpl for SparkCoercedAggregate {
 
 fn wrap_aggregates(context: &datafusion::prelude::SessionContext) {
     use datafusion::execution::FunctionRegistry;
-    for name in AGGREGATES {
+    // Spark's boolean aggregates cast a STRING input to BOOLEAN.
+    let boolean = ["bool_and", "bool_or", "every", "some", "any"];
+    for (name, target) in AGGREGATES
+        .iter()
+        .map(|name| (*name, DataType::Float64))
+        .chain(boolean.into_iter().map(|name| (name, DataType::Boolean)))
+    {
         let Ok(inner) = context.udaf(name) else {
             continue;
         };
@@ -428,6 +489,7 @@ fn wrap_aggregates(context: &datafusion::prelude::SessionContext) {
             SparkCoercedAggregate {
                 inner: inner.as_ref().clone(),
                 signature: Signature::user_defined(volatility),
+                target,
             },
         ));
     }

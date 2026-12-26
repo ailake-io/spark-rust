@@ -239,6 +239,19 @@ fn rewrite_between(
     ))))
 }
 
+/// `rewrite_logical` over an expression built outside SQL (the DataFrame
+/// API's `&`/`|`), before its plan types it.
+pub fn spark_logical_operands(expr: Expr, schema: &DFSchema) -> Result<Expr> {
+    use datafusion::common::tree_node::TreeNode;
+    expr.transform_up(|e| match e {
+        Expr::BinaryExpr(binary) if matches!(binary.op, Operator::And | Operator::Or) => {
+            rewrite_logical(binary, schema)
+        }
+        other => Ok(Transformed::no(other)),
+    })
+    .map(|t| t.data)
+}
+
 /// AND / OR: text beside a BOOLEAN is cast to it; other inputs fail as in
 /// Spark (text with a number is promoted to the number's type first).
 pub(crate) fn rewrite_logical(binary: BinaryExpr, schema: &DFSchema) -> Result<Transformed<Expr>> {

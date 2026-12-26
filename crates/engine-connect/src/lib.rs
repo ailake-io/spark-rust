@@ -13532,7 +13532,11 @@ impl ConnectSession {
                             )),
                         }
                     }
-                    let expressions = unique_output_names(expressions, input.schema());
+                    let expressions = unique_output_names(expressions, input.schema())
+                        .into_iter()
+                        .map(|e| engine_sql::spark_logical_operands(e, input.schema()))
+                        .collect::<datafusion::error::Result<Vec<_>>>()
+                        .map_err(ConnectError::Sql)?;
                     let names: Vec<String> =
                         expressions.iter().map(|e| e.schema_name().to_string()).collect();
                     input.select(expressions).map_err(|error| {
@@ -13598,7 +13602,8 @@ impl ConnectSession {
                         })?;
                         columns.push((
                             name.clone(),
-                            connect_expression(expression, &self.sql)?,
+                            engine_sql::spark_logical_operands(connect_expression(expression, &self.sql)?, query.schema())
+                                .map_err(ConnectError::Sql)?,
                             connect_metadata_to_field(alias.metadata.as_deref())?,
                         ));
                     }
@@ -14163,7 +14168,8 @@ impl ConnectSession {
                         Some(text) => input.parse_sql_expr(text).map_err(|e| {
                             ConnectError::Sql(datafusion::error::DataFusionError::from(e))
                         })?,
-                        None => connect_expression(condition, &self.sql)?,
+                        None => engine_sql::spark_logical_operands(connect_expression(condition, &self.sql)?, input.schema())
+                            .map_err(ConnectError::Sql)?,
                     };
                     let schema = input.schema().clone();
                     input.filter(condition).map_err(|error| {
@@ -22621,8 +22627,10 @@ fn connect_expression(
                     }
                     "isnull" | "is_null" => return Ok(argument.is_null()),
                     "isnotnull" | "is_not_null" => return Ok(argument.is_not_null()),
-                    "upper" => return Ok(scalar_functions::upper(argument)),
-                    "lower" => return Ok(scalar_functions::lower(argument)),
+                    // The session's definitions: Spark's implicit input casts.
+                    "upper" | "lower" | "abs" | "sqrt" | "initcap" => {
+                        return session.call_native_function(&name, vec![argument]).map_err(ConnectError::Sql);
+                    }
                     "length" | "char_length" => {
                         // Resolve through the session registry: Spark's registered `length`
                         // provider also handles binary values, unlike DataFusion's
@@ -22636,11 +22644,12 @@ fn connect_expression(
                             .call_native_function("~", vec![argument])
                             .map_err(ConnectError::Sql);
                     }
-                    "abs" => return Ok(scalar_functions::abs(argument)),
-                    "sqrt" => return Ok(scalar_functions::sqrt(argument)),
                     "reverse" => return Ok(spark_reverse(argument)),
-                    "initcap" => return Ok(scalar_functions::initcap(argument)),
-                    "round" => return Ok(scalar_functions::round(vec![argument, lit(0_i32)])),
+                    "round" => {
+                        return session
+                            .call_native_function("round", vec![argument, lit(0_i32)])
+                            .map_err(ConnectError::Sql);
+                    }
                     _ => {}
                 }
             }
@@ -22715,9 +22724,9 @@ fn connect_expression(
                             .map_err(ConnectError::Sql);
                     }
                     "coalesce" => return Ok(scalar_functions::coalesce(args)),
-                    "round" => return Ok(scalar_functions::round(args)),
-                    "substring" | "substr" => return Ok(scalar_functions::substr(left, right)),
-                    "pow" | "power" => return Ok(scalar_functions::power(left, right)),
+                    "round" | "substring" | "substr" | "pow" | "power" => {
+                        return session.call_native_function(&name, vec![left, right]).map_err(ConnectError::Sql);
+                    }
                     _ => {}
                 }
             }

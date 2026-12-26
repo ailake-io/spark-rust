@@ -94,9 +94,10 @@ impl ScalarUDFImpl for FormatNumberFunction {
                     DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
                 ))
         {
-            return Err(DataFusionError::Plan(
-                "format_number expects (numeric, INT) or (numeric, STRING)".into(),
-            ));
+            return Err(DataFusionError::Plan(format!(
+                "format_number expects (numeric, INT) or (numeric, STRING), got {}",
+                args.first().map(ToString::to_string).unwrap_or_default()
+            )));
         }
         Ok(DataType::Utf8)
     }

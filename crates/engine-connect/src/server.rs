@@ -4379,7 +4379,8 @@ fn with_error_position(
                         .unwrap_or(value)
                         .to_owned()
                 }
-                _ => predicate.to_owned(),
+                // A column of an unnamed relation: Spark shows the name.
+                _ => predicate.strip_prefix("?table?.").unwrap_or(predicate).to_owned(),
             };
             Some((name, crate::spark_type_name(&data_type)))
         });

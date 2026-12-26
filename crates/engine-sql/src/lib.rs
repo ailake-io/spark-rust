@@ -162,6 +162,7 @@ mod spark_variant_colon;
 mod spark_session_variables;
 pub use spark_session_variables::{literal_sql as spark_literal_sql, substitute_session_variables};
 pub use spark_error_sql::type_sql as spark_type_sql;
+pub use spark_cast_rules::spark_logical_operands;
 mod spark_identifier_clause;
 pub use spark_identifier_clause::rewrite_identifier_clauses;
 mod spark_nondeterministic;
@@ -14942,6 +14943,16 @@ impl ScalarUDFImpl for SparkArrayPositionFunction {
                 "array_position expects an array as its first argument, got NULL".into(),
             ));
         }
+        // Spark's tightest common type: no string promotion.
+        if let DataType::List(field) | DataType::LargeList(field) | DataType::FixedSizeList(field, _) = array.data_type() {
+            let text = |t: &DataType| matches!(t, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View);
+            let (element_type, value) = (field.data_type(), element.data_type());
+            if text(element_type) != text(value) && value != &DataType::Null && element_type != &DataType::Null {
+                return Err(DataFusionError::Plan(format!(
+                    "array_position arguments have incompatible element types {element_type} and {value}"
+                )));
+            }
+        }
         let nullable =
             array.is_nullable() || element.is_nullable() || element.data_type() == &DataType::Null;
         Ok(std::sync::Arc::new(
@@ -15355,13 +15366,23 @@ impl ScalarUDFImpl for SparkElementAtFunction {
     }
 
     fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
-        let [container, _] = arg_types else {
+        let [container, index] = arg_types else {
             return Err(DataFusionError::Plan(format!(
                 "{} expects two arguments, got {}",
                 self.name(),
                 arg_types.len()
             )));
         };
+        // Spark's array index is an INT, with no implicit cast to it from
+        // STRING or BIGINT.
+        if matches!(container, DataType::List(_) | DataType::LargeList(_) | DataType::FixedSizeList(_, _))
+            && !matches!(index, DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Null)
+        {
+            return Err(DataFusionError::Plan(format!(
+                "{} array index must be an integer, got {index}",
+                self.name()
+            )));
+        }
         Self::value_type(container)
     }
 
@@ -15370,7 +15391,8 @@ impl ScalarUDFImpl for SparkElementAtFunction {
         args: datafusion::logical_expr::ReturnFieldArgs,
     ) -> Result<std::sync::Arc<datafusion::arrow::datatypes::Field>> {
         use datafusion::common::utils::take_function_args;
-        let [container, _] = take_function_args(self.name(), args.arg_fields)?;
+        let [container, index] = take_function_args(self.name(), args.arg_fields)?;
+        self.return_type(&[container.data_type().clone(), index.data_type().clone()])?;
         Ok(std::sync::Arc::new(
             datafusion::arrow::datatypes::Field::new(
                 self.name(),
@@ -18453,6 +18475,9 @@ impl NativeSession {
     pub fn parse_sql_expr_unbound(&self, expression: &str) -> Result<Expr> {
         let wrapped = format!("SELECT {expression}");
         let wrapped = spark_string_literals::normalize_string_literals(&wrapped).unwrap_or(wrapped);
+        // As the SQL path: `-x`, `substring(...)` and `NOT 'text'` the Spark way.
+        let wrapped = spark_dialect::rewrite_unary_minus(&wrapped).unwrap_or(wrapped);
+        let wrapped = spark_ast_rewrite::rewrite_spark_ast(&wrapped).unwrap_or(wrapped);
         let wrapped = spark_dialect::to_standard_sql(&wrapped).unwrap_or(wrapped);
         let expression = spark_typeof::rewrite_integer_literals(&wrapped)
             .unwrap_or(wrapped)
@@ -22510,6 +22535,9 @@ impl NativeQuery {
     pub fn parse_sql_expr(&self, expression: &str) -> Result<Expr> {
         let wrapped = format!("SELECT {expression}");
         let wrapped = spark_string_literals::normalize_string_literals(&wrapped).unwrap_or(wrapped);
+        // As the SQL path: `-x`, `substring(...)` and `NOT 'text'` the Spark way.
+        let wrapped = spark_dialect::rewrite_unary_minus(&wrapped).unwrap_or(wrapped);
+        let wrapped = spark_ast_rewrite::rewrite_spark_ast(&wrapped).unwrap_or(wrapped);
         let wrapped = spark_dialect::to_standard_sql(&wrapped).unwrap_or(wrapped);
         let wrapped = spark_names::rewrite_assert_true(&wrapped).unwrap_or(wrapped);
         let spark_typed_expression = spark_typeof::rewrite_integer_literals(&wrapped)

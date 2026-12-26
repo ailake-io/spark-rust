@@ -99,6 +99,8 @@ pub fn spark_sql_error(message: &str, sql: &str) -> Option<String> {
         raw_logical_error,
         raw_sign_error,
         table_input_error,
+        array_diff_types_error,
+        element_at_index_error,
         ambiguous_error,
         group_by_error,
         position_aggregate_error,
@@ -1499,7 +1501,10 @@ const FIRST_INPUT_TYPES: &[(&[&str], &str)] = &[
     ),
     (&["array_max", "array_min"], "\"ARRAY\""),
     (&["element_at"], "(\"ARRAY\" or \"MAP\")"),
-    (&["avg", "mean"], "\"NUMERIC\" or \"ANSI INTERVAL\""),
+    (&["avg", "mean", "sum"], "\"NUMERIC\" or \"ANSI INTERVAL\""),
+    (&["format_number"], "\"NUMERIC\""),
+    (&["sha1", "sha", "md5", "sha2", "crc32"], "\"BINARY\""),
+    (&["bit_and", "bit_or", "bit_xor"], "\"INTEGRAL\""),
 ];
 
 /// DataFusion's typing errors of the functions in `FIRST_INPUT_TYPES`:
@@ -1517,6 +1522,7 @@ fn table_input_error(message: &str, sql: &str, nodes: &Nodes) -> Option<String> 
     let input = between(message, "argument types '", ")'")
         .and_then(|types| arrow_types(&types[types.find('(')? + 1..]))
         .and_then(|types| types.into_iter().next())
+        .or_else(|| between(message, "(DataType: ", ").").and_then(arrow_type))
         .or_else(|| between(message, "but received ", " (DataType").and_then(arrow_type))
         .or_else(|| arrow_type(after(message, ", got ")?.lines().next()?.trim()))?;
     let expr = nodes
@@ -1530,6 +1536,55 @@ fn table_input_error(message: &str, sql: &str, nodes: &Nodes) -> Option<String> 
         spark_name(expr)?,
         spark_name(argument)?,
         type_sql(&input),
+        place(sql, start(sql, expr)?)
+    ))
+}
+
+/// `element_at(array, '1')`: Spark's INT index, no implicit cast.
+fn element_at_index_error(message: &str, sql: &str, nodes: &Nodes) -> Option<String> {
+    let name = ["try_element_at", "element_at"]
+        .into_iter()
+        .find(|name| message.contains(&format!("{name} array index must be an integer, got ")))?;
+    let got = arrow_type(after(message, "array index must be an integer, got ")?.lines().next()?.trim())?;
+    let expr = nodes
+        .exprs
+        .iter()
+        .find(|expr| matches!(expr, Expr::Function(f) if function_name(f) == name))?;
+    let Expr::Function(function) = expr else { return None };
+    let index = *arguments(function)?.get(1)?;
+    Some(format!(
+        "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"{}\" due to data type mismatch: The second parameter requires the \"INT\" type, however \"{}\" has the type \"{}\". SQLSTATE: 42K09{};",
+        // try_element_at is element_at underneath, as Spark names it here.
+        spark_name(expr)?.replacen("try_element_at(", "element_at(", 1),
+        spark_name(index)?,
+        type_sql(&got),
+        place(sql, start(sql, expr)?)
+    ))
+}
+
+/// `array_contains(array<T>, v)` with `v` of another type: Spark's
+/// ARRAY_FUNCTION_DIFF_TYPES.
+fn array_diff_types_error(message: &str, sql: &str, nodes: &Nodes) -> Option<String> {
+    let name = ["array_contains", "array_position"]
+        .into_iter()
+        .find(|name| message.contains(&format!("{name} arguments have incompatible element types ")))?;
+    let types = match between(message, "argument types '", ")'") {
+        Some(types) => arrow_types(&types[types.find('(')? + 1..])?,
+        None => {
+            // `array_position ... element types T and U`: the array of T, then U.
+            let rest = after(message, "incompatible element types ")?.lines().next()?.trim();
+            let (element, value) = split_types(rest, " and ")?;
+            vec![DataType::List(std::sync::Arc::new(datafusion::arrow::datatypes::Field::new("item", element, true))), value]
+        }
+    };
+    let expr = nodes
+        .exprs
+        .iter()
+        .find(|expr| matches!(expr, Expr::Function(f) if function_name(f) == name))?;
+    let shown = types.iter().map(|t| format!("\"{}\"", type_sql(t))).collect::<Vec<_>>().join(", ");
+    Some(format!(
+        "[DATATYPE_MISMATCH.ARRAY_FUNCTION_DIFF_TYPES] Cannot resolve \"{}\" due to data type mismatch: Input to `{name}` should have been \"ARRAY\" followed by a value with same element type, but it's [{shown}]. SQLSTATE: 42K09{};",
+        spark_name(expr)?,
         place(sql, start(sql, expr)?)
     ))
 }
