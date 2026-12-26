@@ -1367,7 +1367,7 @@ pub fn decode_jpeg(origin: Option<String>, bytes: &[u8]) -> Result<ImageData, Im
                 if segment.len() < 1 + scan_count * 2 + 3 {
                     return Err(ImageSchemaError::Corrupt("short SOS".to_string()));
                 }
-                let frame_components = sof.as_ref().map_or(0, |(_, _, comps, _)| comps.len());
+                let frame_components = comps.len();
                 if scan_count == 0 || scan_count > 4 || scan_count > frame_components {
                     return Err(ImageSchemaError::Corrupt("bad SOS component count".to_string()));
                 }
