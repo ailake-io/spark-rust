@@ -541,6 +541,7 @@ pub(crate) fn spark_type(data_type: &DataType) -> String {
     match data_type {
         DataType::Null => "VOID".into(),
         _ if is_text(data_type) => "STRING".into(),
+        _ if data_type.is_nested() => crate::spark_error_sql::type_sql(data_type),
         _ => crate::spark_ddl_type_name(data_type)
             .unwrap_or_else(|_| data_type.to_string())
             .to_uppercase(),
@@ -665,6 +666,17 @@ fn date_arithmetic(
     )))
 }
 
+/// The digits of an integer literal (`CAST(Int64(n) AS Int32)` too).
+fn literal_digits(expr: &Expr) -> Option<usize> {
+    match expr {
+        Expr::Literal(value, _) if value.data_type().is_integer() && !value.is_null() => {
+            Some(value.to_string().trim_start_matches('-').len())
+        }
+        Expr::Cast(cast) if cast.field.data_type().is_integer() => literal_digits(&cast.expr),
+        _ => None,
+    }
+}
+
 /// Casts for the two operands (`None` keeps one), or Spark's analysis error.
 fn operand_types(
     kind: OpKind,
@@ -673,6 +685,7 @@ fn operand_types(
     left: &DataType,
     right: &DataType,
     text: &dyn Fn() -> String,
+    digits: [Option<usize>; 2],
 ) -> Result<(Option<DataType>, Option<DataType>)> {
     let wrong = |data_type: &DataType| {
         let required = match (kind, symbol) {
@@ -791,7 +804,8 @@ fn operand_types(
             if left == right {
                 return wrong(left);
             }
-            let name = |t: &DataType, other: &DataType| {
+            // An integer literal next to a DECIMAL takes only its digits.
+            let name = |t: &DataType, other: &DataType, literal: Option<usize>| {
                 let digits = match t {
                     DataType::Int8 => 3,
                     DataType::Int16 => 5,
@@ -799,13 +813,14 @@ fn operand_types(
                     DataType::Int64 => 20,
                     _ => return spark_type(t),
                 };
+                let digits = literal.unwrap_or(digits);
                 if is_fractional(other) && !other.is_floating() {
                     format!("DECIMAL({digits},0)")
                 } else {
                     spark_type(t)
                 }
             };
-            return different(name(left, right), name(right, left));
+            return different(name(left, right, digits[0]), name(right, left, digits[1]));
         }
     }
     Ok(casts)
@@ -1024,6 +1039,7 @@ impl datafusion::logical_expr::planner::ExprPlanner for StringArithmeticPlanner 
             &lt,
             &rt,
             &text,
+            [literal_digits(&expr.left), literal_digits(&expr.right)],
         )?;
         if kind != OpKind::IntegralDivide && left_cast.is_none() && right_cast.is_none() {
             return Ok(PlannerResult::Original(expr));
@@ -1137,7 +1153,8 @@ pub(crate) fn coerce_operands(
         };
         date_arithmetic(symbol, left, &lt, right, &rt)?;
         let text = || format!("({} {symbol} {})", spark_text(left), spark_text(right));
-        let (left_cast, right_cast) = operand_types(kind, symbol, ansi, &lt, &rt, &text)?;
+        let (left_cast, right_cast) =
+            operand_types(kind, symbol, ansi, &lt, &rt, &text, [literal_digits(left), literal_digits(right)])?;
         if left_cast.is_none() && right_cast.is_none() {
             return Ok(Transformed::no(expr));
         }

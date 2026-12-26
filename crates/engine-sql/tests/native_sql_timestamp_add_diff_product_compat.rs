@@ -59,17 +59,18 @@ async fn timestampadd_and_timestampdiff_match_spark() {
 }
 
 #[tokio::test]
+// Spark SQL has no `product`; the DataFrame API's `F.product` plans `spark_product`.
 async fn product_multiplies_non_null_values_as_double() {
     assert_eq!(
-        row("SELECT product(col) FROM VALUES (2), (3), (4) t(col)").await,
+        row("SELECT spark_product(col) FROM VALUES (2), (3), (4) t(col)").await,
         ["24.0"]
     );
     assert_eq!(
-        row("SELECT product(col) FROM VALUES (2), (CAST(NULL AS INT)), (3) t(col)").await,
+        row("SELECT spark_product(col) FROM VALUES (2), (CAST(NULL AS INT)), (3) t(col)").await,
         ["6.0"]
     );
     assert_eq!(
-        row("SELECT product(col) FROM VALUES (CAST(NULL AS INT)) t(col)").await,
+        row("SELECT spark_product(col) FROM VALUES (CAST(NULL AS INT)) t(col)").await,
         [""]
     );
 }

@@ -10688,6 +10688,15 @@ impl ScalarUDFImpl for RegexpLikeFunction {
                 "regexp_like requires a string and a pattern".into(),
             ));
         }
+        if let Some((index, data_type)) = argument_types.iter().enumerate().find(|(_, t)| t.is_nested()) {
+            return Err(DataFusionError::Plan(spark_implicit_casts::unexpected_input_type(
+                "rlike",
+                &spark_error_sql::ordinal(index),
+                index,
+                "\"STRING\"",
+                data_type,
+            )));
+        }
         Ok(datafusion::arrow::datatypes::DataType::Boolean)
     }
 
@@ -19823,6 +19832,29 @@ impl NativeSession {
 
     /// Constrói uma chamada para uma função registrada no catálogo da sessão,
     /// incluindo UDFs, UDAFs e funções Spark fornecidas pelo backend Rust.
+    /// Whether the session's `name` applies Spark's implicit input casts
+    /// and input type checks (the SQL path), so DataFrame calls should too.
+    pub fn is_spark_coerced(&self, name: &str) -> bool {
+        use datafusion::execution::FunctionRegistry;
+        // `date_trunc` is rebuilt per session time zone, not wrapped.
+        name != "date_trunc"
+            && (spark_implicit_casts::listed(name)
+                || self.context.udf(name).is_ok_and(|f| spark_implicit_casts::listed(f.name()))
+                || self.context.udaf(name).is_ok_and(|f| spark_implicit_casts::listed(f.name())))
+    }
+
+    /// A call of the session's [`Self::is_spark_coerced`] function `name`.
+    pub fn call_spark_coerced(&self, name: &str, arguments: Vec<Expr>) -> Result<Expr> {
+        use datafusion::execution::FunctionRegistry;
+        match self.context.udf(name) {
+            // As SQL resolves it (`instr` may be registered under another name).
+            Ok(function) if spark_implicit_casts::listed(name) || spark_implicit_casts::listed(function.name()) => {
+                Ok(function.call(arguments))
+            }
+            _ => self.call_native_function(name, arguments),
+        }
+    }
+
     pub fn call_native_function(&self, name: &str, arguments: Vec<Expr>) -> Result<Expr> {
         if name == "from_avro" {
             use datafusion::logical_expr::planner::{ExprPlanner, PlannerResult, RawScalarExpr};
@@ -22335,6 +22367,15 @@ impl NativeSession {
 pub struct NativeQuery(datafusion::dataframe::DataFrame);
 
 impl NativeQuery {
+    /// Spark names `dt + 1` after the `date_add(dt, 1)` it resolves to.
+    pub fn with_date_arithmetic_names(self) -> Result<Self> {
+        let (state, plan) = self.0.into_parts();
+        Ok(Self(datafusion::dataframe::DataFrame::new(
+            state,
+            spark_overflow::name_date_arithmetic(plan)?,
+        )))
+    }
+
     /// This query as a table provider (a view evaluated on each scan).
     pub fn into_view(self) -> Arc<dyn datafusion::catalog::TableProvider> {
         self.0.into_view()

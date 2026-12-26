@@ -48,6 +48,9 @@ fn field_name(key: Option<&ScalarValue>) -> Result<String> {
         Some(ScalarValue::Utf8(Some(name)))
         | Some(ScalarValue::LargeUtf8(Some(name)))
         | Some(ScalarValue::Utf8View(Some(name))) => Ok(name.clone()),
+        Some(value) if !value.is_null() => Err(DataFusionError::Plan(format!(
+            "[INVALID_EXTRACT_FIELD_TYPE] Field name should be a non-null string literal, but it's \"{value}\". SQLSTATE: 42000"
+        ))),
         _ => Err(DataFusionError::Plan(
             "[INVALID_EXTRACT_FIELD] a struct field must be extracted with a string literal. \
              SQLSTATE: 42601"
@@ -87,6 +90,16 @@ impl ScalarUDFImpl for SparkExtractValue {
         let data_type = match container.data_type() {
             DataType::Null => DataType::Null,
             DataType::List(item) | DataType::LargeList(item) | DataType::FixedSizeList(item, _) => {
+                // `arr['a']`: Spark wants an integral index.
+                if let Some(Some(key @ (ScalarValue::Utf8(Some(_)) | ScalarValue::LargeUtf8(Some(_)) | ScalarValue::Utf8View(Some(_))))) =
+                    args.scalar_arguments.get(1)
+                {
+                    let key = key.to_string();
+                    return Err(DataFusionError::Plan(format!(
+                        "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"{}[{key}]\" due to data type mismatch: The second parameter requires the \"INTEGRAL\" type, however \"{key}\" has the type \"STRING\". SQLSTATE: 42K09",
+                        container.name()
+                    )));
+                }
                 item.data_type().clone()
             }
             DataType::Map(entries, _) => match entries.data_type() {
@@ -102,9 +115,12 @@ impl ScalarUDFImpl for SparkExtractValue {
                 struct_field(fields, &field_name(key)?)?.data_type().clone()
             }
             other => {
+                // Spark names the base (the column's own name here).
                 return Err(DataFusionError::Plan(format!(
-                    "[INVALID_EXTRACT_BASE_FIELD_TYPE] Can't extract a value from {other}. \
-                     Need a complex type [STRUCT, ARRAY, MAP] but got {other}. SQLSTATE: 42000"
+                    "[INVALID_EXTRACT_BASE_FIELD_TYPE] Can't extract a value from \"{}\". \
+                     Need a complex type [STRUCT, ARRAY, MAP] but got \"{}\". SQLSTATE: 42000",
+                    args.arg_fields[0].name(),
+                    crate::spark_error_sql::type_sql(other)
                 )));
             }
         };

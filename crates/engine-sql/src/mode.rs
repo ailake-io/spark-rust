@@ -44,8 +44,11 @@ impl AggregateUDFImpl for ModeFunction {
     }
     fn return_type(&self, args: &[DataType]) -> Result<DataType> {
         match args {
-            [value] if is_orderable_scalar(value) => Ok(value.clone()),
-            [value, DataType::Boolean] if is_orderable_scalar(value) => Ok(value.clone()),
+            // Spark's mode also counts arrays, maps and structs.
+            [value] if is_orderable_scalar(value) || value.is_nested() => Ok(value.clone()),
+            [value, DataType::Boolean] if is_orderable_scalar(value) || value.is_nested() => {
+                Ok(value.clone())
+            }
             [_, other] => Err(DataFusionError::Plan(format!(
                 "mode deterministic argument must be BOOLEAN, got {other}"
             ))),

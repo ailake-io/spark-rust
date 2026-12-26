@@ -111,6 +111,7 @@ pub fn spark_sql_error(message: &str, sql: &str) -> Option<String> {
         time_type_error,
         try_arithmetic_error,
         string_concat_error,
+        struct_index_error,
         lambda_input_error,
         coercion_input_error,
         raw_logical_error,
@@ -1958,6 +1959,29 @@ fn lambda_input_error(message: &str, sql: &str, nodes: &Nodes) -> Option<String>
 }
 
 /// `ms || 'x'`: Spark's `concat` refuses a MAP or STRUCT.
+/// `st[0]`: Spark's INVALID_EXTRACT_FIELD_TYPE shows the literal index.
+fn struct_index_error(message: &str, _sql: &str, nodes: &Nodes) -> Option<String> {
+    if !message.contains("[INVALID_EXTRACT_FIELD] a struct field must be extracted with a string literal") {
+        return None;
+    }
+    let mut numbers = nodes.exprs.iter().filter_map(|expr| match expr {
+        Expr::CompoundFieldAccess { access_chain, .. } => match access_chain.last()? {
+            AccessExpr::Subscript(Subscript::Index { index: Expr::Value(value) }) => match &value.value {
+                Value::Number(number, _) => Some(number.clone()),
+                _ => None,
+            },
+            _ => None,
+        },
+        _ => None,
+    });
+    let (Some(number), None) = (numbers.next(), numbers.next()) else {
+        return None;
+    };
+    Some(format!(
+        "[INVALID_EXTRACT_FIELD_TYPE] Field name should be a non-null string literal, but it's \"{number}\". SQLSTATE: 42000"
+    ))
+}
+
 fn string_concat_error(message: &str, sql: &str, nodes: &Nodes) -> Option<String> {
     let rest = after(message, "Cannot infer common string type for string concat operation ")?;
     let (left, right) = rest.lines().next()?.rsplit_once(" || ")?;
@@ -2127,25 +2151,53 @@ fn function_input_error(message: &str, sql: &str, nodes: &Nodes) -> Option<Strin
         &["every", "bool_and"],
         &["length", "char_length", "character_length", "len"],
         &["any", "some", "bool_or"],
+        &["rlike", "regexp", "regexp_like"],
     ];
     let group = ALIASES
         .iter()
         .find(|group| group.iter().any(|alias| alias.eq_ignore_ascii_case(name)))
         .copied()
         .unwrap_or(std::slice::from_ref(&name));
+    // `substring(..)`/`trim(..)` parse as their own expressions.
+    fn special<'a>(group: &[&str], expr: &'a Expr) -> Option<Vec<&'a Expr>> {
+        match expr {
+            Expr::Substring { expr, substring_from, substring_for, .. }
+                if group.iter().any(|n| matches!(*n, "substring" | "substr")) =>
+            {
+                Some(std::iter::once(expr.as_ref()).chain(substring_from.as_deref()).chain(substring_for.as_deref()).collect())
+            }
+            Expr::Trim { expr, .. } if group.iter().any(|n| matches!(*n, "trim" | "ltrim" | "rtrim" | "btrim")) => {
+                Some(vec![expr.as_ref()])
+            }
+            Expr::RLike { expr, pattern, .. } if group.contains(&"rlike") => Some(vec![expr.as_ref(), pattern.as_ref()]),
+            Expr::Like { expr, pattern, .. } if group.contains(&"like") => Some(vec![expr.as_ref(), pattern.as_ref()]),
+            _ => None,
+        }
+    }
     let mut calls = nodes.exprs.iter().filter(|expr| {
-        matches!(expr, Expr::Function(function)
-            if group.iter().any(|alias| function_name(function).eq_ignore_ascii_case(alias)))
+        special(group, expr).is_some()
+            || matches!(expr, Expr::Function(function)
+                if group.iter().any(|alias| function_name(function).eq_ignore_ascii_case(alias)))
     });
     let (Some(expr), None) = (calls.next(), calls.next()) else {
         return None;
     };
-    let Expr::Function(function) = expr else {
-        return None;
+    let args = match expr {
+        Expr::Function(function) => arguments(function)?,
+        other => special(group, other)?,
     };
     // `?n`: the call's argument n (Spark's position can differ: `LOG(E(), x)`).
     let shown = input.strip_prefix('?').and_then(|n| n.parse::<usize>().ok()).unwrap_or(index);
-    let arg = *arguments(function)?.get(shown)?;
+    let arg = *args.get(shown)?;
+    // Spark places `x LIKE p` / `x RLIKE p` at the operator.
+    let at = match expr {
+        Expr::Like { expr: inner, .. } | Expr::RLike { expr: inner, .. } => {
+            let from = start(sql, inner)?;
+            let upper = sql[from..].to_ascii_uppercase();
+            from + ["RLIKE", "REGEXP", "LIKE"].iter().filter_map(|word| upper.find(word)).min()?
+        }
+        _ => start(sql, expr)?,
+    };
     Some(format!(
         "{}{};",
         message
@@ -2156,7 +2208,7 @@ fn function_input_error(message: &str, sql: &str, nodes: &Nodes) -> Option<Strin
                 1,
             )
             .replacen(&format!("however \"{input}\""), &format!("however \"{}\"", spark_name(arg)?), 1),
-        place(sql, start(sql, expr)?)
+        place(sql, at)
     ))
 }
 

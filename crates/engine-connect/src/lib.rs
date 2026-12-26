@@ -13265,7 +13265,7 @@ impl ConnectSession {
                                 .unwrap_or_else(|| generator.source_column.clone());
                             return Err(ConnectError::UnsupportedPlan(format!(
                                 "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"{name}({column})\" due to data type mismatch: The first parameter requires the (\"ARRAY\" or \"MAP\") type, however \"{column}\" has the type \"{}\". SQLSTATE: 42K09;",
-                                spark_type_name(field.data_type())
+                                engine_sql::spark_type_sql(field.data_type())
                             )));
                         }
                         let mut temporary = "__spark_rust_explode_value".to_string();
@@ -13548,12 +13548,14 @@ impl ConnectSession {
                         .map_err(ConnectError::Sql)?;
                     let names: Vec<String> =
                         expressions.iter().map(|e| e.schema_name().to_string()).collect();
-                    input.select(expressions).map_err(|error| {
+                    let selected = input.select(expressions).map_err(|error| {
                         match spark_ambiguous_reference(error, input.schema()) {
                             ConnectError::Sql(error) => spark_dataframe_error(error, &names),
                             other => other,
                         }
-                    })
+                    })?;
+                    // `dt + 1` is Spark's `date_add(dt, 1)`, named after it.
+                    selected.with_date_arithmetic_names().map_err(ConnectError::Sql)
                 }
                 Some(proto::relation::RelType::WithColumns(with_columns)) => {
                     // A generator adds rows: plan it as `select('*', gen)`.
@@ -18482,6 +18484,7 @@ fn spark_sql_text(expression: &proto::Expression) -> Option<String> {
                     format!("({left} {} {right})", binary?)
                 }
                 ("not" | "!", [value]) => format!("(NOT {value})"),
+                ("bitwise_not" | "~", [value]) => format!("~{value}"),
                 ("negative", [value]) => format!("negative({value})"),
                 ("isnull", [value]) => format!("({value} IS NULL)"),
                 ("isnotnull", [value]) => format!("({value} IS NOT NULL)"),
@@ -22321,6 +22324,8 @@ fn connect_expression(
         }
         Some(proto::expression::ExprType::UnresolvedFunction(function)) => {
             let name = function.function_name.to_ascii_lowercase();
+            // `F.product` has no SQL function: the session's is `spark_product`.
+            let name = if name == "product" { "spark_product".to_owned() } else { name };
             // F.extract(field, source) is Spark's date_part.
             if name == "extract" && function.arguments.len() == 2 {
                 let args = function
@@ -22367,6 +22372,11 @@ fn connect_expression(
                 let mut args = args;
                 let value = args.remove(0);
                 return Ok(value.in_list(args, false));
+            }
+            // Functions with Spark's implicit casts: the session's definitions,
+            // as SQL plans them.
+            if session.is_spark_coerced(&name) && !function.is_distinct {
+                return session.call_spark_coerced(&name, args).map_err(ConnectError::Sql);
             }
             if name == "struct" && !args.is_empty() {
                 // Spark preserves names for named expressions passed to struct();
@@ -22668,8 +22678,12 @@ fn connect_expression(
                     "zeroifnull" => return Ok(zeroifnull(argument)),
                     "nullifzero" => return Ok(nullifzero(argument)),
                     "not" => {
+                        // As SQL's `NOT x`: only BOOLEAN (or a STRING cast to it).
+                        let operand = session
+                            .call_native_function("spark_not_operand", vec![argument])
+                            .map_err(ConnectError::Sql)?;
                         return session
-                            .call_native_function("not", vec![argument])
+                            .call_native_function("not", vec![operand])
                             .map_err(ConnectError::Sql);
                     }
                     "isnull" | "is_null" => return Ok(argument.is_null()),
@@ -23526,8 +23540,8 @@ fn conform_to_table_schema(
             return Err(ConnectError::UnsupportedPlan(format!(
                 "[INCOMPATIBLE_DATA_FOR_TABLE.CANNOT_SAFELY_CAST] Cannot write incompatible data for the table {table}: Cannot safely cast `{}` \"{}\" to \"{}\".",
                 field.name(),
-                spark_type_name(from),
-                spark_type_name(field.data_type())
+                engine_sql::spark_type_sql(from),
+                engine_sql::spark_type_sql(field.data_type())
             )));
         }
         sources.push(index);
@@ -23569,8 +23583,8 @@ fn conform_to_table_schema(
                             cast_with_options(&renamed, field.data_type(), &options).map_err(|_| {
                                 ConnectError::UnsupportedPlan(format!(
                                     "[CAST_OVERFLOW_IN_TABLE_INSERT] Fail to assign a value of \"{}\" type to the \"{}\" type column or variable `{}` due to an overflow. Use `try_cast` on the input value to tolerate overflow and return NULL instead.",
-                                    spark_type_name(column.data_type()),
-                                    spark_type_name(field.data_type()),
+                                    engine_sql::spark_type_sql(column.data_type()),
+                                    engine_sql::spark_type_sql(field.data_type()),
                                     field.name()
                                 ))
                             })

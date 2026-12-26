@@ -1215,7 +1215,7 @@ fn top_level_name(expr: &Expr) -> Option<String> {
     match expr {
         Expr::Nested(inner) => top_level_name(inner),
         Expr::Cast {
-            kind: CastKind::Cast | CastKind::DoubleColon,
+            kind: CastKind::Cast | CastKind::DoubleColon | CastKind::TryCast | CastKind::SafeCast,
             expr: inner,
             format: None,
             ..
@@ -1418,6 +1418,8 @@ fn function_call(name: &str, mut args: Vec<String>, distinct: bool) -> Option<St
             return Some(format!("TRIM({side} {} FROM {})", args[0], args[1]));
         }
         ("positive", 1) => return Some(format!("(+ {})", args[0])),
+        // `~x` rewritten as a call: Spark's `~x` (BitwiseNot).
+        ("~", 1) => return Some(format!("~{}", args[0])),
         // log(x) is the natural log: Spark shows it as LOG(E(), x).
         ("log", 1) => return Some(format!("LOG(E(), {})", args[0])),
         // mode(x, deterministic): Spark's name for the ordered-set form.

@@ -137,12 +137,8 @@ impl AggregateUDFImpl for ApproxCountDistinctFunction {
     }
 }
 
-fn validate_input_type(data_type: &DataType) -> Result<()> {
-    if matches!(data_type, DataType::Map(_, _)) {
-        return Err(DataFusionError::Plan(
-            "approx_count_distinct does not support MAP input".into(),
-        ));
-    }
+/// Spark's HyperLogLog hashes any type, a MAP's keys then values too.
+fn validate_input_type(_data_type: &DataType) -> Result<()> {
     Ok(())
 }
 

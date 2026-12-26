@@ -44,7 +44,7 @@ enum Rule {
     BooleanText,
     /// `slice(ARRAY, INT, INT)`: STRING positions become INT.
     Slice,
-    /// Only BOOLEAN becomes STRING (`to_timestamp(true)` parses "true").
+    /// Only BOOLEAN and BINARY become STRING (`to_timestamp(true)` parses "true").
     OnlyBooleanText,
     /// Arguments after the first as `NumberText` (`elt(1, ts)`).
     TailText,
@@ -140,10 +140,10 @@ const FUNCTIONS: &[(&str, Rule)] = &[
     ("substring", Rule::TextSlice),
     ("lpad", Rule::Pad),
     ("rpad", Rule::Pad),
-    ("trim", Rule::NumberText),
-    ("ltrim", Rule::NumberText),
-    ("rtrim", Rule::NumberText),
-    ("btrim", Rule::NumberText),
+    ("trim", Rule::Text),
+    ("ltrim", Rule::Text),
+    ("rtrim", Rule::Text),
+    ("btrim", Rule::Text),
     ("instr", Rule::TextThenInt(2)),
     ("startswith", Rule::NumberText),
     ("endswith", Rule::NumberText),
@@ -152,10 +152,10 @@ const FUNCTIONS: &[(&str, Rule)] = &[
     ("bit_length", Rule::NumberText),
     ("reverse", Rule::NumberText),
     ("locate", Rule::TextThenInt(2)),
-    ("left", Rule::TextThenInt(1)),
+    ("left", Rule::TextSlice),
     ("right", Rule::TextThenInt(1)),
     ("round", Rule::FirstStringToDouble),
-    ("to_date", Rule::NumberText),
+    ("to_date", Rule::Text),
     ("bround", Rule::FirstStringToDouble),
     ("date_add", Rule::DateSlice),
     ("date_sub", Rule::DateSlice),
@@ -214,6 +214,7 @@ const FUNCTIONS: &[(&str, Rule)] = &[
     ("array_compact", Rule::Keep),
     ("array_position", Rule::Keep),
     ("spark_array_position", Rule::Keep),
+    ("element_at", Rule::Keep),
     ("concat", Rule::Keep),
     ("arrays_zip", Rule::Keep),
     ("map_from_entries", Rule::Keep),
@@ -303,6 +304,17 @@ fn spark_input(rule: Rule, name: &str, index: usize, args: usize) -> Option<(&'s
         ("hex", 0) => ("(\"BIGINT\" or \"BINARY\" or \"STRING\")", atomic),
         ("space", 0) => ("\"INT\"", numeric_like),
         ("length", 0) => ("(\"STRING\" or \"BINARY\")", atomic),
+        ("substring" | "substr", 0) => ("(\"STRING\" or \"BINARY\")", atomic),
+        ("instr", 0 | 1) | ("locate" | "position", 0 | 1) => ("\"STRING\"", atomic),
+        (
+            "split" | "regexp_replace" | "translate" | "initcap" | "trim" | "ltrim" | "rtrim" | "btrim"
+            | "startswith" | "endswith" | "contains",
+            0,
+        ) => ("\"STRING\"", atomic),
+        ("reverse", 0) => (
+            "(\"STRING\" or \"BINARY\" or \"ARRAY\")",
+            |t| !matches!(t, DataType::Map(..) | DataType::Struct(_)),
+        ),
         ("concat", _) => (
             "(\"STRING\" or \"BINARY\" or \"ARRAY\")",
             |t| !matches!(t, DataType::Map(..) | DataType::Struct(_)),
@@ -337,7 +349,12 @@ fn spark_input(rule: Rule, name: &str, index: usize, args: usize) -> Option<(&'s
             |t| numeric_like(t) || is_datetime(t) || matches!(t, DataType::Interval(_) | DataType::Duration(_) | DataType::Time32(_) | DataType::Time64(_)),
         ),
         ("array_join", 0) => ("\"ARRAY<STRING>\"", listish),
-        ("flatten", 0) => ("\"ARRAY\" of \"ARRAY\"", listish),
+        ("flatten", 0) => ("\"ARRAY\" of \"ARRAY\"", |t| match t {
+            DataType::List(item) | DataType::LargeList(item) | DataType::FixedSizeList(item, _) => {
+                listish(item.data_type())
+            }
+            other => other == &DataType::Null,
+        }),
         ("chr" | "char", 0) => ("\"BIGINT\"", numeric_like),
         ("decode", 0) if args == 2 => ("\"BINARY\"", |t| is_binary(t) || is_string(t) || t == &DataType::Null),
         ("shiftleft" | "shiftright" | "shiftrightunsigned", 0) => ("(\"INT\" or \"BIGINT\")", numeric_like),
@@ -347,7 +364,7 @@ fn spark_input(rule: Rule, name: &str, index: usize, args: usize) -> Option<(&'s
         ("timestampadd", 2) => ("\"(TIMESTAMP OR TIMESTAMP WITHOUT TIME ZONE)\"", datetime_like),
         (
             "stddev" | "stddev_samp" | "stddev_pop" | "std" | "variance" | "var_samp" | "var_pop" | "kurtosis"
-            | "skewness",
+            | "skewness" | "spark_product",
             0,
         ) => ("\"DOUBLE\"", numeric_like),
         ("bool_and" | "bool_or" | "every" | "some" | "any", 0) => (
@@ -412,11 +429,23 @@ fn input_type_error(rule: Rule, name: &str, arg_types: &[DataType]) -> Option<St
         let ordinal = crate::spark_error_sql::ordinal(shown);
         let ordinal = if name == "elt" { format!("{ordinal}...") } else { ordinal };
         let name = name.strip_prefix("spark_").unwrap_or(name);
-        Some(format!(
-            "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"{name}(?)\" due to data type mismatch: The {ordinal} parameter requires the {required} type, however \"?{index}\" has the type \"{}\". SQLSTATE: 42K09",
-            crate::spark_error_sql::type_sql(data_type)
-        ))
+        Some(unexpected_input_type(name, &ordinal, index, required, data_type))
     })
+}
+
+/// Spark's UNEXPECTED_INPUT_TYPE of the call's argument `index`; the error
+/// translator fills in the call's (`name(?)`) and argument's (`?n`) text.
+pub(crate) fn unexpected_input_type(
+    name: &str,
+    ordinal: &str,
+    index: usize,
+    required: &str,
+    data_type: &DataType,
+) -> String {
+    format!(
+        "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"{name}(?)\" due to data type mismatch: The {ordinal} parameter requires the {required} type, however \"?{index}\" has the type \"{}\". SQLSTATE: 42K09",
+        crate::spark_error_sql::type_sql(data_type)
+    )
 }
 
 /// `format_string('%s', decimal)`: the backend prints the unscaled integer,
@@ -469,10 +498,51 @@ fn decimal_strings(args: &mut ScalarFunctionArgs) -> Result<()> {
             if matches!(arg.data_type(), DataType::Decimal128(..) | DataType::Decimal256(..)) {
                 *arg = arg.cast_to(&DataType::Utf8, None)?;
                 args.arg_fields[index] = Arc::new(Field::new("s", DataType::Utf8, true));
+            } else if matches!(arg.data_type(), DataType::List(_) | DataType::LargeList(_) | DataType::Map(..) | DataType::Struct(_)) {
+                // Spark formats its internal ARRAY/MAP/STRUCT values.
+                let array = arg.to_array(args.number_rows)?;
+                let texts = (0..array.len())
+                    .map(|row| {
+                        let value = datafusion::common::ScalarValue::try_from_array(&array, row)?;
+                        Ok((!value.is_null()).then(|| internal_text(&value)).transpose()?)
+                    })
+                    .collect::<Result<datafusion::arrow::array::StringArray>>()?;
+                *arg = ColumnarValue::Array(Arc::new(texts));
+                args.arg_fields[index] = Arc::new(Field::new("s", DataType::Utf8, true));
             }
         }
     }
     Ok(())
+}
+
+/// The `toString` of Spark's internal value (`[1,2]`, `keys: [a], values: [1]`).
+fn internal_text(value: &datafusion::common::ScalarValue) -> Result<String> {
+    use datafusion::arrow::array::{Array, ArrayRef};
+    use datafusion::common::ScalarValue;
+    let items = |array: &ArrayRef| -> Result<String> {
+        let texts = (0..array.len())
+            .map(|row| internal_text(&ScalarValue::try_from_array(array, row)?))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(format!("[{}]", texts.join(",")))
+    };
+    Ok(match value {
+        value if value.is_null() => "null".to_owned(),
+        ScalarValue::List(list) => items(&list.value(0))?,
+        ScalarValue::LargeList(list) => items(&list.value(0))?,
+        ScalarValue::Struct(row) => {
+            let texts = row
+                .columns()
+                .iter()
+                .map(|column| internal_text(&ScalarValue::try_from_array(column, 0)?))
+                .collect::<Result<Vec<_>>>()?;
+            format!("[{}]", texts.join(","))
+        }
+        ScalarValue::Map(map) => {
+            let entries = map.value(0);
+            format!("keys: {}, values: {}", items(entries.column(0))?, items(entries.column(1))?)
+        }
+        other => other.cast_to(&DataType::Utf8)?.to_string(),
+    })
 }
 
 /// Spark's refusals that list the argument types (`array_union(1, a)`).
@@ -497,6 +567,16 @@ fn diff_types_error(name: &str, types: &[DataType]) -> Option<String> {
             "MAP_CONCAT_DIFF_TYPES",
             format!("The `map_concat` should all be of type map, but it's [{}].", list(&types.iter().collect::<Vec<_>>())),
         ),
+        ("element_at", [map @ DataType::Map(entries, _), key, ..])
+            if key != &DataType::Null && !same_key(entries, key) =>
+        (
+            "MAP_FUNCTION_DIFF_TYPES",
+            format!(
+                "Input to `element_at` should have been \"MAP\" followed by a value with same key type, but it's [{}, {}].",
+                sql(map),
+                sql(key)
+            ),
+        ),
         ("collect_set", [DataType::Map(..), ..]) => (
             "UNSUPPORTED_INPUT_TYPE",
             "The input of `collect_set` can't be \"MAP\" or \"COLLATED STRING\" type data.".to_owned(),
@@ -514,6 +594,17 @@ fn diff_types_error(name: &str, types: &[DataType]) -> Option<String> {
     Some(format!(
         "[DATATYPE_MISMATCH.{condition}] Cannot resolve \"{name}(?)\" due to data type mismatch: {text} SQLSTATE: 42K09"
     ))
+}
+
+/// A map's key and a lookup key of the same type (numbers widen).
+fn same_key(entries: &datafusion::arrow::datatypes::FieldRef, key: &DataType) -> bool {
+    let DataType::Struct(fields) = entries.data_type() else {
+        return true;
+    };
+    let Some(map_key) = fields.first().map(|field| field.data_type()) else {
+        return true;
+    };
+    map_key == key || map_key.is_numeric() && key.is_numeric() || is_string(map_key) && is_string(key)
 }
 
 /// `sequence(start, stop)`: both integral (STRING casts) or both temporal.
@@ -618,7 +709,10 @@ fn map_type(rule: Rule, index: usize, data_type: &DataType, args: &[DataType]) -
                 Rule::TextThenInt(n) => index < n,
                 _ => false,
             };
-            if text {
+            if text && is_binary(data_type) && matches!(rule, Rule::TextThenInt(_)) {
+                // BINARY as STRING (`left` keeps it: TextSlice).
+                DataType::Utf8
+            } else if text {
                 map_type(Rule::NumberText, index, data_type, args)
             } else if is_string(data_type) {
                 DataType::Int32
@@ -632,7 +726,7 @@ fn map_type(rule: Rule, index: usize, data_type: &DataType, args: &[DataType]) -
         }
         Rule::DateSlice if index > 0 && is_string(data_type) => DataType::Int32,
         Rule::TextAt(n) if index == n => map_type(Rule::NumberText, index, data_type, args),
-        Rule::OnlyBooleanText if data_type == &DataType::Boolean => DataType::Utf8,
+        Rule::OnlyBooleanText if data_type == &DataType::Boolean || is_binary(data_type) => DataType::Utf8,
         Rule::TailText if index > 0 => map_type(Rule::NumberText, index, data_type, args),
         Rule::FirstBigint if index == 0 && numeric_or_text && !data_type.is_integer() => DataType::Int64,
         Rule::FirstTextToDecimal if index == 0 && is_string(data_type) => DataType::Decimal128(38, 18),
@@ -853,6 +947,7 @@ pub(crate) fn wrap_registered(context: &datafusion::prelude::SessionContext) {
 /// Aggregates whose STRING inputs Spark casts to DOUBLE.
 const AGGREGATES: &[&str] = &[
     "regr_avgx",
+    "spark_product",
     "regr_avgy",
     "percentile",
     "regr_count",
@@ -967,10 +1062,20 @@ impl datafusion::logical_expr::AggregateUDFImpl for SparkCoercedAggregate {
     }
 }
 
+/// Spark's boolean aggregates cast a STRING input to BOOLEAN.
+const BOOLEAN_AGGREGATES: [&str; 6] = ["bool_and", "bool_or", "every", "some", "any", "count_if"];
+
+/// Whether `name` (a function's own name) gets Spark's input casts here.
+pub(crate) fn listed(name: &str) -> bool {
+    FUNCTIONS.iter().any(|(listed, _)| *listed == name)
+        || AGGREGATES.contains(&name)
+        || BOOLEAN_AGGREGATES.contains(&name)
+        || name == "collect_set"
+}
+
 fn wrap_aggregates(context: &datafusion::prelude::SessionContext) {
     use datafusion::execution::FunctionRegistry;
-    // Spark's boolean aggregates cast a STRING input to BOOLEAN.
-    let boolean = ["bool_and", "bool_or", "every", "some", "any", "count_if"];
+    let boolean = BOOLEAN_AGGREGATES;
     for (name, target) in AGGREGATES
         .iter()
         .map(|name| (*name, DataType::Float64))

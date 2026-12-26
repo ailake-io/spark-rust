@@ -542,8 +542,9 @@ impl SparkProductFunction {
 }
 
 impl AggregateUDFImpl for SparkProductFunction {
+    // Spark SQL has no `product`: only the DataFrame API's `F.product`.
     fn name(&self) -> &str {
-        "product"
+        "spark_product"
     }
 
     fn signature(&self) -> &Signature {

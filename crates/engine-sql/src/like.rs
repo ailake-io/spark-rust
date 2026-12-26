@@ -43,6 +43,16 @@ impl ScalarUDFImpl for LikeFunction {
                 argument_types.len()
             )));
         }
+        // Spark's LIKE takes STRING operands: no nested value.
+        if let Some((index, data_type)) = argument_types[..2].iter().enumerate().find(|(_, t)| t.is_nested()) {
+            return Err(DataFusionError::Plan(crate::spark_implicit_casts::unexpected_input_type(
+                "like",
+                &crate::spark_error_sql::ordinal(index),
+                index,
+                "\"STRING\"",
+                data_type,
+            )));
+        }
         Ok(DataType::Boolean)
     }
 

@@ -351,9 +351,12 @@ fn type_name(target: &DataType) -> &'static str {
 }
 
 pub(crate) fn cast_invalid(text: &str, target: &DataType) -> DataFusionError {
+    cast_invalid_as(text, type_name(target))
+}
+
+fn cast_invalid_as(text: &str, shown: &str) -> DataFusionError {
     DataFusionError::Execution(format!(
-        "[CAST_INVALID_INPUT] The value '{text}' of the type \"STRING\" cannot be cast to \"{}\" because it is malformed. Correct the value as per the syntax, or change its target type. Use `try_cast` to tolerate malformed input and return NULL instead. SQLSTATE: 22018",
-        type_name(target)
+        "[CAST_INVALID_INPUT] The value '{text}' of the type \"STRING\" cannot be cast to \"{shown}\" because it is malformed. Correct the value as per the syntax, or change its target type. Use `try_cast` to tolerate malformed input and return NULL instead. SQLSTATE: 22018"
     ))
 }
 
@@ -361,14 +364,27 @@ pub(crate) fn cast_invalid(text: &str, target: &DataType) -> DataFusionError {
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub(crate) struct SparkStringCast {
     signature: Signature,
+    /// The type Spark's error names, when it is not the target's.
+    shown: Option<&'static str>,
 }
 
 impl SparkStringCast {
     fn call(inner: Expr, target: &DataType, try_cast: bool, nullable: bool) -> Option<Expr> {
+        Self::call_shown(inner, target, try_cast, nullable, None)
+    }
+
+    fn call_shown(
+        inner: Expr,
+        target: &DataType,
+        try_cast: bool,
+        nullable: bool,
+        shown: Option<&'static str>,
+    ) -> Option<Expr> {
         let target_null = ScalarValue::try_from(target).ok()?;
         Some(Expr::ScalarFunction(ScalarFunction::new_udf(
             Arc::new(ScalarUDF::new_from_impl(SparkStringCast {
                 signature: Signature::any(4, Volatility::Immutable),
+                shown,
             })),
             vec![
                 inner,
@@ -429,7 +445,12 @@ impl ScalarUDFImpl for SparkStringCast {
             match cast_value(text, &target) {
                 Some(value) => values.push(Some(value)),
                 None if null_on_error => values.push(None),
-                None => return Err(cast_invalid(text, &target)),
+                None => {
+                    return Err(match self.shown {
+                        Some(shown) => cast_invalid_as(text, shown),
+                        None => cast_invalid(text, &target),
+                    });
+                }
             }
         }
 
@@ -552,18 +573,25 @@ fn rewrite(expr: Expr, schema: &DFSchema, implicit: bool) -> Result<Transformed<
         // STRING arguments; here before `TypeCoercion`, which folds STRING
         // literals with Arrow (non-null) or leaves them to the function.
         Expr::ScalarFunction(mut function) if !implicit => {
-            let (count, target) = match function.name() {
-                "add_months" => (1, DataType::Date32),
-                "date_diff" | "datediff" => (2, DataType::Date32),
-                "from_utc_timestamp" | "to_utc_timestamp" => {
-                    (1, DataType::Timestamp(TimeUnit::Microsecond, None))
-                }
+            let ntz = DataType::Timestamp(TimeUnit::Microsecond, None);
+            // (first argument, count, target, the type Spark's error names)
+            let (skip, count, target, shown) = match function.name() {
+                "add_months" => (0, 1, DataType::Date32, None),
+                "date_diff" | "datediff" => (0, 2, DataType::Date32, None),
+                // Spark's TIMESTAMP; the engine shifts the wall clock.
+                "from_utc_timestamp" | "to_utc_timestamp" => (0, 1, ntz, Some("TIMESTAMP")),
+                // Spark's date fields read a DATE, the time fields a TIMESTAMP.
+                "date_part" | "datepart" => match date_part_field(&function.args) {
+                    Some(true) => (1, 1, DataType::Date32, None),
+                    Some(false) => (1, 1, ntz, Some("TIMESTAMP")),
+                    None => return Ok(Transformed::no(Expr::ScalarFunction(function))),
+                },
                 _ => return Ok(Transformed::no(Expr::ScalarFunction(function))),
             };
             let mut changed = false;
-            for arg in function.args.iter_mut().take(count) {
+            for arg in function.args.iter_mut().skip(skip).take(count) {
                 if arg.get_type(schema).is_ok_and(|t| is_string(&t)) {
-                    if let Some(call) = SparkStringCast::call(arg.clone(), &target, false, true) {
+                    if let Some(call) = SparkStringCast::call_shown(arg.clone(), &target, false, true, shown) {
                         *arg = call;
                         changed = true;
                     }
@@ -805,5 +833,22 @@ mod tests {
             spark_string_to_timestamp_ntz("2024-01-01 10:00:00 bad"),
             None
         );
+    }
+}
+
+/// Whether `date_part(field, ..)`'s literal field reads a date (`YEAR`) or
+/// a time (`HOUR`); `None` for another field or a computed one.
+fn date_part_field(args: &[Expr]) -> Option<bool> {
+    let Some(Expr::Literal(field, _)) = args.first() else {
+        return None;
+    };
+    let field = field.try_as_str()??.to_ascii_uppercase();
+    match field.as_str() {
+        "YEAR" | "Y" | "YEARS" | "YR" | "YRS" | "YEAROFWEEK" | "QUARTER" | "QTR" | "MONTH" | "MON"
+        | "MONS" | "MONTHS" | "WEEK" | "W" | "WEEKS" | "DAY" | "D" | "DAYS" | "DAYOFWEEK" | "DOW"
+        | "DAYOFWEEK_ISO" | "DOW_ISO" | "DOY" => Some(true),
+        "HOUR" | "H" | "HOURS" | "HR" | "HRS" | "MINUTE" | "M" | "MIN" | "MINS" | "MINUTES" | "SECOND"
+        | "S" | "SEC" | "SECONDS" | "SECS" => Some(false),
+        _ => None,
     }
 }

@@ -172,6 +172,21 @@ fn rewrite(expr: Expr, schema: &DFSchema, ansi: bool) -> Result<Transformed<Expr
         Expr::Not(inner) if inner.get_type(schema).is_ok_and(|t| is_string(&t)) => Ok(
             Transformed::yes(Expr::Not(Box::new(cast_branch(*inner, &DataType::Boolean, schema)?))),
         ),
+        // `arr LIKE '7'`: Spark refuses a nested operand.
+        Expr::Like(like)
+            if !like.case_insensitive && like.expr.get_type(schema).is_ok_and(|t| t.is_nested()) =>
+        {
+            plan_err!(
+                "{}",
+                crate::spark_implicit_casts::unexpected_input_type(
+                    "like",
+                    "first",
+                    0,
+                    "\"STRING\"",
+                    &like.expr.get_type(schema)?
+                )
+            )
+        }
         // `int_col LIKE '1%'`: Spark casts a non-string operand to STRING.
         Expr::Like(mut like)
             if like.expr.get_type(schema).is_ok_and(|t| {
@@ -205,6 +220,18 @@ fn rewrite(expr: Expr, schema: &DFSchema, ansi: bool) -> Result<Transformed<Expr
                             changed = true;
                         }
                     }
+                }
+            }
+            // Spark cannot order a MAP (nor a value holding one).
+            let lower = aggregate.func.name().to_ascii_lowercase();
+            if let ("min" | "max", [arg]) = (lower.as_str(), aggregate.params.args.as_slice()) {
+                let data_type = arg.get_type(schema)?;
+                if has_map(&data_type) {
+                    return plan_err!(
+                        "[DATATYPE_MISMATCH.INVALID_ORDERING_TYPE] Cannot resolve \"{lower}({})\" due to data type mismatch: The `{lower}` does not support ordering on type \"{}\". SQLSTATE: 42K09",
+                        crate::spark_overflow::spark_text(arg),
+                        crate::spark_error_sql::type_sql(&data_type)
+                    );
                 }
             }
             if let Some(filter) = &aggregate.params.filter {
@@ -1294,7 +1321,7 @@ fn check_input_types(function: &ScalarFunction, schema: &DFSchema, ansi: bool) -
                     .unwrap_or_else(|| "true".to_owned());
                 return plan_err!(
                     "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"sort_array({text}, {ascending})\" due to data type mismatch: The first parameter requires the \"ARRAY\" type, however \"{text}\" has the type \"{}\". SQLSTATE: 42K09",
-                    crate::spark_overflow::spark_type(&data_type)
+                    crate::spark_error_sql::type_sql(&data_type)
                 );
             }
         }
@@ -1827,5 +1854,17 @@ impl datafusion::logical_expr::ScalarUDFImpl for SparkNullable {
         args: datafusion::logical_expr::ScalarFunctionArgs,
     ) -> Result<datafusion::logical_expr::ColumnarValue> {
         Ok(args.args.into_iter().next().expect("one argument"))
+    }
+}
+
+/// A MAP, or a nested type holding one.
+fn has_map(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::Map(..) => true,
+        DataType::List(item) | DataType::LargeList(item) | DataType::FixedSizeList(item, _) => {
+            has_map(item.data_type())
+        }
+        DataType::Struct(fields) => fields.iter().any(|field| has_map(field.data_type())),
+        _ => false,
     }
 }
