@@ -29,7 +29,9 @@ Connect session; durable paths are server-local and configured through
 SparkContext.setCheckpointDir or SPARK_RUST_CHECKPOINT_DIR. Descendants rebuild
 their plans after an ancestor is checkpointed.
 
-Not covered: Hadoop input/output formats. Partition IDs
+Hadoop formats (saveAsHadoopFile, saveAsNewAPIHadoopFile, saveAsSequenceFile,
+saveAs*HadoopDataset, hadoopFile, newAPIHadoopFile, sequenceFile, *HadoopRDD)
+run on the server's JVM bridge with the Hadoop classes Spark ships. Partition IDs
 are assigned by the Rust Connect executor when it materializes each partition.
 Partition counts exposed by supported Connect plan nodes are read without
 executing the data; the native server also answers a private AnalyzePlan
@@ -55,6 +57,7 @@ Task retry/speculation semantics are not fully reproduced.
 """
 
 import heapq
+import json
 import itertools
 import operator
 import pickle
@@ -312,6 +315,82 @@ def _chunks(rows, names):
             buf = []
     if buf:
         yield pd.DataFrame(buf, columns=names)
+
+
+# ---- Hadoop formats ----------------------------------------------------
+# Values cross to the JVM bridge as tagged JSON, the Java objects PySpark's
+# Pyrolite would give Java: int -> Integer (32-bit) or Long, float ->
+# Double, str -> String, bool -> Boolean, bytes/bytearray -> byte[], dict
+# -> Map, tuple -> Object[], list -> List, None -> null. Read back, Java's
+# values come as Pyrolite unpickles them (byte[] -> bytearray, Object[] ->
+# tuple).
+
+_HADOOP_SOURCE = "spark_rust_hadoop"
+
+
+def _hadoop_enc(value):
+    import base64
+
+    def enc(v):
+        if v is None or isinstance(v, (bool, str)):
+            return v
+        if isinstance(v, int):
+            if -(2**31) <= v < 2**31:
+                return {"i": v}
+            if -(2**63) <= v < 2**63:
+                return {"j": v}
+            return {"z": str(v)}
+        if isinstance(v, float):
+            return {"d": v}
+        if isinstance(v, (bytes, bytearray)):
+            return {"y": base64.b64encode(bytes(v)).decode("ascii")}
+        if isinstance(v, dict):
+            return {"m": [[enc(k), enc(x)] for k, x in v.items()]}
+        if isinstance(v, tuple):
+            return {"a": [enc(x) for x in v]}
+        if isinstance(v, list):
+            return {"l": [enc(x) for x in v]}
+        raise TypeError(f"cannot write a value of type {type(v).__name__} to a Hadoop output format")
+
+    return json.dumps(enc(value))
+
+
+def _hadoop_dec(text):
+    import base64
+
+    def dec(v):
+        if v is None or isinstance(v, (bool, str)):
+            return v
+        if isinstance(v, dict):
+            if "i" in v:
+                return v["i"]
+            if "j" in v:
+                return v["j"]
+            if "d" in v:
+                return float(v["d"])
+            if "f" in v:
+                return float(v["f"])
+            if "y" in v:
+                return bytearray(base64.b64decode(v["y"]))
+            if "m" in v:
+                return {dec(k): dec(x) for k, x in v["m"]}
+            if "a" in v:
+                return tuple(dec(x) for x in v["a"])
+            if "l" in v:
+                return [dec(x) for x in v["l"]]
+        return v
+
+    return dec(json.loads(text))
+
+
+def _hadoop_options(**options):
+    """Data source options for the Hadoop provider; `conf` as JSON."""
+    out = {}
+    for key, value in options.items():
+        if value is None:
+            continue
+        out[key] = json.dumps(dict(value)) if key == "conf" else str(value)
+    return out
 
 
 def _portable_hash(x):
@@ -1892,6 +1971,69 @@ class RDD:
     def saveAsTextFile(self, path, compressionCodecClass=None):
         self.toTextDF().write.text(path)
 
+    def _hadoop_df(self):
+        """The pairs as `part, key, value` rows (tagged JSON) for the bridge."""
+        import os
+
+        def run(batches):
+            upstream = []
+            values = _values(batches, upstream)
+            part = int(os.environ.get("SPARK_RUST_PARTITION_ID", "0"))
+            rows = ((part, _hadoop_enc(k), _hadoop_enc(v)) for k, v in values)
+            yield from _chunks(rows, ["part", "key", "value"])
+            if upstream:
+                yield _control_frame(upstream, ["part", "key", "value"], "start")
+            terminal = []
+            _drain(terminal)
+            if terminal:
+                yield _control_frame(terminal, ["part", "key", "value"])
+
+        return self._df.mapInPandas(run, "part int, key string, value string")
+
+    def _save_hadoop(self, path, **options):
+        try:
+            options["partitions"] = self.getNumPartitions()
+        except NotImplementedError:
+            pass
+        writer = self._hadoop_df().write.format(_HADOOP_SOURCE).options(**_hadoop_options(**options))
+        writer.save(path) if path is not None else writer.save()
+
+    def saveAsSequenceFile(self, path, compressionCodecClass=None):
+        self._save_hadoop(
+            path, api="old", outputFormat="org.apache.hadoop.mapred.SequenceFileOutputFormat",
+            codec=compressionCodecClass,
+        )
+
+    def saveAsHadoopFile(self, path, outputFormatClass, keyClass=None, valueClass=None,
+                         keyConverter=None, valueConverter=None, conf=None, compressionCodecClass=None):
+        self._save_hadoop(
+            path, api="old", outputFormat=outputFormatClass, keyClass=keyClass, valueClass=valueClass,
+            keyConverter=keyConverter, valueConverter=valueConverter, conf=conf, codec=compressionCodecClass,
+        )
+
+    def saveAsNewAPIHadoopFile(self, path, outputFormatClass, keyClass=None, valueClass=None,
+                               keyConverter=None, valueConverter=None, conf=None):
+        self._save_hadoop(
+            path, api="new", outputFormat=outputFormatClass, keyClass=keyClass, valueClass=valueClass,
+            keyConverter=keyConverter, valueConverter=valueConverter, conf=conf,
+        )
+
+    def saveAsHadoopDataset(self, conf, keyConverter=None, valueConverter=None):
+        self._save_hadoop(
+            None, api="old", outputFormat=(conf or {}).get("mapred.output.format.class"),
+            keyClass=(conf or {}).get("mapreduce.job.output.key.class"),
+            valueClass=(conf or {}).get("mapreduce.job.output.value.class"),
+            keyConverter=keyConverter, valueConverter=valueConverter, conf=conf,
+        )
+
+    def saveAsNewAPIHadoopDataset(self, conf, keyConverter=None, valueConverter=None):
+        self._save_hadoop(
+            None, api="new", outputFormat=(conf or {}).get("mapreduce.job.outputformat.class"),
+            keyClass=(conf or {}).get("mapreduce.job.output.key.class"),
+            valueClass=(conf or {}).get("mapreduce.job.output.value.class"),
+            keyConverter=keyConverter, valueConverter=valueConverter, conf=conf,
+        )
+
     def toTextDF(self):
         def run(batches):
             upstream = []
@@ -2239,6 +2381,67 @@ class SparkContext:
                 yield pd.DataFrame({"v": [_dumps((p, t)) for p, t in zip(batch["p"], batch["value"])]})
 
         return RDD(df.mapInPandas(run, _SCHEMA), self, partition_count)
+
+    def _hadoop_rdd(self, path, **options):
+        reader = self._spark.read.format(_HADOOP_SOURCE).options(**_hadoop_options(**options))
+        df = reader.load(path) if path is not None else reader.load()
+        # Resolve through the regular path first: its errors are Spark's
+        # exceptions (ClassNotFoundException for a missing key class, ...).
+        df.schema
+        partition_count = _known_dataframe_partition_count(df)
+
+        def run(batches):
+            import pandas as pd
+
+            for batch in batches:
+                yield pd.DataFrame(
+                    {"v": [_dumps((_hadoop_dec(k), _hadoop_dec(v))) for k, v in zip(batch["key"], batch["value"])]}
+                )
+
+        return RDD(df.mapInPandas(run, _SCHEMA), self, partition_count)
+
+    def _min_splits(self, minSplits):
+        if minSplits is not None:
+            return minSplits
+        return getattr(self, "defaultMinPartitions", 2)
+
+    def sequenceFile(self, path, keyClass=None, valueClass=None, keyConverter=None, valueConverter=None,
+                     minSplits=None, batchSize=0):
+        return self._hadoop_rdd(
+            path, api="old", inputFormat="org.apache.hadoop.mapred.SequenceFileInputFormat",
+            keyClass=keyClass or "org.apache.hadoop.io.Text", valueClass=valueClass or "org.apache.hadoop.io.Text",
+            keyConverter=keyConverter, valueConverter=valueConverter, minPartitions=self._min_splits(minSplits),
+        )
+
+    def hadoopFile(self, path, inputFormatClass, keyClass, valueClass, keyConverter=None, valueConverter=None,
+                   conf=None, batchSize=0):
+        return self._hadoop_rdd(
+            path, api="old", inputFormat=inputFormatClass, keyClass=keyClass, valueClass=valueClass,
+            keyConverter=keyConverter, valueConverter=valueConverter, conf=conf,
+            minPartitions=self._min_splits(None),
+        )
+
+    def newAPIHadoopFile(self, path, inputFormatClass, keyClass, valueClass, keyConverter=None,
+                         valueConverter=None, conf=None, batchSize=0):
+        return self._hadoop_rdd(
+            path, api="new", inputFormat=inputFormatClass, keyClass=keyClass, valueClass=valueClass,
+            keyConverter=keyConverter, valueConverter=valueConverter, conf=conf,
+        )
+
+    def hadoopRDD(self, inputFormatClass, keyClass, valueClass, keyConverter=None, valueConverter=None,
+                  conf=None, batchSize=0):
+        return self._hadoop_rdd(
+            None, api="old", inputFormat=inputFormatClass, keyClass=keyClass, valueClass=valueClass,
+            keyConverter=keyConverter, valueConverter=valueConverter, conf=conf,
+            minPartitions=self._min_splits(None),
+        )
+
+    def newAPIHadoopRDD(self, inputFormatClass, keyClass, valueClass, keyConverter=None, valueConverter=None,
+                        conf=None, batchSize=0):
+        return self._hadoop_rdd(
+            None, api="new", inputFormat=inputFormatClass, keyClass=keyClass, valueClass=valueClass,
+            keyConverter=keyConverter, valueConverter=valueConverter, conf=conf,
+        )
 
     def _text(self, df, column):
         partition_count = _known_dataframe_partition_count(df)

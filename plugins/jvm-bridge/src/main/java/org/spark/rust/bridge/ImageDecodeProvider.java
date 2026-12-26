@@ -53,8 +53,11 @@ public final class ImageDecodeProvider implements OperationProvider {
             javax.imageio.ImageReader reader = readers.next();
             try {
                 reader.setInput(stream, true, true);
-                long pixels = (long) reader.getWidth(0) * reader.getHeight(0);
-                return pixels * 4 <= Integer.MAX_VALUE;
+                // ImageIO's raster plus Spark's BGR copy: about 8 bytes a pixel,
+                // within half the heap and a Java array.
+                long pixels = Math.multiplyExact((long) reader.getWidth(0), (long) reader.getHeight(0));
+                long bytes = Math.multiplyExact(pixels, 8L);
+                return bytes / 2 <= Integer.MAX_VALUE && bytes <= Runtime.getRuntime().maxMemory() / 2;
             } finally {
                 reader.dispose();
             }
@@ -89,9 +92,14 @@ public final class ImageDecodeProvider implements OperationProvider {
                     for (int i = 0; i < rows; i++) {
                         String origin = origins.isNull(i) ? null : new String(origins.get(i), java.nio.charset.StandardCharsets.UTF_8);
                         byte[] encoded = data.isNull(i) ? new byte[0] : data.get(i);
-                        scala.Option<Row> decoded = withinBudget(encoded)
-                                ? ImageSchema$.MODULE$.decode(origin, encoded)
-                                : scala.Option.empty();
+                        scala.Option<Row> decoded;
+                        try {
+                            decoded = withinBudget(encoded)
+                                    ? ImageSchema$.MODULE$.decode(origin, encoded)
+                                    : scala.Option.empty();
+                        } catch (OutOfMemoryError e) {
+                            decoded = scala.Option.empty(); // one huge image is an invalid row
+                        }
                         boolean valid = decoded.isDefined();
                         ((BitVector) out.getVector(0)).setSafe(i, valid ? 1 : 0);
                         if (valid) {

@@ -5,3 +5,4 @@ org.spark.rust.bridge.JdbcBridgeProvider
 org.spark.rust.bridge.FunctionClassProvider
 org.spark.rust.bridge.ReflectProvider
 org.spark.rust.bridge.ImageDecodeProvider
+org.spark.rust.bridge.HadoopProvider

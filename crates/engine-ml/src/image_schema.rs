@@ -1175,6 +1175,8 @@ pub fn decode_jpeg(origin: Option<String>, bytes: &[u8]) -> Result<ImageData, Im
     let mut adobe_transform: Option<u8> = None;
     let mut sof: Option<(i32, i32, Vec<JpegComponent>, bool)> = None;
     let mut scanned = false;
+    // Frame components some scan has covered (bit per component index).
+    let mut scanned_components = 0u64;
     let mut pos = 2_usize;
     loop {
         if pos >= bytes.len() {
@@ -1365,6 +1367,10 @@ pub fn decode_jpeg(origin: Option<String>, bytes: &[u8]) -> Result<ImageData, Im
                 if segment.len() < 1 + scan_count * 2 + 3 {
                     return Err(ImageSchemaError::Corrupt("short SOS".to_string()));
                 }
+                let frame_components = sof.as_ref().map_or(0, |(_, _, comps, _)| comps.len());
+                if scan_count == 0 || scan_count > 4 || scan_count > frame_components {
+                    return Err(ImageSchemaError::Corrupt("bad SOS component count".to_string()));
+                }
                 let ss = segment[1 + scan_count * 2] as usize;
                 let se = segment[2 + scan_count * 2] as usize;
                 let ah_al = segment[3 + scan_count * 2];
@@ -1377,7 +1383,11 @@ pub fn decode_jpeg(origin: Option<String>, bytes: &[u8]) -> Result<ImageData, Im
                     })?;
                     comps[index].dc_table = (tables >> 4) as usize;
                     comps[index].ac_table = (tables & 0x0f) as usize;
+                    if scan_indexes.contains(&index) {
+                        return Err(ImageSchemaError::Corrupt(format!("SOS repeats component {id}")));
+                    }
                     scan_indexes.push(index);
+                    scanned_components |= 1u64 << index.min(63);
                 }
                 let scan = ScanSpec {
                     comp_indexes: scan_indexes,
@@ -1460,8 +1470,8 @@ pub fn decode_jpeg(origin: Option<String>, bytes: &[u8]) -> Result<ImageData, Im
             "JPEG ended before start of scan".to_string(),
         ));
     };
-    if !scanned {
-        return Err(ImageSchemaError::Corrupt("JPEG has no scan".to_string()));
+    if !scanned || (0..comps.len()).any(|i| scanned_components & (1u64 << i.min(63)) == 0) {
+        return Err(ImageSchemaError::Corrupt("JPEG scans do not cover every component".to_string()));
     }
     finish_image(comps, &quant_tables, width, height, adobe_transform, origin)
 }

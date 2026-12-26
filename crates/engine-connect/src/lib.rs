@@ -396,7 +396,7 @@ fn data_source_not_found(format: &str) -> Option<ConnectError> {
     const KNOWN: &[&str] = &[
         "parquet", "csv", "json", "text", "orc", "avro", "xml", "binaryfile", "image", "libsvm", "jdbc",
         "noop", "console", "kafka", "socket", "rate", "rate-micro-batch", "delta", "iceberg",
-        "ailake", "arrow", "arrow_ipc", "ducklake", "duckdb", "hive",
+        "ailake", "arrow", "arrow_ipc", "ducklake", "duckdb", "hive", HADOOP_SOURCE,
     ];
     if format.contains('.') || KNOWN.iter().any(|k| format.eq_ignore_ascii_case(k)) {
         return None;
@@ -405,6 +405,11 @@ fn data_source_not_found(format: &str) -> Option<ConnectError> {
         "{JVM_EXCEPTION_PREFIX}org.apache.spark.SparkClassNotFoundException,java.lang.ClassNotFoundException,java.lang.ReflectiveOperationException,java.lang.Exception,java.lang.Throwable] [DATA_SOURCE_NOT_FOUND] Failed to find the data source: {format}. Make sure the provider name is correct and the package is properly registered and compatible with your Spark version. SQLSTATE: 42K02"
     )))
 }
+
+/// The internal source the RDD API's Hadoop formats travel through
+/// (`saveAsHadoopFile`, `sequenceFile`, ...): rows `part, key, value` of
+/// tagged JSON values, run by the JVM bridge's Hadoop provider.
+const HADOOP_SOURCE: &str = "spark_rust_hadoop";
 
 /// A bridge JDBC failure: the exception Spark throws when the bridge
 /// relays one (`[_JVM_EXCEPTION:...] message`), else the bridge's error.
@@ -10230,6 +10235,9 @@ impl ConnectSession {
         // Spark's batch sinks without a path: `noop` runs the query and
         // drops the rows; `console` prints them (show) on the server.
         let source = write.source.as_deref().unwrap_or_default().to_ascii_lowercase();
+        if source == HADOOP_SOURCE {
+            return self.write_hadoop(write).await;
+        }
         if matches!(write.save_type, None | Some(SaveType::Path(_))) && (source == "noop" || source == "console") {
             let input = write.input.as_ref().ok_or_else(|| {
                 ConnectError::UnsupportedPlan("WriteOperation has no input relation".into())
@@ -11335,6 +11343,120 @@ impl ConnectSession {
             .await
             .map_err(ConnectError::Sql)?;
         Ok(self.sql.read_batches(schema, vec![batches])?)
+    }
+
+    /// The Hadoop provider's config from the source's options (`conf` is a
+    /// JSON object of Hadoop settings).
+    fn hadoop_config(options: &HashMap<String, String>, path: Option<&str>) -> serde_json::Value {
+        let get = |key: &str| options.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v.clone());
+        let conf = get("conf")
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+            .unwrap_or_else(|| serde_json::json!({}));
+        serde_json::json!({
+            "api": get("api").unwrap_or_else(|| "old".into()),
+            "path": path,
+            "outputFormat": get("outputFormat"),
+            "inputFormat": get("inputFormat"),
+            "keyClass": get("keyClass"),
+            "valueClass": get("valueClass"),
+            "codec": get("codec"),
+            "partitions": get("partitions").and_then(|p| p.parse::<i64>().ok()),
+            "minPartitions": get("minPartitions").and_then(|p| p.parse::<i64>().ok()),
+            "conf": conf,
+        })
+    }
+
+    /// `sequenceFile` / `hadoopFile` / `newAPIHadoopFile` / `*HadoopRDD`:
+    /// `key, value` rows, one partition per input split.
+    async fn read_hadoop(&self, source: &proto::read::DataSource) -> Result<NativeQuery, ConnectError> {
+        if self.restricted {
+            return Err(restricted_error("Hadoop input formats"));
+        }
+        let config = Self::hadoop_config(&source.options, source.paths.first().map(String::as_str));
+        let endpoint = jvm_plugin::bridge_endpoint();
+        let answer = jvm_plugin::invoke_bridge_aux(
+            &endpoint,
+            "hadoop_read:",
+            Vec::new(),
+            serde_json::to_vec(&config).unwrap_or_default(),
+        )
+        .await
+        .map_err(|error| jdbc_error(error, "Hadoop read"))?;
+        // Arrow IPC, then the split count (4 bytes, big-endian).
+        let (ipc, count) = answer.split_at(answer.len().saturating_sub(4));
+        let splits = count.try_into().map(u32::from_be_bytes).unwrap_or(0) as usize;
+        let reader = datafusion::arrow::ipc::reader::StreamReader::try_new(std::io::Cursor::new(ipc), None)?;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("key", ArrowDataType::Utf8, true),
+            Field::new("value", ArrowDataType::Utf8, true),
+        ]));
+        let mut partitions: Vec<Vec<RecordBatch>> = vec![Vec::new(); splits];
+        for batch in reader {
+            let batch = batch?;
+            use datafusion::arrow::array::AsArray;
+            let parts = batch.column(0).as_primitive::<datafusion::arrow::datatypes::Int32Type>().clone();
+            for split in 0..splits {
+                let mask = datafusion::arrow::array::BooleanArray::from(
+                    (0..batch.num_rows()).map(|row| parts.value(row) as usize == split).collect::<Vec<_>>(),
+                );
+                let rows = datafusion::arrow::compute::filter_record_batch(&batch, &mask)?;
+                if rows.num_rows() > 0 {
+                    partitions[split].push(RecordBatch::try_new(
+                        schema.clone(),
+                        vec![rows.column(1).clone(), rows.column(2).clone()],
+                    )?);
+                }
+            }
+        }
+        if partitions.is_empty() {
+            partitions.push(Vec::new());
+        }
+        Ok(self.sql.read_batches(schema, partitions)?)
+    }
+
+    /// `saveAsHadoopFile` / `saveAsNewAPIHadoopFile` / `saveAsSequenceFile`
+    /// / `saveAs*HadoopDataset`: `part, key, value` rows written by the
+    /// bridge with the Hadoop output format.
+    async fn write_hadoop(&self, write: &proto::WriteOperation) -> Result<(), ConnectError> {
+        if self.restricted {
+            return Err(restricted_error("Hadoop output formats"));
+        }
+        let path = match write.save_type.as_ref() {
+            Some(proto::write_operation::SaveType::Path(path)) => Some(path.clone()),
+            _ => None,
+        };
+        let config = Self::hadoop_config(&option_map(&write.options), path.as_deref());
+        let input = write.input.as_ref().ok_or_else(|| {
+            ConnectError::UnsupportedPlan("WriteOperation has no input relation".into())
+        })?;
+        let query = self.plan_relation(input).await?;
+        let batches = query
+            .collect()
+            .await
+            .map_err(ConnectError::Sql)?
+            .iter()
+            .map(jvm_plugin::plain_string_types)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(ConnectError::Sql)?;
+        let schema = match batches.first() {
+            Some(batch) => batch.schema(),
+            None => jvm_plugin::plain_string_types(&RecordBatch::new_empty(query.arrow_schema()))
+                .map_err(ConnectError::Sql)?
+                .schema(),
+        };
+        let mut ipc = Vec::new();
+        {
+            let mut writer = datafusion::arrow::ipc::writer::StreamWriter::try_new(&mut ipc, &schema)?;
+            for batch in &batches {
+                writer.write(batch)?;
+            }
+            writer.finish()?;
+        }
+        let endpoint = jvm_plugin::bridge_endpoint();
+        jvm_plugin::invoke_bridge_aux(&endpoint, "hadoop_write:", ipc, serde_json::to_vec(&config).unwrap_or_default())
+            .await
+            .map_err(|error| jdbc_error(error, "Hadoop write"))?;
+        Ok(())
     }
 
     async fn read_jdbc(
@@ -12987,6 +13109,9 @@ impl ConnectSession {
                             .to_ascii_lowercase();
                         if format == "jdbc" {
                             return self.read_jdbc(source).await;
+                        }
+                        if format == HADOOP_SOURCE {
+                            return self.read_hadoop(source).await;
                         }
                         if format == "ducklake" || format == "duckdb" {
                             let batches = duckdb_plugin::read(
