@@ -390,6 +390,55 @@ pub(crate) const UNCLASSIFIED_ANALYSIS_ERROR: &str = "[_UNCLASSIFIED_ANALYSIS] "
 /// `[_JVM_EXCEPTION:java.lang.IllegalArgumentException] requirement failed`.
 pub(crate) const JVM_EXCEPTION_PREFIX: &str = "[_JVM_EXCEPTION:";
 
+/// The `'...'` literals of an SQL fragment, unescaped (`''` is `'`).
+fn sql_string_literals(text: &str) -> Vec<String> {
+    let mut literals = Vec::new();
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\'' {
+            continue;
+        }
+        let mut literal = String::new();
+        while let Some(c) = chars.next() {
+            if c == '\'' {
+                if chars.peek() == Some(&'\'') {
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+            literal.push(c);
+        }
+        literals.push(literal);
+    }
+    literals
+}
+
+/// Spark's `StorageLevel.fromString`, by name in any case.
+fn spark_storage_level(name: &str) -> Result<proto::StorageLevel, ConnectError> {
+    let (use_disk, use_memory, use_off_heap, deserialized, replication) = match name.to_ascii_uppercase().as_str() {
+        "NONE" => (false, false, false, false, 1),
+        "DISK_ONLY" => (true, false, false, false, 1),
+        "DISK_ONLY_2" => (true, false, false, false, 2),
+        "DISK_ONLY_3" => (true, false, false, false, 3),
+        "MEMORY_ONLY" => (false, true, false, true, 1),
+        "MEMORY_ONLY_2" => (false, true, false, true, 2),
+        "MEMORY_ONLY_SER" => (false, true, false, false, 1),
+        "MEMORY_ONLY_SER_2" => (false, true, false, false, 2),
+        "MEMORY_AND_DISK" => (true, true, false, true, 1),
+        "MEMORY_AND_DISK_2" => (true, true, false, true, 2),
+        "MEMORY_AND_DISK_SER" => (true, true, false, false, 1),
+        "MEMORY_AND_DISK_SER_2" => (true, true, false, false, 2),
+        "OFF_HEAP" => (true, true, true, false, 1),
+        _ => {
+            return Err(ConnectError::UnsupportedPlan(format!(
+                "{JVM_EXCEPTION_PREFIX}java.lang.IllegalArgumentException] Invalid StorageLevel: {name}"
+            )))
+        }
+    };
+    Ok(proto::StorageLevel { use_disk, use_memory, use_off_heap, deserialized, replication })
+}
+
 /// Short names of the data sources Spark or this engine knows; any other
 /// short name is Spark's DATA_SOURCE_NOT_FOUND (class names are left to
 /// the reader).
@@ -1381,10 +1430,12 @@ impl ConnectSession {
             deserialized: true,
             replication: 1,
         });
-        if (!level.use_memory && !level.use_disk) || level.use_off_heap || level.replication != 1 {
-            return Err(ConnectError::UnsupportedPlan(
-                "native Connect cache requires memory or disk storage, on-heap data, and replication=1; off-heap and replicated levels are unsupported".into(),
-            ));
+        // Every level is kept as given, as Spark reports it. One node: no
+        // replicas (Spark's local mode has no peers either); off-heap data
+        // stays in memory, disk levels spill to a local file. NONE caches
+        // nothing, as Spark's CacheManager.
+        if !level.use_memory && !level.use_disk && !level.use_off_heap {
+            return Ok(level);
         }
 
         let query = self
@@ -1444,12 +1495,19 @@ impl ConnectSession {
         &self,
         relation: &proto::Relation,
     ) -> Result<proto::StorageLevel, ConnectError> {
+        // `spark.table(name)` asked again carries new plan ids.
+        let identity = |relation: &proto::Relation| {
+            let mut relation = relation.clone();
+            relation.common = None;
+            crate::streaming::plan_identity(&relation)
+        };
+        let wanted = identity(relation);
         Ok(self
             .cached_relations
             .read()
             .map_err(|_| ConnectError::UnsupportedPlan("cache lock is poisoned".into()))?
             .iter()
-            .find(|(cached_relation, _)| cached_relation == relation)
+            .find(|(cached_relation, _)| cached_relation == relation || identity(cached_relation) == wanted)
             .map(|(_, entry)| entry.storage_level.clone())
             .unwrap_or(proto::StorageLevel {
                 use_disk: false,
@@ -6279,7 +6337,8 @@ impl ConnectSession {
             // o cache é indexado pela relação Connect `Read` equivalente.
             CatType::IsCached(request) => {
                 let relation = self.table_read_relation(&request.table_name).await?;
-                boolean_value(self.get_storage_level(&relation)?.use_memory)?
+                let level = self.get_storage_level(&relation)?;
+                boolean_value(level.use_memory || level.use_disk || level.use_off_heap)?
             }
             CatType::CacheTable(request) => {
                 let relation = self.table_read_relation(&request.table_name).await?;
@@ -8721,12 +8780,22 @@ impl ConnectSession {
         if let Some(rest) = cache_rest {
             let name = table_word(rest);
             let mut after = rest[rest.find(char::is_whitespace).unwrap_or(rest.len())..].trim();
-            // `OPTIONS ('storageLevel' ...)`: the default level is used.
+            // `OPTIONS ('storageLevel' 'DISK_ONLY')`; other options are ignored.
+            let mut storage_level = None;
             if after.get(..7).is_some_and(|word| word.eq_ignore_ascii_case("OPTIONS")) {
-                after = match after.find(')') {
-                    Some(close) => after[close + 1..].trim(),
-                    None => "",
+                let (options, rest) = match after.find(')') {
+                    Some(close) => (&after[7..close], after[close + 1..].trim()),
+                    None => (&after[7..], ""),
                 };
+                let literals = sql_string_literals(options);
+                for pair in literals.chunks(2) {
+                    if let [key, value] = pair {
+                        if key.eq_ignore_ascii_case("storageLevel") {
+                            storage_level = Some(spark_storage_level(value)?);
+                        }
+                    }
+                }
+                after = rest;
             }
             if after.get(..3).is_some_and(|word| word.eq_ignore_ascii_case("AS ")) {
                 after = after[3..].trim();
@@ -8740,7 +8809,7 @@ impl ConnectSession {
             }
             Box::pin(self.plan_catalog(&catalog_call(CatType::CacheTable(proto::CacheTable {
                 table_name: name,
-                storage_level: None,
+                storage_level,
             }))))
             .await?;
             return rows(&[], Vec::new()).map(Some);

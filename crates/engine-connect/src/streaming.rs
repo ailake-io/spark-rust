@@ -782,7 +782,7 @@ fn restore_source_offset(
 /// (`df.col`, e.g. in join conditions) get new ids in every session, so they
 /// are renumbered in order of appearance; plans without them keep the
 /// original encoding (existing checkpoints stay valid).
-fn plan_identity(relation: &proto::Relation) -> String {
+pub(crate) fn plan_identity(relation: &proto::Relation) -> String {
     let text = format!("{relation:?}");
     const MARKER: &str = "plan_id: Some(";
     if !text.contains(MARKER) {
