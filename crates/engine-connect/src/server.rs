@@ -2193,7 +2193,7 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
             };
             let server = self.clone();
             let running = Arc::clone(&operation);
-            tokio::spawn(async move {
+            let task = tokio::spawn(async move {
                 use tokio_stream::StreamExt;
                 let items = match server.execute_plan_batch(request).await {
                     Ok(response) => response.into_inner().collect::<Vec<_>>().await,
@@ -2201,6 +2201,7 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
                 };
                 running.finish(items);
             });
+            operation.set_task(task.abort_handle());
             return Ok(Response::new(Box::pin(operation.stream(0)) as Self::ExecutePlanStream));
         }
         let response = self.execute_plan_batch(request).await?;

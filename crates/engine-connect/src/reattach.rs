@@ -33,6 +33,27 @@ pub(crate) struct Operation {
     state: Mutex<State>,
     last_access: Mutex<Instant>,
     changed: tokio::sync::watch::Sender<usize>,
+    /// Streams attached now.
+    readers: std::sync::atomic::AtomicUsize,
+    /// The task running the execution, aborted when it is abandoned.
+    task: Mutex<Option<tokio::task::AbortHandle>>,
+}
+
+/// Counts an attached stream while it lives.
+struct Reader(Arc<Operation>);
+
+impl Reader {
+    fn new(operation: Arc<Operation>) -> Self {
+        operation.readers.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self(operation)
+    }
+}
+
+impl Drop for Reader {
+    fn drop(&mut self) {
+        self.0.touch();
+        self.0.readers.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 impl Operation {
@@ -41,7 +62,29 @@ impl Operation {
             state: Mutex::default(),
             last_access: Mutex::new(Instant::now()),
             changed: tokio::sync::watch::channel(0).0,
+            readers: Default::default(),
+            task: Mutex::default(),
         }
+    }
+
+    /// Records the task running this execution.
+    pub(crate) fn set_task(&self, task: tokio::task::AbortHandle) {
+        if let Ok(mut slot) = self.task.lock() {
+            *slot = Some(task);
+        }
+    }
+
+    /// Stops the execution if it still runs.
+    fn abort(&self) {
+        if let Some(task) = self.task.lock().ok().and_then(|mut slot| slot.take()) {
+            task.abort();
+        }
+    }
+
+    /// No stream attached and untouched for [`DETACHED_TIMEOUT`].
+    fn abandoned(&self) -> bool {
+        self.readers.load(std::sync::atomic::Ordering::SeqCst) == 0
+            && self.last_access.lock().map(|at| at.elapsed() >= DETACHED_TIMEOUT).unwrap_or(true)
     }
 
     fn touch(&self) {
@@ -112,7 +155,9 @@ impl Operation {
     ) -> impl tokio_stream::Stream<Item = Item> + Send + 'static {
         let changed = self.changed.subscribe();
         let deadline = tokio::time::Instant::now() + MAX_STREAM_WAIT;
-        futures::stream::unfold((self, start, changed), move |(operation, index, mut changed)| async move {
+        let reader = Reader::new(self);
+        futures::stream::unfold((reader, start, changed), move |(reader, index, mut changed)| async move {
+            let operation = Arc::clone(&reader.0);
             loop {
                 operation.touch();
                 let next = {
@@ -126,7 +171,7 @@ impl Operation {
                     }
                 };
                 if let Some(item) = next {
-                    return Some((item, (operation, index + 1, changed)));
+                    return Some((item, (reader, index + 1, changed)));
                 }
                 match tokio::time::timeout_at(deadline, changed.changed()).await {
                     Ok(Ok(())) => continue,
@@ -139,6 +184,18 @@ impl Operation {
 
 type Key = (crate::server::SessionKey, String);
 
+/// Drops abandoned operations (Spark's `detachedTimeout`), stopping the
+/// ones still running.
+fn sweep(operations: &mut HashMap<Key, Arc<Operation>>) {
+    operations.retain(|_, operation| {
+        if !operation.abandoned() {
+            return true;
+        }
+        operation.abort();
+        false
+    });
+}
+
 /// Buffered operations by session and operation id.
 #[derive(Clone, Default)]
 pub(crate) struct Operations(Arc<Mutex<HashMap<Key, Arc<Operation>>>>);
@@ -146,11 +203,9 @@ pub(crate) struct Operations(Arc<Mutex<HashMap<Key, Arc<Operation>>>>);
 impl Operations {
     /// Registers a new operation; `None` when the id is taken.
     pub(crate) fn insert(&self, key: Key) -> Option<Arc<Operation>> {
+        self.start_sweeper();
         let mut operations = self.0.lock().ok()?;
-        operations.retain(|_, operation| {
-            !operation.is_complete()
-                || operation.last_access.lock().map(|at| at.elapsed() < DETACHED_TIMEOUT).unwrap_or(false)
-        });
+        sweep(&mut operations);
         if operations.contains_key(&key) {
             return None;
         }
@@ -159,8 +214,25 @@ impl Operations {
         Some(operation)
     }
 
-    pub(crate) fn contains(&self, key: &Key) -> bool {
-        self.0.lock().map(|operations| operations.contains_key(key)).unwrap_or(false)
+    /// Sweeps abandoned operations every minute while this registry lives.
+    fn start_sweeper(&self) {
+        static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else { return };
+        if STARTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        let registry = Arc::downgrade(&self.0);
+        runtime.spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                let Some(registry) = registry.upgrade() else { break };
+                let mut operations = match registry.lock() {
+                    Ok(operations) => operations,
+                    Err(_) => break,
+                };
+                sweep(&mut operations);
+            }
+        });
     }
 
     /// `ReattachExecute`: the stream after `last_response_id`.
@@ -195,14 +267,22 @@ impl Operations {
                 }
                 false
             }
-            None => operations.remove(key).is_some_and(|operation| !operation.is_complete()),
+            None => operations.remove(key).is_some_and(|operation| {
+                operation.abort();
+                !operation.is_complete()
+            }),
         }
     }
 
     /// Drops every operation of `session`.
     pub(crate) fn release_session(&self, session: &crate::server::SessionKey) {
         if let Ok(mut operations) = self.0.lock() {
-            operations.retain(|(owner, _), _| owner != session);
+            operations.retain(|(owner, _), operation| {
+                if owner == session {
+                    operation.abort();
+                }
+                owner != session
+            });
         }
     }
 }
@@ -233,5 +313,20 @@ mod tests {
         operations.release(&key, None);
         let gone = operations.reattach(&key, Some("b")).err().expect("released");
         assert!(gone.message().contains("OPERATION_NOT_FOUND"));
+    }
+
+    #[tokio::test]
+    async fn attached_streams_keep_an_operation_alive() {
+        use std::sync::atomic::Ordering;
+        let operation = std::sync::Arc::new(super::Operation::new());
+        let stream = std::sync::Arc::clone(&operation).stream(0);
+        assert_eq!(operation.readers.load(Ordering::SeqCst), 1);
+        assert!(!operation.abandoned());
+        drop(stream);
+        assert_eq!(operation.readers.load(Ordering::SeqCst), 0);
+        let task = tokio::spawn(std::future::pending::<()>());
+        operation.set_task(task.abort_handle());
+        operation.abort();
+        assert!(task.await.unwrap_err().is_cancelled(), "abandoned executions stop");
     }
 }
