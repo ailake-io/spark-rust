@@ -613,11 +613,39 @@ fn ycc_to_bgr(y: &[u8], cb: &[u8], cr: &[u8], out: &mut Vec<u8>) {
 
 // ---------------------------------------------------------------- parse
 
+/// Each scan walks the whole frame even without entropy data, so the
+/// work is bounded by counting scans first (libjpeg-turbo's max_scans).
+/// Real files use a few dozen. Final: such a file is an invalid row, as
+/// ImageIO would grind through it and the bridge must not either.
 const MAX_SCANS: usize = 100;
+
+/// SOS markers in the stream: a marker-only pass, entropy data skipped.
+fn count_scans(bytes: &[u8]) -> usize {
+    let (mut pos, mut scans) = (2usize, 0usize);
+    while pos + 3 < bytes.len() {
+        if bytes[pos] != 0xff || matches!(bytes[pos + 1], 0xff | 0x00 | 0x01 | 0xd0..=0xd8) {
+            pos += 1;
+            continue;
+        }
+        if bytes[pos + 1] == 0xd9 {
+            break;
+        }
+        let length = usize::from(u16::from_be_bytes([bytes[pos + 2], bytes[pos + 3]])).max(2);
+        pos += 2 + length;
+        if bytes[pos - length - 1] == 0xda {
+            scans += 1;
+            pos = Bits::scan_end(bytes, pos);
+        }
+    }
+    scans
+}
 
 pub(super) fn decode(origin: Option<String>, bytes: &[u8]) -> Result<ImageData, ImageSchemaError> {
     if !bytes.starts_with(&[0xff, 0xd8]) {
         return Err(corrupt("missing JPEG SOI"));
+    }
+    if count_scans(bytes) > MAX_SCANS {
+        return Err(ImageSchemaError::ResourceLimit(format!("JPEG with more than {MAX_SCANS} scans")));
     }
     let mut quant: [Option<[u16; 64]>; 4] = [None; 4];
     let mut dc_tables: [Option<Huffman>; 4] = Default::default();
@@ -782,14 +810,7 @@ pub(super) fn decode(origin: Option<String>, bytes: &[u8]) -> Result<ImageData, 
                 let Some(frame) = frame.as_mut() else {
                     return Err(corrupt("SOS before SOF"));
                 };
-                // Each scan walks the whole frame even without entropy data:
-                // bound the work (libjpeg-turbo's max_scans). Real files use
-                // a few dozen. Final: such a file is an invalid row (ImageIO
-                // would grind through it; the bridge must not either).
                 scans += 1;
-                if scans > MAX_SCANS {
-                    return Err(ImageSchemaError::ResourceLimit(format!("JPEG with more than {MAX_SCANS} scans")));
-                }
                 let n = usize::from(*segment.first().ok_or_else(|| corrupt("short SOS"))?);
                 if n == 0 || n > 4 || n > frame.comps.len() || segment.len() < 4 + n * 2 {
                     return Err(corrupt("bad SOS"));

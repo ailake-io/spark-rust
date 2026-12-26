@@ -3721,4 +3721,16 @@ fn jpeg_decode_matches_spark_imageio_bytes() {
     }
     bomb.extend_from_slice(&[0xff, 0xd9]);
     assert!(matches!(engine_ml::read_image(None, &bomb), Err(engine_ml::ImageSchemaError::ResourceLimit(_))));
+    // Also when an earlier scan fails first (a bad restart marker).
+    let restart = std::fs::read(format!("{dir}/restart.jpg")).unwrap();
+    let sos = restart.windows(2).position(|w| w == [0xff, 0xda]).unwrap();
+    let rst = sos + restart[sos..].windows(2).position(|w| w[0] == 0xff && (0xd0..=0xd7).contains(&w[1])).unwrap();
+    let mut broken = restart.clone();
+    broken[rst + 1] = 0xd5;
+    let mut bomb = broken[..restart.len() - 2].to_vec();
+    for _ in 0..101 {
+        bomb.extend_from_slice(&restart[sos..restart.len() - 2]);
+    }
+    bomb.extend_from_slice(&[0xff, 0xd9]);
+    assert!(matches!(engine_ml::read_image(None, &bomb), Err(engine_ml::ImageSchemaError::ResourceLimit(_))));
 }
