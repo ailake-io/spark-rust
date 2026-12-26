@@ -243,7 +243,7 @@ pub mod spark_struct_cast;
 pub mod spark_local_scan;
 mod spark_broadcast_join;
 mod spark_ordered_merge;
-mod spark_parquet_write;
+pub mod spark_parquet_write;
 pub mod parquet_user_schema;
 mod spark_file_order;
 mod spark_interval_literal_rewrite;
@@ -23850,6 +23850,23 @@ impl NativeQuery {
         csv_options: Option<CsvOptions>,
         compression: Option<&str>,
     ) -> Result<Vec<RecordBatch>> {
+        self.write_to_path_with_parquet(format, path, partition_by, sort_by, csv_options, compression, None)
+            .await
+    }
+
+    /// [`Self::write_to_path_with_codec`] with Spark's Parquet write confs.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn write_to_path_with_parquet(
+        &self,
+        format: &str,
+        path: &str,
+        partition_by: Vec<String>,
+        sort_by: Vec<String>,
+        csv_options: Option<CsvOptions>,
+        compression: Option<&str>,
+        parquet_options: Option<&spark_parquet_write::ParquetWriteOptions>,
+    ) -> Result<Vec<RecordBatch>> {
+        let parquet_options = parquet_options.cloned().unwrap_or_default();
         let lower_format = format.to_ascii_lowercase();
         let local_root = (!path.contains("://") || path.starts_with("file://"))
             .then(|| std::path::PathBuf::from(path.strip_prefix("file://").unwrap_or(path)));
@@ -23919,6 +23936,7 @@ impl NativeQuery {
                 text_compression,
                 extension.as_deref(),
                 hadoop,
+                &parquet_options,
             )
             .await?;
         if let Some(root) = local_root.filter(|root| root.is_dir()) {
@@ -23972,7 +23990,9 @@ impl NativeQuery {
         text_compression: Option<datafusion::common::parsers::CompressionTypeVariant>,
         remote_extension: Option<&str>,
         remote_codec: Option<hadoop_codec::Codec>,
+        parquet_options: &spark_parquet_write::ParquetWriteOptions,
     ) -> Result<Vec<RecordBatch>> {
+        let lower_format = format.to_ascii_lowercase();
         let text_layout_supported = partition_by.is_empty() && sort_by.is_empty();
         let all_partitioned = !partition_by.is_empty()
             && self.0.schema().fields().iter().all(|field| {
@@ -24028,6 +24048,27 @@ impl NativeQuery {
                 .collect::<Result<Vec<_>>>()?;
             frame = frame.select(columns)?;
         }
+        // Spark's Parquet encoding: INT96 / millisecond TIMESTAMPs, rebased
+        // datetimes, and its footer metadata.
+        let spark_parquet_layout = local && partition_by.is_empty() && sort_by.is_empty();
+        let mut parquet_metadata = std::collections::HashMap::new();
+        if lower_format == "parquet" {
+            frame = parquet_options.prepare(frame, spark_parquet_layout, &partition_by)?;
+            let file_schema = datafusion::arrow::datatypes::Schema::new(
+                frame
+                    .schema()
+                    .fields()
+                    .iter()
+                    .filter(|field| !partition_by.contains(field.name()))
+                    .cloned()
+                    .collect::<Vec<_>>(),
+            );
+            parquet_metadata = parquet_options
+                .key_value_metadata(&file_schema)
+                .into_iter()
+                .map(|(key, value)| (key, Some(value)))
+                .collect();
+        }
         let sort_by: Vec<_> = sort_by
             .iter()
             .map(|name| col(name).sort(true, true))
@@ -24061,12 +24102,14 @@ impl NativeQuery {
             let frame = frame.clone();
             let result = match format.to_ascii_lowercase().as_str() {
                 // Spark's layout: a file per partition, named by its id.
-                "parquet" if local && partition_by.is_empty() && sort_by.is_empty() => {
-                    spark_parquet_write::write_partitions(frame, &target, parquet_codec).await
+                "parquet" if spark_parquet_layout => {
+                    spark_parquet_write::write_partitions(frame, &target, parquet_codec, parquet_options).await
                 }
                 "parquet" => {
                     let mut parquet = datafusion::config::TableParquetOptions::default();
                     parquet.global.compression = Some(parquet_codec.parse()?);
+                    parquet.global.skip_arrow_metadata = true;
+                    parquet.key_value_metadata = parquet_metadata.clone();
                     frame.write_parquet(&target, options, Some(parquet)).await
                 }
                 "csv" => {

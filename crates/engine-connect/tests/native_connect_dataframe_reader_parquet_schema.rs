@@ -91,7 +91,7 @@ async fn connect_parquet_reader_applies_explicit_schema_projection() {
 }
 
 #[tokio::test]
-async fn connect_parquet_reader_rejects_unsupported_options() {
+async fn connect_parquet_reader_accepts_merge_schema_and_rebase_options() {
     let path = temp_parquet_dir();
     write_fixture(&path).await;
     let request = proto::ExecutePlanRequest {
@@ -99,7 +99,7 @@ async fn connect_parquet_reader_rejects_unsupported_options() {
             op_type: Some(proto::plan::OpType::Root(relation(
                 path.to_str().expect("UTF-8 temp path"),
                 None,
-                &[("mergeSchema", "true")],
+                &[("mergeSchema", "true"), ("datetimeRebaseMode", "LEGACY"), ("int96RebaseMode", "EXCEPTION")],
             ))),
         }),
         ..Default::default()
@@ -107,10 +107,6 @@ async fn connect_parquet_reader_rejects_unsupported_options() {
 
     let result = ConnectSession::new().execute_plan_batches(&request).await;
     let _ = fs::remove_dir_all(path);
-    let error = result.expect_err("unsupported parquet options must be explicit errors");
-    assert!(
-        error
-            .to_string()
-            .contains("Parquet reader options are not implemented")
-    );
+    let batches = result.expect("Spark's Parquet read options are supported");
+    assert_eq!(batches.iter().map(|batch| batch.num_rows()).sum::<usize>(), 2);
 }

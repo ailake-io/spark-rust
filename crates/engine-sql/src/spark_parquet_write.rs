@@ -5,12 +5,307 @@
 use std::sync::Arc;
 
 use datafusion::arrow::array::{RecordBatch, UInt64Array};
-use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Schema};
+use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Schema, SchemaRef};
 use datafusion::dataframe::DataFrame;
 use datafusion::error::{DataFusionError, Result};
 use datafusion::parquet::arrow::ArrowWriter;
 use datafusion::parquet::file::properties::WriterProperties;
 use futures::StreamExt;
+
+use crate::spark_rebase::RebaseMode;
+
+/// Spark's Parquet write confs (`spark.sql.parquet.outputTimestampType`,
+/// `datetimeRebaseModeInWrite`, `int96RebaseModeInWrite`) and the session
+/// time zone LEGACY rebasing uses.
+#[derive(Clone, Debug)]
+pub struct ParquetWriteOptions {
+    pub output_timestamp_type: String,
+    pub datetime: RebaseMode,
+    pub int96: RebaseMode,
+    pub session_time_zone: String,
+}
+
+impl Default for ParquetWriteOptions {
+    fn default() -> Self {
+        Self {
+            output_timestamp_type: "INT96".into(),
+            datetime: RebaseMode::Corrected,
+            int96: RebaseMode::Corrected,
+            session_time_zone: "UTC".into(),
+        }
+    }
+}
+
+impl ParquetWriteOptions {
+    fn int96_output(&self) -> bool {
+        self.output_timestamp_type.eq_ignore_ascii_case("INT96")
+    }
+
+    /// `ParquetWriteSupport`'s footer metadata for `schema`.
+    pub(crate) fn key_value_metadata(&self, schema: &Schema) -> Vec<(String, String)> {
+        let mut entries = vec![
+            ("org.apache.spark.version".to_owned(), "4.3.0".to_owned()),
+            (
+                "org.apache.spark.sql.parquet.row.metadata".to_owned(),
+                crate::spark_delta::arrow_schema_to_spark_json(schema),
+            ),
+        ];
+        if self.datetime == RebaseMode::Legacy {
+            entries.push(("org.apache.spark.legacyDateTime".into(), String::new()));
+        }
+        if self.int96 == RebaseMode::Legacy {
+            entries.push(("org.apache.spark.legacyINT96".into(), String::new()));
+        }
+        if self.datetime == RebaseMode::Legacy || self.int96 == RebaseMode::Legacy {
+            entries.push(("org.apache.spark.timeZone".into(), self.session_time_zone.clone()));
+        }
+        entries
+    }
+
+    /// `frame` with its values as Spark encodes them: TIMESTAMP_MILLIS
+    /// output in milliseconds, dates and TIMESTAMPs rebased (or checked)
+    /// per the write modes. `int96_top_level`: top-level TIMESTAMPs are
+    /// written as INT96 (the int96 mode applies to them).
+    // ponytail: nested TIMESTAMPs are always INT64 micros (see Int96Writer),
+    // so they follow the datetime mode.
+    pub(crate) fn prepare(&self, frame: DataFrame, int96_top_level: bool, partition_by: &[String]) -> Result<DataFrame> {
+        use datafusion::arrow::datatypes::TimeUnit;
+        use datafusion::logical_expr::{Expr, ExprSchemable};
+        let millis = self.output_timestamp_type.eq_ignore_ascii_case("TIMESTAMP_MILLIS");
+        let schema = frame.schema().clone();
+        let mut changed = false;
+        let columns = schema
+            .iter()
+            .map(|(qualifier, field)| {
+                let mut column = Expr::Column(datafusion::common::Column::from((qualifier, field)));
+                // Partition values are path strings, never rebased.
+                if !crate::spark_rebase::has_datetimes(field.data_type()) || partition_by.contains(field.name()) {
+                    return Ok(column);
+                }
+                let top_int96 = int96_top_level && matches!(field.data_type(), DataType::Timestamp(_, Some(_)));
+                let ts = if top_int96 { self.int96 } else { self.datetime };
+                if self.datetime != RebaseMode::Corrected || ts != RebaseMode::Corrected {
+                    column = crate::spark_rebase::rebase_expr(true, self.datetime, ts, top_int96, &self.session_time_zone, column);
+                    changed = true;
+                }
+                if millis {
+                    let target = with_timestamp_unit(field.data_type(), TimeUnit::Millisecond);
+                    if target != *field.data_type() {
+                        column = column.cast_to(&target, &schema)?;
+                        changed = true;
+                    }
+                }
+                Ok(column.alias(field.name()))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        if changed { frame.select(columns) } else { Ok(frame) }
+    }
+}
+
+/// `data_type` with every TIMESTAMP (time-zone aware) in `unit`.
+fn with_timestamp_unit(data_type: &DataType, unit: datafusion::arrow::datatypes::TimeUnit) -> DataType {
+    let field = |field: &FieldRef| Arc::new(field.as_ref().clone().with_data_type(with_timestamp_unit(field.data_type(), unit)));
+    match data_type {
+        DataType::Timestamp(_, Some(zone)) => DataType::Timestamp(unit, Some(zone.clone())),
+        DataType::List(item) => DataType::List(field(item)),
+        DataType::Map(entries, sorted) => DataType::Map(field(entries), *sorted),
+        DataType::Struct(fields) => DataType::Struct(fields.iter().map(field).collect()),
+        other => other.clone(),
+    }
+}
+
+/// A Parquet file whose top-level TIMESTAMP columns are INT96 (Spark's
+/// default `outputTimestampType`), which the Arrow writer cannot encode:
+/// the other columns go through Arrow column writers, INT96 ones through
+/// the typed column writer.
+struct Int96Writer {
+    file: datafusion::parquet::file::writer::SerializedFileWriter<std::fs::File>,
+    factory: datafusion::parquet::arrow::arrow_writer::ArrowRowGroupWriterFactory,
+    schema: SchemaRef,
+    /// Per top-level field: its leaves, or `None` for an INT96 column.
+    leaves: Vec<Option<std::ops::Range<usize>>>,
+    writers: Vec<Option<datafusion::parquet::arrow::arrow_writer::ArrowColumnWriter>>,
+    int96: Vec<(Vec<datafusion::parquet::data_type::Int96>, Vec<i16>)>,
+    rows: usize,
+    row_groups: usize,
+}
+
+const MAX_ROW_GROUP_ROWS: usize = 1024 * 1024;
+
+impl Int96Writer {
+    fn try_new(file: std::fs::File, schema: SchemaRef, properties: WriterProperties) -> Result<Self> {
+        use datafusion::parquet::basic::{Repetition, Type as Physical};
+        use datafusion::parquet::schema::types::Type;
+        let plain = datafusion::parquet::arrow::ArrowSchemaConverter::new()
+            .with_coerce_types(properties.coerce_types())
+            .convert(&schema)?;
+        let root = plain.root_schema();
+        let mut fields = Vec::new();
+        let mut leaves = Vec::new();
+        let mut next_leaf = 0;
+        for (index, (arrow, parquet)) in schema.fields().iter().zip(root.get_fields()).enumerate() {
+            let count = (0..plain.num_columns()).filter(|leaf| plain.get_column_root_idx(*leaf) == index).count();
+            if matches!(arrow.data_type(), DataType::Timestamp(_, Some(_))) {
+                let repetition = if arrow.is_nullable() { Repetition::OPTIONAL } else { Repetition::REQUIRED };
+                fields.push(Arc::new(
+                    Type::primitive_type_builder(arrow.name(), Physical::INT96).with_repetition(repetition).build()?,
+                ));
+                leaves.push(None);
+            } else {
+                fields.push(parquet.clone());
+                leaves.push(Some(next_leaf..next_leaf + count));
+            }
+            next_leaf += count;
+        }
+        let int96_root = Type::group_type_builder(root.name()).with_fields(fields).build()?;
+        let mut builder = properties.clone().into_builder();
+        for field in schema.fields().iter().filter(|f| matches!(f.data_type(), DataType::Timestamp(_, Some(_)))) {
+            // Spark's INT96 columns carry no statistics.
+            builder = builder.set_column_statistics_enabled(
+                datafusion::parquet::schema::types::ColumnPath::from(field.name().as_str()),
+                datafusion::parquet::file::properties::EnabledStatistics::None,
+            );
+        }
+        let properties = Arc::new(builder.build());
+        let file = datafusion::parquet::file::writer::SerializedFileWriter::new(
+            file,
+            Arc::new(int96_root),
+            Arc::clone(&properties),
+        )?;
+        // Arrow column writers for the plain schema; INT96 leaves unused.
+        let shadow = datafusion::parquet::file::writer::SerializedFileWriter::new(
+            std::io::sink(),
+            plain.root_schema_ptr(),
+            properties,
+        )?;
+        let factory = datafusion::parquet::arrow::arrow_writer::ArrowRowGroupWriterFactory::try_new(&shadow, Arc::clone(&schema))?;
+        let int96 = schema.fields().iter().map(|_| (Vec::new(), Vec::new())).collect();
+        let mut writer = Self { file, factory, schema, leaves, writers: Vec::new(), int96, rows: 0, row_groups: 0 };
+        writer.open_row_group()?;
+        Ok(writer)
+    }
+
+    fn open_row_group(&mut self) -> Result<()> {
+        self.writers = self.factory.create_column_writers(self.row_groups)?.into_iter().map(Some).collect();
+        Ok(())
+    }
+
+    fn write(&mut self, batch: &RecordBatch) -> Result<()> {
+        let mut offset = 0;
+        while offset < batch.num_rows() {
+            let take = (MAX_ROW_GROUP_ROWS - self.rows).min(batch.num_rows() - offset);
+            self.write_slice(&batch.slice(offset, take))?;
+            offset += take;
+            if self.rows == MAX_ROW_GROUP_ROWS {
+                self.flush()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn write_slice(&mut self, batch: &RecordBatch) -> Result<()> {
+        use datafusion::arrow::array::{Array, AsArray};
+        use datafusion::arrow::datatypes::TimestampMicrosecondType;
+        for (index, (field, array)) in self.schema.fields().iter().zip(batch.columns()).enumerate() {
+            match &self.leaves[index] {
+                Some(range) => {
+                    let leaves = datafusion::parquet::arrow::arrow_writer::compute_leaves(field, array)?;
+                    for (leaf, column) in range.clone().zip(leaves) {
+                        self.writers[leaf].as_mut().expect("open row group").write(&column)?;
+                    }
+                }
+                None => {
+                    let DataType::Timestamp(_, zone) = field.data_type() else { unreachable!("INT96 columns are TIMESTAMPs") };
+                    let unit = DataType::Timestamp(datafusion::arrow::datatypes::TimeUnit::Microsecond, zone.clone());
+                    let micros = datafusion::arrow::compute::cast(array, &unit)?;
+                    let micros = micros.as_primitive::<TimestampMicrosecondType>();
+                    let (values, levels) = &mut self.int96[index];
+                    for row in 0..micros.len() {
+                        if micros.is_null(row) {
+                            levels.push(0);
+                            continue;
+                        }
+                        levels.push(1);
+                        values.push(int96(micros.value(row)));
+                    }
+                }
+            }
+        }
+        self.rows += batch.num_rows();
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        use datafusion::parquet::data_type::Int96Type;
+        let mut writers = std::mem::take(&mut self.writers);
+        let mut group = self.file.next_row_group()?;
+        for (index, field) in self.schema.fields().iter().enumerate() {
+            match &self.leaves[index] {
+                Some(range) => {
+                    for leaf in range.clone() {
+                        writers[leaf].take().expect("leaf writer").close()?.append_to_row_group(&mut group)?;
+                    }
+                }
+                None => {
+                    let (values, levels) = std::mem::take(&mut self.int96[index]);
+                    let mut column = group.next_column()?.expect("INT96 column");
+                    let levels = field.is_nullable().then_some(levels.as_slice());
+                    column.typed::<Int96Type>().write_batch(&values, levels, None)?;
+                    column.close()?;
+                }
+            }
+        }
+        group.close()?;
+        self.rows = 0;
+        self.row_groups += 1;
+        self.open_row_group()
+    }
+
+    fn close(mut self) -> Result<()> {
+        if self.rows > 0 {
+            self.flush()?;
+        }
+        self.file.close()?;
+        Ok(())
+    }
+}
+
+/// Spark's INT96 timestamp: nanoseconds of the day, then the Julian day.
+fn int96(micros: i64) -> datafusion::parquet::data_type::Int96 {
+    const MICROS_PER_DAY: i64 = 86_400_000_000;
+    let day = micros.div_euclid(MICROS_PER_DAY) + 2_440_588;
+    let nanos = (micros.rem_euclid(MICROS_PER_DAY) * 1000) as u64;
+    let mut value = datafusion::parquet::data_type::Int96::new();
+    value.set_data(nanos as u32, (nanos >> 32) as u32, day as u32);
+    value
+}
+
+enum FileWriter {
+    Arrow(ArrowWriter<std::fs::File>),
+    Int96(Box<Int96Writer>),
+}
+
+impl FileWriter {
+    fn write(&mut self, batch: &RecordBatch) -> Result<()> {
+        match self {
+            Self::Arrow(writer) => Ok(writer.write(batch)?),
+            Self::Int96(writer) => writer.write(batch),
+        }
+    }
+
+    fn close(self) -> Result<()> {
+        match self {
+            Self::Arrow(writer) => writer.close().map(|_| ()).map_err(Into::into),
+            Self::Int96(writer) => writer.close(),
+        }
+    }
+}
+
+/// Whether `schema` has top-level TIMESTAMPs `options` writes as INT96.
+pub(crate) fn int96_columns(schema: &Schema, options: &ParquetWriteOptions) -> bool {
+    options.int96_output()
+        && schema.fields().iter().any(|field| matches!(field.data_type(), DataType::Timestamp(_, Some(_))))
+}
 
 /// Staged name of partition `index`'s file (see [`partition_of`]); the job
 /// id keeps concurrent writes promoted into one directory apart.
@@ -52,36 +347,53 @@ pub(crate) async fn write_partitions(
     frame: DataFrame,
     dir: &str,
     codec: &str,
+    options: &ParquetWriteOptions,
 ) -> Result<Vec<RecordBatch>> {
     let compression = codec
         .parse()
         .map_err(|error| DataFusionError::Plan(format!("parquet codec {codec}: {error}")))?;
-    let properties = WriterProperties::builder()
-        .set_compression(compression)
-        .build();
     let context = Arc::new(frame.task_ctx());
     let plan = frame.create_physical_plan().await?;
     let schema = plan.schema();
+    let metadata = options
+        .key_value_metadata(&schema)
+        .into_iter()
+        .map(|(key, value)| datafusion::parquet::file::metadata::KeyValue::new(key, value))
+        .collect();
+    let properties = WriterProperties::builder()
+        .set_compression(compression)
+        .set_key_value_metadata(Some(metadata))
+        .build();
+    let int96 = int96_columns(&schema, options);
     std::fs::create_dir_all(dir)?;
     let job = crate::uuid_v4_string();
     let tasks = (0..plan.properties().partitioning.partition_count()).map(|index| {
-        let (plan, context, schema, properties) = (
+        let (plan, context, schema, properties, int96) = (
             Arc::clone(&plan),
             Arc::clone(&context),
             Arc::clone(&schema),
             properties.clone(),
+            int96,
         );
         let file = std::path::Path::new(dir).join(staged_name(index, &job));
         async move {
             let mut stream = plan.execute(index, context)?;
             let mut writer = None;
             let mut rows = 0_u64;
-            let open = || -> Result<ArrowWriter<std::fs::File>> {
-                Ok(ArrowWriter::try_new(
-                    std::fs::File::create(&file)?,
-                    Arc::clone(&schema),
-                    Some(properties.clone()),
-                )?)
+            let open = || -> Result<FileWriter> {
+                let output = std::fs::File::create(&file)?;
+                if int96 {
+                    return Ok(FileWriter::Int96(Box::new(Int96Writer::try_new(
+                        output,
+                        Arc::clone(&schema),
+                        properties.clone(),
+                    )?)));
+                }
+                // Spark's footer has no Arrow schema hint.
+                let options = datafusion::parquet::arrow::arrow_writer::ArrowWriterOptions::new()
+                    .with_properties(properties.clone())
+                    .with_skip_arrow_metadata(true);
+                Ok(FileWriter::Arrow(ArrowWriter::try_new_with_options(output, Arc::clone(&schema), options)?))
             };
             while let Some(batch) = stream.next().await {
                 let batch = batch?;
@@ -128,6 +440,14 @@ mod tests {
             super::partition_of(std::path::Path::new("/x/ab_0.parquet")),
             None
         );
+    }
+
+    #[test]
+    fn int96_is_nanos_of_day_then_julian_day() {
+        assert_eq!(super::int96(0).data(), &[0, 0, 2_440_588]);
+        for micros in [-30_610_176_812_000_000_i64, -1, 1_577_847_600_123_456] {
+            assert_eq!(super::int96(micros).to_micros(), micros);
+        }
     }
 
     #[test]

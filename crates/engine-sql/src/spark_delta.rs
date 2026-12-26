@@ -982,7 +982,7 @@ fn arrow_type_to_spark_json(data_type: &DataType) -> serde_json::Value {
     }
 }
 
-fn arrow_schema_to_spark_json(schema: &Schema) -> String {
+pub(crate) fn arrow_schema_to_spark_json(schema: &Schema) -> String {
     let fields: Vec<serde_json::Value> = schema
         .fields()
         .iter()

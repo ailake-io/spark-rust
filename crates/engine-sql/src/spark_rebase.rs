@@ -396,20 +396,38 @@ pub fn parquet_rebase_columns(
             if rebase.datetime == RebaseMode::Corrected && ts == RebaseMode::Corrected {
                 return None;
             }
-            let udf = datafusion::logical_expr::ScalarUDF::new_from_impl(RebaseRead {
-                date: rebase.datetime,
-                ts,
-                int96,
-                time_zone: rebase.time_zone.clone(),
-                signature: datafusion::logical_expr::Signature::any(1, datafusion::logical_expr::Volatility::Immutable),
-            });
-            Some((field.name().clone(), udf.call(vec![datafusion::prelude::ident(field.name())])))
+            let expr = rebase_expr(false, rebase.datetime, ts, int96, &rebase.time_zone, datafusion::prelude::ident(field.name()));
+            Some((field.name().clone(), expr))
         })
         .collect()
 }
 
+/// `value` (any type holding dates or TIMESTAMPs) rebased as Spark reads
+/// (`write == false`: hybrid to Proleptic) or writes (Proleptic to hybrid)
+/// Parquet: `date` mode for dates, `ts` for TIMESTAMPs (INT96 ones when
+/// `int96`, which also names the confs in EXCEPTION errors).
+pub fn rebase_expr(
+    write: bool,
+    date: RebaseMode,
+    ts: RebaseMode,
+    int96: bool,
+    time_zone: &str,
+    value: datafusion::logical_expr::Expr,
+) -> datafusion::logical_expr::Expr {
+    datafusion::logical_expr::ScalarUDF::new_from_impl(RebaseRead {
+        write,
+        date,
+        ts,
+        int96,
+        time_zone: time_zone.to_owned(),
+        signature: datafusion::logical_expr::Signature::any(1, datafusion::logical_expr::Volatility::Immutable),
+    })
+    .call(vec![value])
+}
+
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct RebaseRead {
+    write: bool,
     date: RebaseMode,
     ts: RebaseMode,
     int96: bool,
@@ -445,12 +463,25 @@ impl datafusion::logical_expr::ScalarUDFImpl for RebaseRead {
                 read_ancient_datetime("Parquet", "spark.sql.parquet.datetimeRebaseModeInRead", "datetimeRebaseMode")
             }
         };
+        let ancient = |int96: bool| {
+            if !self.write {
+                return ancient(int96);
+            }
+            let (format, config) = if int96 {
+                ("Parquet INT96", "spark.sql.parquet.int96RebaseModeInWrite")
+            } else {
+                ("Parquet", "spark.sql.parquet.datetimeRebaseModeInWrite")
+            };
+            datafusion::common::DataFusionError::Execution(write_ancient_datetime(format, config))
+        };
         let days = |d: i32| match self.date {
+            RebaseMode::Legacy if self.write => gregorian_to_julian_days(d),
             RebaseMode::Legacy => julian_to_gregorian_days(d),
             RebaseMode::Exception if d < LAST_SWITCH_GREGORIAN_DAY => Err(ancient(false)),
             _ => Ok(d),
         };
         let micros = |m: i64| match self.ts {
+            RebaseMode::Legacy if self.write => gregorian_to_julian_micros(&self.time_zone, m),
             RebaseMode::Legacy => julian_to_gregorian_micros(&self.time_zone, m),
             RebaseMode::Exception if m < LAST_SWITCH_TS_MICROS => Err(ancient(self.int96)),
             _ => Ok(m),

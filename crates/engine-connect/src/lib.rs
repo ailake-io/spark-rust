@@ -10807,16 +10807,42 @@ impl ConnectSession {
                 })
                 .flatten()
                 .or(text_codec);
+            let conf = |key: &str, default: &str| {
+                self.sql.get_spark_config(key).unwrap_or_else(|| default.to_owned())
+            };
+            let parquet_options = engine_sql::spark_parquet_write::ParquetWriteOptions {
+                output_timestamp_type: conf("spark.sql.parquet.outputTimestampType", "INT96"),
+                datetime: engine_sql::spark_rebase::RebaseMode::parse(&conf(
+                    "spark.sql.parquet.datetimeRebaseModeInWrite",
+                    "CORRECTED",
+                )),
+                int96: engine_sql::spark_rebase::RebaseMode::parse(&conf(
+                    "spark.sql.parquet.int96RebaseModeInWrite",
+                    "CORRECTED",
+                )),
+                session_time_zone: conf("spark.sql.session.timeZone", "UTC"),
+            };
             query
-                .write_to_path_with_codec(
+                .write_to_path_with_parquet(
                     &format,
                     local_path,
                     write.partitioning_columns.clone(),
                     write.sort_column_names.clone(),
                     csv_options,
                     compression.as_deref(),
+                    Some(&parquet_options),
                 )
-                .await?;
+                .await
+                .map_err(|error| {
+                    // Spark fails the write task with the upgrade error as its cause.
+                    match error.to_string().find("org.apache.spark.SparkUpgradeException") {
+                        Some(at) => ConnectError::Sql(datafusion::common::DataFusionError::Execution(format!(
+                            "[_JVM_EXCEPTION:org.apache.spark.SparkException] [TASK_WRITE_FAILED] Task failed while writing rows to file:{local_path}. SQLSTATE: 58030\nCaused by: {}",
+                            &error.to_string()[at..]
+                        ))),
+                        None => ConnectError::Sql(error),
+                    }
+                })?;
         }
         if format == "orc" && remote {
             let file = format!(
