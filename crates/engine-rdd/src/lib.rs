@@ -345,6 +345,102 @@ impl<K: RddSparkValueKey> RddPartitioner<K> for PySparkSipHash13Partitioner {
     }
 }
 
+/// CPython string-hash profile for PySpark `portable_hash` parity:
+/// CPython <= 3.10 uses SipHash-2-4; CPython >= 3.11 uses SipHash-1-3.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PySparkHashProfile {
+    SipHash24,
+    SipHash13,
+}
+
+impl PySparkHashProfile {
+    /// Selects the CPython hash profile from a `(major, minor)` version pair.
+    pub fn from_python_version(major: u32, minor: u32) -> Self {
+        if major > 3 || (major == 3 && minor >= 11) {
+            Self::SipHash13
+        } else {
+            Self::SipHash24
+        }
+    }
+
+    /// Detects the active CPython hash profile by probing `SPARK_RUST_PYTHON_EXECUTABLE`
+    /// (falling back to `python3`). Defaults to `SipHash13` (Python 3.11+) when unavailable.
+    pub fn detect() -> Self {
+        let exe = std::env::var_os("SPARK_RUST_PYTHON_EXECUTABLE")
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| std::ffi::OsString::from("python3"));
+        let Ok(out) = std::process::Command::new(exe)
+            .args([
+                "-c",
+                "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')",
+            ])
+            .output()
+        else {
+            return Self::SipHash13;
+        };
+        if !out.status.success() {
+            return Self::SipHash13;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut parts = text.trim().split('.');
+        match (
+            parts.next().and_then(|p| p.parse::<u32>().ok()),
+            parts.next().and_then(|p| p.parse::<u32>().ok()),
+        ) {
+            (Some(major), Some(minor)) => Self::from_python_version(major, minor),
+            _ => Self::SipHash13,
+        }
+    }
+}
+
+/// PySpark partitioner that automatically selects SipHash-2-4 (CPython <= 3.10)
+/// or SipHash-1-3 (CPython >= 3.11) to match the configured Python runtime.
+#[derive(Clone, Copy, Debug)]
+pub struct PySparkAutoPartitioner {
+    partitions: usize,
+    profile: PySparkHashProfile,
+}
+
+impl PySparkAutoPartitioner {
+    pub fn new(partitions: usize, profile: PySparkHashProfile) -> Result<Self, RddError> {
+        HashPartitioner::new(partitions)?;
+        Ok(Self {
+            partitions,
+            profile,
+        })
+    }
+
+    pub fn detect(partitions: usize) -> Result<Self, RddError> {
+        Self::new(partitions, PySparkHashProfile::detect())
+    }
+
+    pub fn profile(&self) -> PySparkHashProfile {
+        self.profile
+    }
+}
+
+impl<K: RddSparkValueKey> RddPartitioner<K> for PySparkAutoPartitioner {
+    fn num_partitions(&self) -> usize {
+        self.partitions
+    }
+
+    fn get_partition(&self, key: &K) -> usize {
+        self.try_get_partition(key).unwrap_or(0)
+    }
+
+    fn try_get_partition(&self, key: &K) -> Result<usize, RddError> {
+        match self.profile {
+            PySparkHashProfile::SipHash24 => rdd_value_partition(key, self.partitions),
+            PySparkHashProfile::SipHash13 => {
+                let hash = key
+                    .spark_portable_hash_siphash13()
+                    .ok_or(RddError::UnsupportedSparkValueKey)?;
+                Ok(hash.rem_euclid(self.partitions as i64) as usize)
+            }
+        }
+    }
+}
+
 pub struct Rdd<T> {
     partition_count: usize,
     compute: Arc<Compute<T>>,
@@ -8160,5 +8256,38 @@ mod tests {
             .expect("sorted empty partitions");
 
         assert_eq!(sorted, vec![Vec::new(), Vec::new()]);
+    }
+
+    #[test]
+    fn pyspark_auto_partitioner_selects_profile_by_cpython_version() {
+        use crate::{
+            PySparkAutoPartitioner, PySparkHashProfile, PySparkSipHash13Partitioner,
+            RddPartitioner,
+        };
+        assert_eq!(
+            PySparkHashProfile::from_python_version(3, 10),
+            PySparkHashProfile::SipHash24
+        );
+        assert_eq!(
+            PySparkHashProfile::from_python_version(3, 11),
+            PySparkHashProfile::SipHash13
+        );
+        assert_eq!(
+            PySparkHashProfile::from_python_version(3, 14),
+            PySparkHashProfile::SipHash13
+        );
+        let p24 = PySparkAutoPartitioner::new(8, PySparkHashProfile::SipHash24).unwrap();
+        let p13 = PySparkAutoPartitioner::new(8, PySparkHashProfile::SipHash13).unwrap();
+        let modern = PySparkSipHash13Partitioner::new(8).unwrap();
+        for key in ["alpha", "beta", "gamma", "delta", "epsilon"] {
+            assert_eq!(
+                p24.get_partition(&key),
+                crate::rdd_value_partition(&key, 8).unwrap()
+            );
+            assert_eq!(p13.get_partition(&key), modern.get_partition(&key));
+        }
+        // Detect returns a valid partitioner matching the host python3
+        let auto = PySparkAutoPartitioner::detect(4).unwrap();
+        assert!(auto.get_partition(&"hello") < 4);
     }
 }
