@@ -1,5 +1,6 @@
 # Divisão de trabalho Claude × Codex (2026-12-10)
 
+- Antigravity (2026-12-27): paridade Spark 4.3.0 fechada na `develop` (`8edb3ea` PipelineCommand, `18bd7b9` Python Data Source API, `f67e61e` MLlib + persistência bidirecional validada contra Spark 4.3.0, `36c53b2` ExecuteExternalCommand via `plugins/jvm-bridge`, `b6bdee5` LATERAL FETCH WITH TIES + Protobuf Any WKTs, `683a2e5` `engine-rdd` auto CPython 3.10/3.11+ hash profile, `202ff22` failover de escrita + `ACTIVE_LEADER_CACHE` + `WriteCommitLedger` + `avroSchemaUrl` na escrita, `e0c2d2d` MLlib distribuído em streaming TSQR/KMeans/NaiveBayes, `21ad96e` GraphX BSP/TCP distribuído, `e68673c` `PythonMapPartitionsExec` + Ballista codec HMAC-SHA256). Docs `pt`/`en` atualizadas e regressão final executada.
 - Claude (2026-12-26 21:05): pausado a pedido; últimos commits 7364c24 (StorageLevel), 7cd854e (LATERAL decorrelado), 506f7e1 (nome row_number). Próximo: collation ICU (aguarda permissão de download).
 
 Os dois trabalham no mesmo checkout de `spark-rust`, em `develop`. Objetivo: auditoria

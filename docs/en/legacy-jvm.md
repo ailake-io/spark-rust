@@ -30,6 +30,7 @@ on every node, since those payloads are signed.
 | `image` source | PNG and JPEG (including CMYK/YCCK and progressive) decode natively in the engine, byte for byte with Spark 4.3.0's ImageIO; with the bridge, ImageIO-only formats (and any JPEG refused by the native decoder) use Spark's `ImageSchema.decode` |
 | RDD Hadoop formats | with `spark_rust_rdd`: `saveAsHadoopFile`, `saveAsNewAPIHadoopFile`, `saveAsSequenceFile`, `saveAs*HadoopDataset`, `hadoopFile`, `newAPIHadoopFile`, `sequenceFile`, `*HadoopRDD`, with the Hadoop classes Spark ships |
 | `foreachBatch` / `foreach(ForeachWriter)` from Scala/Java clients | run on the bridge with the Connect JVM client from `SPARK_HOME/jars/connect-repl` (the server needs `SPARK_HOME`); the batch arrives as a DataFrame of a Connect session to the engine |
+| `ExecuteExternalCommand` (`ExternalCommandRunner`) | runs through `ExternalCommandProvider` on the JVM bridge, resolving the registered runner class on the bridge classpath and returning Spark 4.3.0's `SqlCommandResult` Arrow IPC `value: STRING` table |
 | `StreamingQueryListener` (Python or Scala) | runs in the client, as in Spark 4; no bridge involved |
 | Existing Java/Scala app | same code, on the Spark Connect JVM client (below) |
 | Java/Scala lambdas defined in the app | `spark.addArtifact("my-app.jar")`, then `spark.udf().register(...)` |

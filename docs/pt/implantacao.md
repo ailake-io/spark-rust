@@ -243,8 +243,11 @@ local, NFSv4).
   vários arquivos.
 - Numa troca de master, consultas de leitura que ainda não tinham devolvido
   linhas são reenviadas ao novo líder (esperando até
-  `SPARK_RUST_FAILOVER_TIMEOUT_SECS`, padrão 120); escritas e consultas que já
-  devolviam resultados falham e o cliente repete. Um master parado com SIGTERM
-  antes termina as consultas em execução.
+  `SPARK_RUST_FAILOVER_TIMEOUT_SECS`, padrão 120); escritas em staging
+  (Parquet, CSV, JSON, Avro) repetem automaticamente no novo líder via cache
+  de líder ativo, e informar `commitId` (ou `spark.rust.write.commitId`)
+  habilita o `WriteCommitLedger` durável para retentativas idempotentes do
+  cliente. Consultas que já devolviam linhas falham e o cliente repete. Um
+  master parado com SIGTERM antes termina as consultas em execução.
 - Código com `SparkContext`/RDD não tem forma Spark Connect; veja
   [código JVM legado](jvm-legado.md).

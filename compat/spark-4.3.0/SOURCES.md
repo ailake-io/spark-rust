@@ -190,8 +190,9 @@ e testa entradas vazias, aumento sem shuffle e `shuffle=true`; a execução cont
 local. `subtractByKey` testa chaves repetidas, valores preservados, entradas vazias,
 partições e layout por `portable_hash` de PySpark 3.10; o shuffle local é reutilizado
 entre actions. A variante explícita `subtract_with_siphash13` teve placements
-comparados ao Spark 4.3.0/CPython 3.11.3. A API padrão não seleciona o perfil
-automaticamente pela versão do Python. Retries, spill e shuffle distribuído
+comparados ao Spark 4.3.0/CPython 3.11.3, e `PySparkHashProfile::detect()` /
+`PySparkAutoPartitioner` selecionam automaticamente o perfil SipHash-2-4 (3.10)
+ou SipHash-1-3 (3.11+) conforme a versão do Python ativa. Retries, spill e shuffle distribuído
 continuam pendentes.
 `combineByKey` testa `createCombiner`, `mergeValue` e `mergeCombiners` distintos,
 chaves em múltiplas partições, entradas vazias e layout `portable_hash` para

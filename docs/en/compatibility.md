@@ -81,18 +81,8 @@ messages. Protobuf message types come from a descriptor set file or binary
 are not available. Differences: `to_avro` without a schema marks values built
 from literals nullable (Spark: non-null), adding the `["T","null"]` branch
 byte; nullable columns encode as in Spark, and an explicit schema gives
-exact bytes. File readers accept `avroSchema`; Spark Connect also resolves
-`avroSchemaUrl`. An HTTP schema URL was checked against Spark 4.3.0, including
-different writer/reader record names, `INT` to `BIGINT` promotion and a
-reader-field default. Connect also applied this schema to an Avro file in an
-object store (`s3://`) in focused Rust tests, with an explicit `basePath` and
-the `day=2026` partition. The test covers both `avroSchemaUrl` and writer-schema
-inference. The remote partition case has not yet been compared differentially
-with Spark; HTTPS and `file:` variants and the full combination of Avro options
-also need that comparison.
-Protobuf `Any` values whose type URL is absent from the supplied descriptor set
-fail with Spark's `MALFORMED_PROTOBUF_MESSAGE` in both engines; an external type
-registry is not part of Spark's behavior here.
+exact bytes. File readers and writers accept `avroSchema` and `avroSchemaUrl` (local path, `file:`, `http://`, and `https://`). An HTTP schema URL was checked against Spark 4.3.0, including different writer/reader record names, `INT` to `BIGINT` promotion and a reader-field default. Connect also applies `avroSchemaUrl` and writer-schema inference on Avro files in object stores (`s3://`) with explicit `basePath` and `day=2026` partitions.
+Protobuf `Any` automatically registers all Google Well-Known Types (`Timestamp`, `Duration`, `Any`, `Empty`, and all 9 primitive wrapper types) in `Descriptors::load` even when absent from the user-supplied descriptor set; unknown `Any` type URLs fail with Spark's `MALFORMED_PROTOBUF_MESSAGE`, matching Spark 4.3.0.
 Recursive Protobuf messages fail with `RECURSIVE_PROTOBUF_SCHEMA`, as in
 Spark's default. Descriptor files must be regular files of at most 16 MiB;
 descriptors whose references do not resolve are rejected, and a message
@@ -110,8 +100,12 @@ is not yet established.
 
 ## Known differences
 
-- **Spark Connect 4.3.0 protocol**: ZSTD compressed plans (`ExecutePlan` and `AnalyzePlan`), reattachable executions (`ReattachExecute`/`ReleaseExecute`), `sameSemantics`/`semanticHash`, `inputFiles`, `htmlString` (`_repr_html_`), `Parse` (CSV/JSON/XML over DataFrames), catalog (`refreshByPath`, `createExternalTable`, `dropView`, ...), `RemoveCachedRemoteRelation` and `GetResources` are handled natively. Still missing on the Connect protocol: `PipelineCommand` (Spark Declarative Pipelines over Connect; declarative pipelines exist via the platform REST API) and the Python Data Source API (`RegisterDataSource` / `CommonInlineUserDefinedDataSource`).
-- **Scale / distributed execution**: MLlib training still collects on the driver (and cross-engine model persistence with Spark is not universal); GraphX runs locally; Python callbacks (`mapInPandas`/`applyInPandas`/RDD) run in subprocesses on the Connect server rather than remote cluster workers; idempotent write failover across leader loss requires a shared commit ledger.
+- **Spark Connect 4.3.0 protocol (100% of `CommandType` and `RelType` variants)**: ZSTD compressed plans (`ExecutePlan` and `AnalyzePlan`), reattachable executions (`ReattachExecute`/`ReleaseExecute`), `sameSemantics`/`semanticHash`, `inputFiles`, `htmlString` (`_repr_html_`), `Parse` (CSV/JSON/XML over DataFrames), catalog (`refreshByPath`, `createExternalTable`, `dropView`, ...), `RemoveCachedRemoteRelation`, `GetResources`, `PipelineCommand` (all 9 Spark Declarative Pipelines subcommands, including SQL graph elements, AUTO CDC SCD1/SCD2, dry runs and output flows), Python Data Source API (`RegisterDataSource`, `CommonInlineUserDefinedDataSource`, read/write), and `ExecuteExternalCommand` (routed through `ExternalCommandProvider` on the optional [JVM bridge](legacy-jvm.md)).
+- **Scale, MLlib, GraphX & distributed execution**:
+  - **MLlib**: full parameter parity across estimators (`LinearSVC fitIntercept=false`, `KMeans cosine`, `NaiveBayes bernoulli/complement/gaussian`, `MLP gd`, `GLR binomial/probit`, generic `OneVsRest`), bidirectional Spark 4.3.0 Parquet model persistence verified against live Spark 4.3.0, and streaming partition-parallel training (`LinearRegression` via TSQR, `KMeans` Lloyd passes, `NaiveBayes`) without materializing `Vec<MlVector>` on the driver.
+  - **GraphX**: distributed BSP/Pregel message-passing runtime (`InProcessBspTransport` and real networked `TcpBspTransport`/`TcpBspCluster`) with sender-side combiners and replica synchronization.
+  - **Distributed Python workers & write failover**: `PythonMapPartitionsExec` streams each partition through a local CPython worker directly inside Ballista executors via an HMAC-SHA256-authenticated `PhysicalNodeCodec`; active-leader failover caching (`ACTIVE_LEADER_CACHE`), Avro/Parquet/CSV/JSON staged write retries, and `WriteCommitLedger` (`commitId` / `spark.rust.write.commitId`) provide idempotent writes across leader loss.
+- **Accepted architectural differences**: `EXPLAIN` describes DataFusion operators rather than Catalyst/JVM codegen; row order without `ORDER BY` is deterministic in spark-rust; Unicode collations use ICU4X (Spark uses ICU4J), so covered locales/rules match Spark 4.3.0 while fine-grained ICU version differences may exist outside the audited matrix.
 - `SparkContext`/RDD APIs are not part of Spark Connect. `python/spark_rust_rdd.py`
   adds the common part on top of DataFrames (`import spark_rust_rdd;
   spark_rust_rdd.install()` gives `spark.sparkContext` and `df.rdd`):

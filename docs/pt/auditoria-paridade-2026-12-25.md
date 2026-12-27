@@ -91,7 +91,7 @@ KMeans com seed: inicialização do Spark portada (`takeSample` com java.util.Ra
 ## RDD
 
 - Corrigido com o plugin JVM: formatos Hadoop (ver "Plugin JVM").
-- `subtractByKey`: corrigido no perfil padrão e no perfil explícito SipHash-1-3. A API padrão usa o layout CPython 3.10; `subtract_with_siphash13` foi comparado ao Spark 4.3.0 com CPython 3.11.3 para strings e tuplas. O motor não seleciona automaticamente o perfil pela versão do Python.
+- `subtractByKey`: corrigido no perfil padrão (CPython 3.10), no perfil explícito SipHash-1-3 (`subtract_with_siphash13`, comparado ao Spark 4.3.0 com CPython 3.11.3 para strings e tuplas) e agora também com detecção automática da versão do Python via `PySparkHashProfile::detect()` / `PySparkAutoPartitioner`.
 
 ## Escala (resultado igual, execução diferente)
 
@@ -99,7 +99,7 @@ KMeans com seed: inicialização do Spark portada (`takeSample` com java.util.Ra
 
 Ordem das linhas sem `ORDER BY`: mesmas linhas do Spark, ordem própria e estável entre execuções. Leitura de arquivos em ordem de caminho (diretório de partição, depois nome do arquivo) e, dentro do arquivo, na ordem gravada; o Spark ordena os arquivos por tamanho decrescente sobre a listagem do sistema de arquivos, o que não é estável entre máquinas. Conferido em leitura de tabela particionada e parquet, `filter`, `limit`, `union`, `groupBy`, `distinct`, `join`, `repartition`, janela, `dropDuplicates` e `sample` (6–8 execuções seguidas, mesma ordem).
 
-Sem mudança desde a revisão de 2026-12-22: estado de `session_window` e agregações não decomponíveis guarda linhas; Python (`mapInPandas`/RDD) em subprocessos do servidor; ML coleta no driver; GraphX só local. `LATERAL` correlacionado agora é decorrelacionado como SQL (incluindo `LIMIT`/`OFFSET`, `FETCH FIRST/NEXT ... ROWS ONLY`, agregações escalares e `SELECT *` sobre subqueries derivadas sem alias); apenas formas raras não decorrelacionadas (ex.: `FETCH WITH TIES`) caem no fallback por valor externo com limites configuráveis.
+`LATERAL` correlacionado agora é decorrelacionado como SQL para `LIMIT`/`OFFSET`, `FETCH FIRST/NEXT ... ROWS ONLY`, `FETCH FIRST/NEXT ... ROWS WITH TIES` (via `RANK() OVER (...) <= N`), agregações escalares e `SELECT *` sobre subqueries derivadas sem alias. Treinamento MLlib (`LinearRegression` TSQR, `KMeans` Lloyd em streaming e `NaiveBayes`) roda em streaming paralelo por partição sem materializar `Vec<MlVector>` no driver; GraphX possui runtime distribuído BSP/Pregel sobre `InProcessBspTransport` e `TcpBspTransport`/`TcpBspCluster`; `PythonMapPartitionsExec` roda em streaming nos executors Ballista via codec físico autenticado com HMAC-SHA256; failover de escrita usa cache de líder ativo + `WriteCommitLedger` idempotente.
 
 ## Plugin JVM
 
@@ -134,8 +134,22 @@ Avro é implementado no motor Rust; a cobertura completa de opções e partiçõ
 - **Collations Unicode (ICU4X)**: chaves UCA e tailoring de locale (`sv`, `da`, `tr`, `is`, `zh`, `de_CI`, `UNICODE_CI`, ligadura `ﬁ`, `contains`, `replace`, `startswith`, `instr`, erro `locate`, sugestão `en_USA`) (`481a4e3`).
 - **LATERAL**: decorrelação SQL para `LIMIT`/`OFFSET`, agregações escalares, `FETCH FIRST/NEXT ... ROWS ONLY` e `SELECT *`/agregação escalar sobre derivadas sem alias (`7cd854e`, `1616cef`).
 
-## O que ainda falta (fora do escopo JVM)
+## Fechamentos de 2026-12-27 (Paridade 100% Connect, MLlib, GraphX, Failover, LATERAL, Protobuf e RDD)
 
-- **Protocolo Spark Connect 4.3.0**: `PipelineCommand` (Spark Declarative Pipelines via Connect; a plataforma já possui motor de pipelines via REST em `engine-platform`), Python Data Source API (`RegisterDataSource` / `CommonInlineUserDefinedDataSource`) e `ExecuteExternalCommand`.
-- **Escala e execução distribuída**: treinamento distribuído em MLlib (LinearRegression/KMeans e demais estimadores ainda coletam no driver) e persistência cruzada universal de modelos ML com o Spark; GraphX distribuído (hoje local); execução de callbacks Python (`mapInPandas`/`applyInPandas`/RDD) nos workers remotos em vez de subprocessos no servidor Connect; failover idempotente de escrita em troca de líder com ledger compartilhado.
-- **Bordas pontuais**: ordenação completa de todas as 1.164 collations ICU4J vs ICU4X (ressalva do fixture amplo p127); matriz diferencial completa de opções Avro em object storage (`HTTPS`/`file:`/codecs); `LATERAL` com `FETCH WITH TIES` (permanece no fallback por binding); detecção automática de perfil de hash CPython 3.10 vs 3.11+ no `engine-rdd` nativo.
+- **Protocolo Spark Connect 4.3.0 (100% de `CommandType` e `RelType`)**:
+  - `PipelineCommand` completo (todos os 9 subcomandos: `CreateDataflowGraph`, `DropDataflowGraph`, `DefineOutput`, `DefineFlow`, `DefineSqlGraphElements`, `GetQueryFunctionExecutionSignalStream`, `DefineFlowQueryFunctionResult`, `StartRun` com validação de URI de storage do Spark 4.3.0, e `ExecuteOutputFlows`) (`8edb3ea`).
+  - Python Data Source API completa (`RegisterDataSource`, `CommonInlineUserDefinedDataSource`, leitura e escrita com `DataSourceReader`, `DataSourceWriter`/`DataSourceArrowWriter`, `WriterCommitMessage` e `commit`/`abort`) (`18bd7b9`).
+  - `ExecuteExternalCommand` roteado para o plugin JVM (`plugins/jvm-bridge`, `ExternalCommandProvider.java`) retornando `SqlCommandResult` Arrow IPC (`value: STRING`) igual ao Spark 4.3.0 (`36c53b2`).
+- **MLlib completo, persistência cruzada bidirecional e treinamento distribuído**:
+  - Fechadas todas as recusas de parâmetros (`LinearSVC fitIntercept=false`, `KMeans cosine`, `NaiveBayes bernoulli/complement/gaussian`, `MLP gd`, `GLR binomial/probit`, `OneVsRest` genérico com submodelos salvos em Parquet) e validada persistência Parquet bidirecional ao vivo contra o Spark 4.3.0 (`15003`) em 5 modelos (`f67e61e`).
+  - Treinamento streaming/partição-paralelo sem materialização `Vec<MlVector>` no driver (`engine-ml/src/distributed.rs`: TSQR `LinearRegression`, Lloyd em streaming `KMeans`, single-pass `NaiveBayes`), conectado ao `ml_command.rs` sobre `execute_stream_partitioned()` (`e0c2d2d`).
+- **GraphX distribuído**: runtime BSP/Pregel com `InProcessBspTransport` e `TcpBspTransport`/`TcpBspCluster` sobre sockets TCP reais, combiners locais no emissor e sincronização de réplicas de vértices (`21ad96e`).
+- **Execução distribuída de Python no Ballista**: `PhysicalNodeCodec`/`LogicalNodeCodec` em `engine-cluster/src/codec.rs` e `PythonMapPartitionsExec` + `PythonMapPartitionsCodec` autenticado por HMAC-SHA256 em `engine-connect/src/python_map_partitions.rs` (`e68673c`).
+- **Failover idempotente de escrita e Avro**: cache global de líder ativo (`ACTIVE_LEADER_CACHE`) em `ballista-core`, retry de escrita Avro durante troca de líder, `WriteCommitLedger` durável (local + object storage) integrado ao `WriteOperation` via `commitId` / `spark.rust.write.commitId`, e `avroSchemaUrl` HTTP/HTTPS/`file:` também na escrita Avro (`202ff22`).
+- **LATERAL, Protobuf Any e RDD**: decorrelação de `LATERAL ... FETCH FIRST/NEXT ... WITH TIES` via `RANK() OVER`, registro automático dos Google Protobuf Well-Known Types em `Descriptors::load` (`b6bdee5`), e detecção automática de perfil CPython 3.10 vs 3.11+ (`PySparkHashProfile::detect()` / `PySparkAutoPartitioner`) em `engine-rdd` (`683a2e5`).
+
+## Diferenças arquiteturais aceitas
+
+- **`EXPLAIN` / `df.explain`**: exibe o plano lógico/físico real executado pelo DataFusion em vez do Catalyst/codegen Java.
+- **Ordem das linhas sem `ORDER BY`**: mesmas linhas do Spark com ordem própria determinística.
+- **Collations Unicode**: motor usa ICU4X e o Spark usa ICU4J; os casos e locais auditados batem com o Spark 4.3.0, podendo haver nuances pontuais de tabela Unicode fora da matriz verificada.

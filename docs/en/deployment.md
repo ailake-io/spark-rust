@@ -240,8 +240,12 @@ The lock needs a filesystem with working `flock` (local disks, NFSv4).
   several files or read locally per executor.
 - On a master failover, read queries that had not returned rows yet are
   resubmitted on the new leader (waiting up to
-  `SPARK_RUST_FAILOVER_TIMEOUT_SECS`, default 120); writes and queries that
-  were already streaming results fail and must be retried by the client. A
-  master stopped with SIGTERM first finishes its running queries.
+  `SPARK_RUST_FAILOVER_TIMEOUT_SECS`, default 120); staged writes (Parquet,
+  CSV, JSON, Avro) automatically retry on the newly elected leader via the
+  active-leader cache, and supplying `commitId` (or
+  `spark.rust.write.commitId`) enables the durable `WriteCommitLedger` for
+  idempotent client retries across crashes. Queries that were already
+  streaming rows fail and must be retried by the client. A master stopped with
+  SIGTERM first finishes its running queries.
 - `SparkContext`/RDD code has no Spark Connect form; see
   [legacy JVM code](legacy-jvm.md).

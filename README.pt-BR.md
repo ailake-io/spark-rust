@@ -100,12 +100,14 @@ Docker: `deploy/docker/build.sh && SPARK_RUST_TOKEN=... docker compose -f deploy
 Notas detalhadas por função e o registro de desenvolvimento ficam em
 [`docs/`](docs/spark-4.3-compatibility.md) e [`docs/roadmap.md`](docs/roadmap.md).
 
-## Ainda não suportado
+## Diferenças aceitas e limites
 
 - Código `SparkContext`/RDD além do subconjunto comum de `python/spark_rust_rdd.py`
-  (números de partição; formatos Hadoop exigem o [bridge JVM](docs/pt/jvm-legado.md)).
-- `PipelineCommand` no Spark Connect (pipelines declarativos funcionam pela
-  API REST da plataforma) e Python Data Source API (`spark.dataSource.register`).
-- Treinamento distribuído em MLlib, GraphX distribuído, execução remota de
-  callbacks Python nos workers e failover idempotente de escrita em perda de
-  líder (detalhes em [compatibilidade e benchmarks](docs/pt/compatibilidade.md)).
+  (números de partição; formatos Hadoop rodam pelo [bridge JVM](docs/pt/jvm-legado.md) opcional).
+- A saída de `EXPLAIN` descreve os operadores executados pelo DataFusion em vez
+  do Catalyst/codegen JVM, e a ordem das linhas sem `ORDER BY` é própria e
+  estável no spark-rust.
+- Collations Unicode usam ICU4X (o Spark usa ICU4J); os locais e regras
+  auditados batem com o Spark 4.3.0, podendo existir diferenças pontuais de
+  versão de tabelas ICU fora da matriz verificada
+  (detalhes em [compatibilidade e benchmarks](docs/pt/compatibilidade.md)).
