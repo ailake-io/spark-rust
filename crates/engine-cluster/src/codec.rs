@@ -75,6 +75,51 @@ pub fn register_udf_codec(codec: Arc<dyn UdfCodec>) {
     UDF_CODECS.write().expect("udf codecs lock").push(codec);
 }
 
+/// Serializes custom physical [`datafusion::physical_plan::ExecutionPlan`] nodes
+/// (such as distributed Python `MapPartitions` executors) across Ballista
+/// scheduler and worker processes.
+pub trait PhysicalNodeCodec: Send + Sync {
+    /// Encode `node` into bytes, or return `None` if this codec does not handle it.
+    fn encode(
+        &self,
+        node: &Arc<dyn datafusion::physical_plan::ExecutionPlan>,
+    ) -> Option<Result<Vec<u8>>>;
+
+    /// Decode `payload` back into an `ExecutionPlan` over `inputs`, or return
+    /// `None` if `payload` does not belong to this codec.
+    fn decode(
+        &self,
+        payload: &[u8],
+        inputs: &[Arc<dyn datafusion::physical_plan::ExecutionPlan>],
+    ) -> Option<Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>>>;
+}
+
+/// Serializes custom logical [`Extension`] nodes across Ballista driver and
+/// scheduler processes.
+pub trait LogicalNodeCodec: Send + Sync {
+    fn encode(&self, node: &Extension) -> Option<Result<Vec<u8>>>;
+    fn decode(&self, payload: &[u8], inputs: &[LogicalPlan]) -> Option<Result<Extension>>;
+}
+
+static PHYSICAL_NODE_CODECS: std::sync::RwLock<Vec<Arc<dyn PhysicalNodeCodec>>> =
+    std::sync::RwLock::new(Vec::new());
+static LOGICAL_NODE_CODECS: std::sync::RwLock<Vec<Arc<dyn LogicalNodeCodec>>> =
+    std::sync::RwLock::new(Vec::new());
+
+pub fn register_physical_node_codec(codec: Arc<dyn PhysicalNodeCodec>) {
+    PHYSICAL_NODE_CODECS
+        .write()
+        .expect("physical node codecs lock")
+        .push(codec);
+}
+
+pub fn register_logical_node_codec(codec: Arc<dyn LogicalNodeCodec>) {
+    LOGICAL_NODE_CODECS
+        .write()
+        .expect("logical node codecs lock")
+        .push(codec);
+}
+
 fn encode_udf(udf: &ScalarUDF, buf: &mut Vec<u8>) -> Result<()> {
     for codec in UDF_CODECS.read().expect("udf codecs lock").iter() {
         if let Some(payload) = codec.encode(udf) {
@@ -135,6 +180,15 @@ impl datafusion_proto::physical_plan::PhysicalExtensionCodec for SparkPhysicalCo
                 decode_partition_ids(rest)?,
             )));
         }
+        for codec in PHYSICAL_NODE_CODECS
+            .read()
+            .expect("physical node codecs lock")
+            .iter()
+        {
+            if let Some(decoded) = codec.decode(buf, inputs) {
+                return decoded;
+            }
+        }
         self.inner.try_decode(buf, inputs, ctx, converter)
     }
 
@@ -155,6 +209,16 @@ impl datafusion_proto::physical_plan::PhysicalExtensionCodec for SparkPhysicalCo
             buf.extend_from_slice(PARTITION_ID_MAGIC);
             encode_partition_ids(partition_id.partition_ids(), buf);
             return Ok(());
+        }
+        for codec in PHYSICAL_NODE_CODECS
+            .read()
+            .expect("physical node codecs lock")
+            .iter()
+        {
+            if let Some(encoded) = codec.encode(&node) {
+                buf.extend_from_slice(&encoded?);
+                return Ok(());
+            }
         }
         self.inner.try_encode(node, buf, converter)
     }
@@ -186,6 +250,15 @@ impl LogicalExtensionCodec for SparkLogicalCodec {
             })?;
             return engine_sql::spark_partition_id::logical_extension(input);
         }
+        for codec in LOGICAL_NODE_CODECS
+            .read()
+            .expect("logical node codecs lock")
+            .iter()
+        {
+            if let Some(decoded) = codec.decode(buf, inputs) {
+                return decoded;
+            }
+        }
         self.inner.try_decode(buf, inputs, ctx)
     }
 
@@ -193,6 +266,16 @@ impl LogicalExtensionCodec for SparkLogicalCodec {
         if engine_sql::spark_partition_id::is_logical_extension(node) {
             buf.extend_from_slice(PARTITION_ID_MAGIC);
             return Ok(());
+        }
+        for codec in LOGICAL_NODE_CODECS
+            .read()
+            .expect("logical node codecs lock")
+            .iter()
+        {
+            if let Some(encoded) = codec.encode(node) {
+                buf.extend_from_slice(&encoded?);
+                return Ok(());
+            }
         }
         self.inner.try_encode(node, buf)
     }

@@ -1059,10 +1059,14 @@ pub(crate) async fn execute_external_command(
         .map_err(|e| crate::ConnectError::UnsupportedPlan(e.to_string()))
 }
 
-/// Let cluster plans carry Java/Scala UDFs (call once per process).
+/// Let cluster plans carry Java/Scala UDFs and distributed Python MapPartitions
+/// nodes (call once per process).
 pub fn register_cluster_codec() {
     static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| engine_cluster::register_udf_codec(Arc::new(JvmUdfCodec)));
+    ONCE.call_once(|| {
+        engine_cluster::register_udf_codec(Arc::new(JvmUdfCodec));
+        crate::python_map_partitions::register_cluster_codec();
+    });
 }
 
 #[cfg(test)]

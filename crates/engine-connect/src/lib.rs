@@ -18,6 +18,7 @@ mod catalog;
 mod duckdb_plugin;
 mod jvm_plugin;
 pub use jvm_plugin::register_cluster_codec as register_jvm_cluster_codec;
+pub use python_map_partitions::register_cluster_codec as register_python_cluster_codec;
 mod sql_params;
 mod session_vars;
 mod sql_commands;

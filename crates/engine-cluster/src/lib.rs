@@ -57,7 +57,10 @@ impl ballista_core::execution_plans::plan_algebra::PartitionSliceableResolver
 }
 
 mod codec;
-pub use codec::{UdfCodec, register_udf_codec};
+pub use codec::{
+    LogicalNodeCodec, PhysicalNodeCodec, SparkLogicalCodec, SparkPhysicalCodec, UdfCodec,
+    register_logical_node_codec, register_physical_node_codec, register_udf_codec,
+};
 
 /// Completes on Ctrl+C or SIGTERM.
 pub use ballista_core::utils::shutdown_signal;

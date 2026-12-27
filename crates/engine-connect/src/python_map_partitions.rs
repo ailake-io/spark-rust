@@ -658,3 +658,494 @@ fn scalar_to_json_value(
         }
     })
 }
+
+/// Serializable specification for executing a Python `mapInArrow`/`mapInPandas`
+/// operator on any Ballista executor node.
+#[derive(Clone, Debug)]
+pub struct PythonMapPartitionsSpec {
+    pub name: String,
+    pub command: Vec<u8>,
+    pub python_version: String,
+    pub eval_type: i32,
+    pub batch_rows: Option<usize>,
+    pub scalar_args: Vec<serde_json::Value>,
+    pub output_schema: SchemaRef,
+}
+
+/// Distributed DataFusion/Ballista `ExecutionPlan` that streams each partition
+/// through a local CPython iterator worker directly on the executor running
+/// that partition — no driver-side `collect()` is performed.
+#[derive(Debug)]
+pub struct PythonMapPartitionsExec {
+    input: Arc<dyn datafusion::physical_plan::ExecutionPlan>,
+    spec: PythonMapPartitionsSpec,
+    properties: Arc<datafusion::physical_plan::PlanProperties>,
+}
+
+impl PythonMapPartitionsExec {
+    pub fn new(
+        input: Arc<dyn datafusion::physical_plan::ExecutionPlan>,
+        spec: PythonMapPartitionsSpec,
+    ) -> Self {
+        let input_props = input.properties();
+        let properties = Arc::new(datafusion::physical_plan::PlanProperties::new(
+            datafusion::physical_expr::EquivalenceProperties::new(Arc::clone(&spec.output_schema)),
+            input_props.partitioning.clone(),
+            input_props.emission_type,
+            input_props.boundedness,
+        ));
+        Self {
+            input,
+            spec,
+            properties,
+        }
+    }
+
+    pub fn spec(&self) -> &PythonMapPartitionsSpec {
+        &self.spec
+    }
+}
+
+impl datafusion::physical_plan::DisplayAs for PythonMapPartitionsExec {
+    fn fmt_as(
+        &self,
+        _t: datafusion::physical_plan::DisplayFormatType,
+        f: &mut std::fmt::Formatter<'_>,
+    ) -> std::fmt::Result {
+        write!(
+            f,
+            "PythonMapPartitionsExec(name={}, eval_type={})",
+            self.spec.name, self.spec.eval_type
+        )
+    }
+}
+
+impl datafusion::physical_plan::ExecutionPlan for PythonMapPartitionsExec {
+    fn name(&self) -> &str {
+        "PythonMapPartitionsExec"
+    }
+
+    fn properties(&self) -> &Arc<datafusion::physical_plan::PlanProperties> {
+        &self.properties
+    }
+
+    fn children(&self) -> Vec<&Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
+        vec![&self.input]
+    }
+
+    fn benefits_from_input_partitioning(&self) -> Vec<bool> {
+        vec![false]
+    }
+
+    fn maintains_input_order(&self) -> Vec<bool> {
+        vec![true]
+    }
+
+    fn apply_expressions(
+        &self,
+        _f: &mut dyn FnMut(
+            &Arc<dyn datafusion::physical_expr::PhysicalExpr>,
+        ) -> datafusion::error::Result<datafusion::common::tree_node::TreeNodeRecursion>,
+    ) -> datafusion::error::Result<datafusion::common::tree_node::TreeNodeRecursion> {
+        Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
+    }
+
+    fn with_new_children(
+        self: Arc<Self>,
+        mut children: Vec<Arc<dyn datafusion::physical_plan::ExecutionPlan>>,
+    ) -> datafusion::error::Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
+        match (children.pop(), children.is_empty()) {
+            (Some(input), true) => Ok(Arc::new(Self::new(input, self.spec.clone()))),
+            _ => Err(datafusion::error::DataFusionError::Internal(
+                "PythonMapPartitionsExec requires exactly one child".into(),
+            )),
+        }
+    }
+
+    fn execute(
+        &self,
+        partition: usize,
+        context: Arc<datafusion::execution::TaskContext>,
+    ) -> datafusion::error::Result<datafusion::physical_plan::SendableRecordBatchStream> {
+        let input_stream = self.input.execute(partition, context)?;
+        let input_schema = self.input.schema();
+        let output_schema = Arc::clone(&self.spec.output_schema);
+        let schema_ipc = encode_schema(&output_schema)
+            .map_err(|e| datafusion::error::DataFusionError::Execution(e.to_string()))?;
+        let worker = Worker {
+            output: OutputBudget::new(),
+            batch_rows: self.spec.batch_rows,
+            name: self.spec.name.clone(),
+            command: self.spec.command.clone(),
+            python_version: self.spec.python_version.clone(),
+            eval_type: self.spec.eval_type,
+            schema_ipc,
+            scalar_args: self.spec.scalar_args.clone(),
+            input_schema,
+            output_schema: Arc::clone(&output_schema),
+        };
+        let runtime = tokio::runtime::Handle::current();
+        let stream = futures::stream::once(async move {
+            let (batches, _controls) =
+                tokio::task::spawn_blocking(move || worker.run(partition, input_stream, &runtime))
+                    .await
+                    .map_err(|e| {
+                        datafusion::error::DataFusionError::Execution(format!(
+                            "PythonMapPartitionsExec worker panicked: {e}"
+                        ))
+                    })?
+                    .map_err(|e| datafusion::error::DataFusionError::Execution(e.to_string()))?;
+            Ok::<_, datafusion::error::DataFusionError>(futures::stream::iter(
+                batches.into_iter().map(Ok),
+            ))
+        })
+        .try_flatten();
+        use futures::TryStreamExt;
+        Ok(Box::pin(
+            datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(output_schema, stream),
+        ))
+    }
+}
+
+const PY_MAPPART_TAG: &[u8] = b"SR-PY-MAPPART1";
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct WirePythonMapPartitionsMeta {
+    name: String,
+    python_version: String,
+    eval_type: i32,
+    batch_rows: Option<usize>,
+    scalar_args: Vec<serde_json::Value>,
+}
+
+fn py_cluster_secret(override_secret: Option<&[u8]>) -> Option<Vec<u8>> {
+    if let Some(secret) = override_secret {
+        return (!secret.is_empty()).then(|| secret.to_vec());
+    }
+    std::env::var("SPARK_RUST_CLUSTER_SECRET")
+        .or_else(|_| std::env::var("SPARK_RUST_TOKEN"))
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(String::into_bytes)
+}
+
+fn py_hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut block = [0u8; 64];
+    if key.len() > 64 {
+        block[..32].copy_from_slice(&Sha256::digest(key));
+    } else {
+        block[..key.len()].copy_from_slice(key);
+    }
+    let pad = |byte: u8| block.map(|b| b ^ byte);
+    let inner = Sha256::new()
+        .chain_update(pad(0x36))
+        .chain_update(message)
+        .finalize();
+    Sha256::new()
+        .chain_update(pad(0x5c))
+        .chain_update(inner)
+        .finalize()
+        .into()
+}
+
+/// HMAC-SHA256-authenticated Ballista physical node codec for
+/// [`PythonMapPartitionsExec`].
+pub struct PythonMapPartitionsCodec {
+    secret_override: Option<Vec<u8>>,
+}
+
+impl PythonMapPartitionsCodec {
+    pub fn new() -> Self {
+        Self {
+            secret_override: None,
+        }
+    }
+
+    pub fn with_secret(secret: Vec<u8>) -> Self {
+        Self {
+            secret_override: Some(secret),
+        }
+    }
+
+    pub fn encode_spec(&self, spec: &PythonMapPartitionsSpec) -> datafusion::error::Result<Vec<u8>> {
+        let secret = py_cluster_secret(self.secret_override.as_deref()).ok_or_else(|| {
+            datafusion::error::DataFusionError::Execution(
+                "Distributed Python MapPartitions requires SPARK_RUST_TOKEN or SPARK_RUST_CLUSTER_SECRET on every node".into(),
+            )
+        })?;
+        let meta = WirePythonMapPartitionsMeta {
+            name: spec.name.clone(),
+            python_version: spec.python_version.clone(),
+            eval_type: spec.eval_type,
+            batch_rows: spec.batch_rows,
+            scalar_args: spec.scalar_args.clone(),
+        };
+        let meta_bytes = serde_json::to_vec(&meta)
+            .map_err(|e| datafusion::error::DataFusionError::Execution(e.to_string()))?;
+        let schema_ipc = encode_schema(&spec.output_schema)
+            .map_err(|e| datafusion::error::DataFusionError::Execution(e.to_string()))?;
+        let mut body = Vec::with_capacity(
+            PY_MAPPART_TAG.len() + 8 + meta_bytes.len() + schema_ipc.len() + spec.command.len(),
+        );
+        body.extend_from_slice(PY_MAPPART_TAG);
+        body.extend_from_slice(&(meta_bytes.len() as u32).to_le_bytes());
+        body.extend_from_slice(&meta_bytes);
+        body.extend_from_slice(&(schema_ipc.len() as u32).to_le_bytes());
+        body.extend_from_slice(&schema_ipc);
+        body.extend_from_slice(&spec.command);
+        let mut out = py_hmac_sha256(&secret, &body).to_vec();
+        out.extend_from_slice(&body);
+        Ok(out)
+    }
+
+    pub fn decode_spec(&self, payload: &[u8]) -> datafusion::error::Result<PythonMapPartitionsSpec> {
+        use subtle::ConstantTimeEq;
+        let secret = py_cluster_secret(self.secret_override.as_deref()).ok_or_else(|| {
+            datafusion::error::DataFusionError::Execution(
+                "Distributed Python MapPartitions requires SPARK_RUST_TOKEN or SPARK_RUST_CLUSTER_SECRET on every node".into(),
+            )
+        })?;
+        let (mac, body) = payload.split_at_checked(32).ok_or_else(|| {
+            datafusion::error::DataFusionError::Execution("truncated PythonMapPartitions payload".into())
+        })?;
+        if !bool::from(py_hmac_sha256(&secret, body).ct_eq(mac)) {
+            return Err(datafusion::error::DataFusionError::Execution(
+                "PythonMapPartitions payload signature mismatch; refusing to execute".into(),
+            ));
+        }
+        let rest = body.strip_prefix(PY_MAPPART_TAG).ok_or_else(|| {
+            datafusion::error::DataFusionError::Execution("invalid PythonMapPartitions tag".into())
+        })?;
+        let meta_len = u32::from_le_bytes(
+            rest.get(..4)
+                .ok_or_else(|| datafusion::error::DataFusionError::Execution("truncated meta len".into()))?
+                .try_into()
+                .expect("4 bytes"),
+        ) as usize;
+        let rest = &rest[4..];
+        let meta_bytes = rest.get(..meta_len).ok_or_else(|| {
+            datafusion::error::DataFusionError::Execution("truncated meta bytes".into())
+        })?;
+        let meta: WirePythonMapPartitionsMeta = serde_json::from_slice(meta_bytes)
+            .map_err(|e| datafusion::error::DataFusionError::Execution(e.to_string()))?;
+        let rest = &rest[meta_len..];
+        let schema_len = u32::from_le_bytes(
+            rest.get(..4)
+                .ok_or_else(|| datafusion::error::DataFusionError::Execution("truncated schema len".into()))?
+                .try_into()
+                .expect("4 bytes"),
+        ) as usize;
+        let rest = &rest[4..];
+        let schema_ipc = rest.get(..schema_len).ok_or_else(|| {
+            datafusion::error::DataFusionError::Execution("truncated schema ipc".into())
+        })?;
+        let command = rest[schema_len..].to_vec();
+        let reader = StreamReader::try_new(std::io::Cursor::new(schema_ipc), None)?;
+        let output_schema = reader.schema();
+        Ok(PythonMapPartitionsSpec {
+            name: meta.name,
+            command,
+            python_version: meta.python_version,
+            eval_type: meta.eval_type,
+            batch_rows: meta.batch_rows,
+            scalar_args: meta.scalar_args,
+            output_schema,
+        })
+    }
+}
+
+impl Default for PythonMapPartitionsCodec {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl engine_cluster::PhysicalNodeCodec for PythonMapPartitionsCodec {
+    fn encode(
+        &self,
+        node: &Arc<dyn datafusion::physical_plan::ExecutionPlan>,
+    ) -> Option<datafusion::error::Result<Vec<u8>>> {
+        let exec = node.downcast_ref::<PythonMapPartitionsExec>()?;
+        Some(self.encode_spec(&exec.spec))
+    }
+
+    fn decode(
+        &self,
+        payload: &[u8],
+        inputs: &[Arc<dyn datafusion::physical_plan::ExecutionPlan>],
+    ) -> Option<datafusion::error::Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>>> {
+        let is_ours = payload
+            .get(32..)
+            .is_some_and(|body| body.starts_with(PY_MAPPART_TAG));
+        if !is_ours {
+            return None;
+        }
+        let Some(input) = inputs.first().cloned() else {
+            return Some(Err(datafusion::error::DataFusionError::Internal(
+                "PythonMapPartitionsExec requires one input".into(),
+            )));
+        };
+        Some(
+            self.decode_spec(payload)
+                .map(|spec| Arc::new(PythonMapPartitionsExec::new(input, spec)) as Arc<dyn datafusion::physical_plan::ExecutionPlan>),
+        )
+    }
+}
+
+/// Register the distributed Python `MapPartitions` physical node codec on
+/// `engine-cluster` (call once per process on driver, scheduler, and workers).
+pub fn register_cluster_codec() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        engine_cluster::register_physical_node_codec(Arc::new(PythonMapPartitionsCodec::new()));
+    });
+}
+
+#[cfg(test)]
+mod distributed_exec_tests {
+    use super::*;
+    use datafusion::arrow::array::Int64Array;
+    use datafusion::arrow::datatypes::Field;
+    use datafusion::physical_plan::ExecutionPlan;
+    use engine_cluster::PhysicalNodeCodec;
+
+    #[test]
+    fn python_map_partitions_codec_roundtrips_and_rejects_tampering() {
+        let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, false)]));
+        let spec = PythonMapPartitionsSpec {
+            name: "double_arrow".into(),
+            command: b"cloudpickle-payload-bytes".to_vec(),
+            python_version: "3.14".into(),
+            eval_type: MAP_ARROW_ITER_UDF,
+            batch_rows: Some(1000),
+            scalar_args: vec![serde_json::json!(42)],
+            output_schema: Arc::clone(&schema),
+        };
+        let input: Arc<dyn ExecutionPlan> = Arc::new(
+            engine_sql::spark_range::SparkRangeExec::new(
+                engine_sql::spark_range::SparkRange::new(0, 10, 1, 2).unwrap(),
+                false,
+            ),
+        );
+        let exec: Arc<dyn ExecutionPlan> =
+            Arc::new(PythonMapPartitionsExec::new(Arc::clone(&input), spec.clone()));
+
+        let codec = PythonMapPartitionsCodec::with_secret(b"cluster-secret-key".to_vec());
+        let encoded = codec
+            .encode(&exec)
+            .expect("handled by codec")
+            .expect("encode ok");
+
+        let decoded = codec
+            .decode(&encoded, &[Arc::clone(&input)])
+            .expect("handled by codec")
+            .expect("decode ok");
+        let decoded_exec = decoded
+            .downcast_ref::<PythonMapPartitionsExec>()
+            .expect("decoded PythonMapPartitionsExec");
+        assert_eq!(decoded_exec.spec().name, "double_arrow");
+        assert_eq!(decoded_exec.spec().command, b"cloudpickle-payload-bytes");
+        assert_eq!(decoded_exec.spec().eval_type, MAP_ARROW_ITER_UDF);
+        assert_eq!(decoded_exec.spec().output_schema, schema);
+        assert_eq!(decoded_exec.properties().partitioning.partition_count(), 2);
+
+        // Tamper with a single byte and verify constant-time HMAC rejection
+        let mut tampered = encoded.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0xFF;
+        let err = codec
+            .decode(&tampered, &[Arc::clone(&input)])
+            .expect("handled")
+            .expect_err("tampered payload must be rejected");
+        assert!(
+            err.to_string().contains("signature mismatch"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn python_map_partitions_exec_executes_partition_stream() {
+        use futures::TryStreamExt;
+        // Find a python executable with cloudpickle + pyarrow (prefer repo venv)
+        let repo_venv = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.venv/connect-worker-3.14/bin/python");
+        let py_exe = if repo_venv.is_file() {
+            repo_venv
+        } else {
+            return;
+        };
+        let out = std::process::Command::new(&py_exe)
+            .arg("-c")
+            .arg(
+                "import sys, cloudpickle, pyarrow as pa, pyarrow.compute as pc\n\
+                 def fn(it):\n\
+                     for b in it:\n\
+                         yield pa.RecordBatch.from_arrays([pc.multiply(b.column(0), 10)], names=['y'])\n\
+                 print(f'{sys.version_info.major}.{sys.version_info.minor}')\n\
+                 print(cloudpickle.dumps(fn).hex())",
+            )
+            .output()
+            .expect("generate cloudpickle payload");
+        if !out.status.success() {
+            return;
+        }
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let mut lines = stdout.lines();
+        let py_ver = lines.next().unwrap().trim().to_owned();
+        let hex_cmd = lines.next().unwrap().trim();
+        let command: Vec<u8> = (0..hex_cmd.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex_cmd[i..i + 2], 16).unwrap())
+            .collect();
+
+        // Only run the worker execution if SPARK_RUST_PYTHON_EXECUTABLE matches or python3 is compatible
+        if std::env::var_os("SPARK_RUST_PYTHON_EXECUTABLE").is_none() {
+            // Check whether default `python3` has matching version + cloudpickle + pyarrow
+            let check = std::process::Command::new("python3")
+                .arg("-c")
+                .arg("import cloudpickle, pyarrow")
+                .status();
+            if !check.is_ok_and(|s| s.success()) {
+                return;
+            }
+        }
+        let out_schema = Arc::new(Schema::new(vec![Field::new("y", DataType::Int64, false)]));
+        let input: Arc<dyn ExecutionPlan> = Arc::new(
+            engine_sql::spark_range::SparkRangeExec::new(
+                engine_sql::spark_range::SparkRange::new(0, 6, 1, 2).unwrap(),
+                false,
+            ),
+        );
+        let exec = PythonMapPartitionsExec::new(
+            input,
+            PythonMapPartitionsSpec {
+                name: "mul10".into(),
+                command,
+                python_version: py_ver,
+                eval_type: MAP_ARROW_ITER_UDF,
+                batch_rows: Some(100),
+                scalar_args: Vec::new(),
+                output_schema: Arc::clone(&out_schema),
+            },
+        );
+        let ctx = datafusion::prelude::SessionContext::new().task_ctx();
+        let mut all_vals = Vec::new();
+        for p in 0..2 {
+            let batches: Vec<RecordBatch> = exec
+                .execute(p, Arc::clone(&ctx))
+                .expect("execute partition")
+                .try_collect()
+                .await
+                .expect("collect partition");
+            for b in batches {
+                let col = b.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+                for i in 0..col.len() {
+                    all_vals.push(col.value(i));
+                }
+            }
+        }
+        all_vals.sort();
+        assert_eq!(all_vals, vec![0, 10, 20, 30, 40, 50]);
+    }
+}
