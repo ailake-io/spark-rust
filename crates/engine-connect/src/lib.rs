@@ -830,6 +830,7 @@ fn restricted_relation_ok(relation: &proto::Relation) -> Result<(), ConnectError
             | R::WithColumnsRenamed(_)
             | R::ShowString(_)
             | R::HtmlString(_)
+            | R::Parse(_)
             | R::Drop(_)
             | R::Tail(_)
             | R::WithColumns(_)
@@ -11763,6 +11764,167 @@ impl ConnectSession {
         Ok(table.location)
     }
 
+    async fn plan_parse_relation(
+        &self,
+        parse: &proto::Parse,
+    ) -> Result<NativeQuery, ConnectError> {
+        use std::io::Write as _;
+
+        struct TempFileGuard(std::path::PathBuf);
+        impl Drop for TempFileGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+
+        let input = parse.input.as_ref().ok_or_else(|| {
+            ConnectError::UnsupportedPlan("Parse relation has no input".into())
+        })?;
+        let query = self.plan_relation(input).await?;
+        let input_schema = query.arrow_schema();
+        if input_schema.fields().len() != 1
+            || !matches!(
+                input_schema.field(0).data_type(),
+                ArrowDataType::Utf8 | ArrowDataType::LargeUtf8 | ArrowDataType::Utf8View
+            )
+        {
+            return Err(ConnectError::UnsupportedPlan(
+                "Parse relation expects a single string input column".into(),
+            ));
+        }
+        let batches = query.collect().await?;
+        let temp_path = std::env::temp_dir()
+            .join(format!("spark-rust-parse-{}.txt", Uuid::new_v4()));
+        let _guard = TempFileGuard(temp_path.clone());
+        {
+            let mut file = std::fs::File::create(&temp_path).map_err(|error| {
+                ConnectError::UnsupportedPlan(format!("failed to create Parse staging file: {error}"))
+            })?;
+            for batch in &batches {
+                let column = batch.column(0);
+                for row in 0..batch.num_rows() {
+                    if column.is_null(row) {
+                        continue;
+                    }
+                    let line = match column.data_type() {
+                        ArrowDataType::Utf8 => column
+                            .as_any()
+                            .downcast_ref::<StringArray>()
+                            .map(|array| array.value(row)),
+                        ArrowDataType::LargeUtf8 => column
+                            .as_any()
+                            .downcast_ref::<datafusion::arrow::array::LargeStringArray>()
+                            .map(|array| array.value(row)),
+                        ArrowDataType::Utf8View => column
+                            .as_any()
+                            .downcast_ref::<datafusion::arrow::array::StringViewArray>()
+                            .map(|array| array.value(row)),
+                        _ => None,
+                    };
+                    if let Some(text) = line {
+                        file.write_all(text.as_bytes()).map_err(|error| {
+                            ConnectError::UnsupportedPlan(format!(
+                                "failed to write Parse staging file: {error}"
+                            ))
+                        })?;
+                        file.write_all(b"\n").map_err(|error| {
+                            ConnectError::UnsupportedPlan(format!(
+                                "failed to write Parse staging file: {error}"
+                            ))
+                        })?;
+                    }
+                }
+            }
+        }
+
+        let schema = match parse.schema.as_ref().map(connect_data_type).transpose()? {
+            Some(ArrowDataType::Struct(fields)) => Some(Arc::new(Schema::new(fields))),
+            Some(_) => {
+                return Err(ConnectError::UnsupportedPlan(
+                    "Parse relation schema must be a StructType".into(),
+                ));
+            }
+            None => None,
+        };
+        let options = parse
+            .options
+            .iter()
+            .map(|(key, value)| (key.to_ascii_lowercase(), value.as_str()))
+            .collect::<HashMap<_, _>>();
+        let time_zone = self
+            .sql
+            .get_spark_config("spark.sql.session.timeZone")
+            .unwrap_or_else(|| "UTC".into());
+        let path_str = temp_path.to_string_lossy().into_owned();
+        let selected = vec![file_selection::SelectedFile {
+            path: path_str.clone(),
+            partitions: Vec::new(),
+        }];
+
+        match proto::parse::ParseFormat::try_from(parse.format) {
+            Ok(proto::parse::ParseFormat::Csv) => {
+                let header = option_bool(&options, "header")?.unwrap_or(false);
+                let infer_schema = option_bool(&options, "inferschema")?.unwrap_or(false);
+                let delimiter = option_char(&options, &["sep", "delimiter"], b',')?;
+                let quote = option_char(&options, &["quote"], b'"')?;
+                let escape = match options.get("escape") {
+                    Some(value) => parse_option_char("escape", value)?,
+                    None => Some(b'\\'),
+                };
+                let comment = option_char_optional(&options, "comment")?;
+                let multiline = option_bool(&options, "multiline")?.unwrap_or(false);
+                let terminator = option_char_optional(&options, "linesep")?;
+                let options = without_foreign_options("csv", &options);
+                validate_csv_options(&options)?;
+                let null_value = options.get("nullvalue").copied().unwrap_or("");
+                let csv_options = csv_source::CsvOptions {
+                    header,
+                    infer_schema,
+                    delimiter,
+                    quote,
+                    escape,
+                    comment,
+                    terminator,
+                    null_value: null_value.to_string(),
+                    prefers_decimal: option_bool(&options, "prefersdecimal")?.unwrap_or(false),
+                    mode: csv_source::Mode::parse(options.get("mode").copied()),
+                    corrupt_column: options
+                        .get("columnnameofcorruptrecord")
+                        .map_or("_corrupt_record".into(), |v| v.to_string()),
+                    multi_line: multiline,
+                };
+                let (out_schema, out_batches) =
+                    csv_source::read_csv(&selected, &csv_options, schema, &time_zone)
+                        .map_err(ConnectError::UnsupportedPlan)?;
+                Ok(self.sql.read_batches(out_schema, vec![out_batches])?)
+            }
+            Ok(proto::parse::ParseFormat::Json) => {
+                let mut json_options = json_source::JsonOptions::parse(&options)
+                    .map_err(ConnectError::UnsupportedPlan)?;
+                json_options.case_sensitive = self
+                    .sql
+                    .get_spark_config("spark.sql.caseSensitive")
+                    .is_some_and(|value| value.eq_ignore_ascii_case("true"));
+                let (out_schema, out_batches) =
+                    json_source::read_json(&selected, &json_options, schema, &time_zone)
+                        .map_err(ConnectError::UnsupportedPlan)?;
+                Ok(self.sql.read_batches(out_schema, vec![out_batches])?)
+            }
+            Ok(proto::parse::ParseFormat::Xml) => {
+                let xml_options = xml_source::XmlOptions::parse(&options, false)
+                    .map_err(ConnectError::UnsupportedPlan)?;
+                let (out_schema, out_batch) =
+                    xml_source::read_xml(&[path_str], &xml_options, schema, &time_zone)
+                        .map_err(ConnectError::UnsupportedPlan)?;
+                Ok(self.sql.read_batches(out_schema, vec![vec![out_batch]])?)
+            }
+            _ => Err(ConnectError::UnsupportedPlan(format!(
+                "Parse relation format {} is not supported",
+                parse.format
+            ))),
+        }
+    }
+
     async fn plan_relation_changes(
         &self,
         changes: &proto::RelationChanges,
@@ -13863,6 +14025,9 @@ impl ConnectSession {
                         vec![Arc::new(StringArray::from(vec![output]))],
                     )?;
                     self.sql.read_batch(batch).map_err(ConnectError::Sql)
+                }
+                Some(proto::relation::RelType::Parse(parse)) => {
+                    self.plan_parse_relation(parse).await
                 }
                 Some(proto::relation::RelType::Describe(describe)) => {
                     let input = describe.input.as_ref().ok_or_else(|| {

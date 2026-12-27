@@ -5836,6 +5836,135 @@ mod tests {
             "<table border='1'>\n<tr><th>id</th><th>x&lt;y&gt;</th></tr>\n</table>\n"
         );
     }
+
+    #[tokio::test]
+    async fn parse_relation_handles_csv_json_and_xml() {
+        use datafusion::arrow::array::AsArray;
+        use datafusion::arrow::ipc::reader::StreamReader;
+        use proto::spark_connect_service_server::SparkConnectService;
+        use tokio_stream::StreamExt;
+
+        let server = SparkConnectServer::new();
+        let session_id = "parse-relation-test".to_owned();
+
+        let run_parse = |sql: &str,
+                         format: proto::parse::ParseFormat,
+                         options: HashMap<String, String>| {
+            let server = server.clone();
+            let session_id = session_id.clone();
+            let sql = sql.to_owned();
+            async move {
+                let mut stream = server
+                    .execute_plan(Request::new(proto::ExecutePlanRequest {
+                        session_id,
+                        plan: Some(relation_plan(proto::relation::RelType::Parse(Box::new(
+                            proto::Parse {
+                                input: Some(Box::new(proto::Relation {
+                                    common: None,
+                                    rel_type: Some(proto::relation::RelType::Sql(proto::Sql {
+                                        query: sql,
+                                        ..Default::default()
+                                    })),
+                                })),
+                                format: format as i32,
+                                schema: None,
+                                options,
+                            },
+                        )))),
+                        ..Default::default()
+                    }))
+                    .await?
+                    .into_inner();
+                let mut batches = Vec::new();
+                while let Some(item) = stream.next().await {
+                    let resp = item?;
+                    if let Some(proto::execute_plan_response::ResponseType::ArrowBatch(batch)) =
+                        resp.response_type
+                    {
+                        let reader =
+                            StreamReader::try_new(std::io::Cursor::new(&batch.data), None)
+                                .expect("ipc reader");
+                        for rec in reader {
+                            batches.push(rec.expect("batch"));
+                        }
+                    }
+                }
+                Ok::<Vec<datafusion::arrow::record_batch::RecordBatch>, tonic::Status>(batches)
+            }
+        };
+
+        // 1. Parse CSV with header & inferSchema.
+        let csv_batches = run_parse(
+            "SELECT * FROM VALUES ('a,b'), ('1,hello'), ('2,world') AS t(value)",
+            proto::parse::ParseFormat::Csv,
+            HashMap::from([
+                ("header".into(), "true".into()),
+                ("inferSchema".into(), "true".into()),
+            ]),
+        )
+        .await
+        .expect("parse csv ok");
+        assert_eq!(csv_batches.len(), 1);
+        assert_eq!(csv_batches[0].num_rows(), 2);
+        assert_eq!(csv_batches[0].schema().field(0).name(), "a");
+        assert_eq!(csv_batches[0].schema().field(1).name(), "b");
+        assert_eq!(
+            csv_batches[0]
+                .column(0)
+                .as_primitive::<datafusion::arrow::datatypes::Int32Type>()
+                .values(),
+            &[1, 2]
+        );
+        assert_eq!(csv_batches[0].column(1).as_string::<i32>().value(0), "hello");
+        assert_eq!(csv_batches[0].column(1).as_string::<i32>().value(1), "world");
+
+        // 2. Parse JSON with schema inference.
+        let json_batches = run_parse(
+            r#"SELECT * FROM VALUES ('{"a":1,"b":"hello"}'), ('{"a":2,"b":"world"}') AS t(value)"#,
+            proto::parse::ParseFormat::Json,
+            HashMap::new(),
+        )
+        .await
+        .expect("parse json ok");
+        assert_eq!(json_batches.len(), 1);
+        assert_eq!(json_batches[0].num_rows(), 2);
+        assert_eq!(
+            json_batches[0]
+                .column(0)
+                .as_primitive::<datafusion::arrow::datatypes::Int64Type>()
+                .values(),
+            &[1, 2]
+        );
+        assert_eq!(json_batches[0].column(1).as_string::<i32>().value(1), "world");
+
+        // 3. Parse XML with rowTag.
+        let xml_batches = run_parse(
+            "SELECT * FROM VALUES ('<row><a>1</a><b>hello</b></row>') AS t(value)",
+            proto::parse::ParseFormat::Xml,
+            HashMap::from([("rowTag".into(), "row".into())]),
+        )
+        .await
+        .expect("parse xml ok");
+        assert_eq!(xml_batches.len(), 1);
+        assert_eq!(xml_batches[0].num_rows(), 1);
+        assert_eq!(
+            xml_batches[0]
+                .column(0)
+                .as_primitive::<datafusion::arrow::datatypes::Int64Type>()
+                .values(),
+            &[1]
+        );
+        assert_eq!(xml_batches[0].column(1).as_string::<i32>().value(0), "hello");
+
+        // 4. Reject non-string or multi-column input.
+        let bad = run_parse(
+            "SELECT 1 AS a, 2 AS b",
+            proto::parse::ParseFormat::Csv,
+            HashMap::new(),
+        )
+        .await;
+        assert!(bad.is_err(), "Parse should reject non-single-string input");
+    }
 }
 
 /// SQL text of a plan whose root is a SQL relation or SQL command.
