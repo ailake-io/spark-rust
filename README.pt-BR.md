@@ -104,3 +104,8 @@ Notas detalhadas por função e o registro de desenvolvimento ficam em
 
 - Código `SparkContext`/RDD além do subconjunto comum de `python/spark_rust_rdd.py`
   (números de partição; formatos Hadoop exigem o [bridge JVM](docs/pt/jvm-legado.md)).
+- `PipelineCommand` no Spark Connect (pipelines declarativos funcionam pela
+  API REST da plataforma) e Python Data Source API (`spark.dataSource.register`).
+- Treinamento distribuído em MLlib, GraphX distribuído, execução remota de
+  callbacks Python nos workers e failover idempotente de escrita em perda de
+  líder (detalhes em [compatibilidade e benchmarks](docs/pt/compatibilidade.md)).

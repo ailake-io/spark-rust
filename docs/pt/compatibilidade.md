@@ -110,6 +110,8 @@ todas as 1.164 collations do Spark.
 
 ## Diferenças conhecidas
 
+- **Protocolo Spark Connect 4.3.0**: planos comprimidos ZSTD (`ExecutePlan` e `AnalyzePlan`), execuções reanexáveis (`ReattachExecute`/`ReleaseExecute`), `sameSemantics`/`semanticHash`, `inputFiles`, `htmlString` (`_repr_html_`), `Parse` (CSV/JSON/XML sobre DataFrame), catálogo (`refreshByPath`, `createExternalTable`, `dropView`, ...), `RemoveCachedRemoteRelation` e `GetResources` são atendidos nativamente. Ainda faltam no protocolo Connect: `PipelineCommand` (Spark Declarative Pipelines via Connect; pipelines declarativos existem via API REST da plataforma) e a Python Data Source API (`RegisterDataSource` / `CommonInlineUserDefinedDataSource`).
+- **Escala / execução distribuída**: treinamento MLlib ainda coleta no driver (sem persistência cruzada universal de modelos com o Spark); GraphX roda apenas localmente; callbacks Python (`mapInPandas`/`applyInPandas`/RDD) rodam em subprocessos no servidor Connect; failover automático de escrita em troca de líder exige ledger compartilhado.
 - As APIs `SparkContext`/RDD não fazem parte do Spark Connect.
   `python/spark_rust_rdd.py` cobre a parte comum sobre DataFrames
   (`import spark_rust_rdd; spark_rust_rdd.install()` dá `spark.sparkContext`

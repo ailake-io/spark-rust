@@ -221,7 +221,7 @@ The lock needs a filesystem with working `flock` (local disks, NFSv4).
 | `SPARK_RUST_ALLOWED_BUCKETS` | all | allow-list for direct object storage paths |
 | `SPARK_RUST_WAREHOUSE_DIR` | connect | `saveAsTable` location |
 | `SPARK_RUST_ARTIFACT_DIR` | connect, worker | uploaded JARs (shared by all nodes on a cluster) |
-| `SPARK_RUST_PLUGIN_HOME` | connect, worker | installed JVM bridge (started on first use); enables Java/Scala UDFs, `CREATE FUNCTION ... AS 'class'`, JDBC, `reflect`, exact JPEG decoding, RDD Hadoop formats and Scala streaming callbacks |
+| `SPARK_RUST_PLUGIN_HOME` | connect, worker | installed JVM bridge (started on first use); enables Java/Scala UDFs, `CREATE FUNCTION ... AS 'class'`, JDBC, `reflect`, ImageIO-only image formats, RDD Hadoop formats and Scala streaming callbacks |
 | `SPARK_RUST_PLUGIN_CLASSPATH` | connect, worker | extra JARs for the JVM bridge (JDBC drivers, UDFs) |
 | `SPARK_RUST_PLUGIN_TIMEOUT_SECONDS` | connect, worker | JVM call timeout (default 300) |
 | `SPARK_RUST_PLUGIN_ADDR` | connect, worker | address of a running bridge (default `http://127.0.0.1:15053`) |

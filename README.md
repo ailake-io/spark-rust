@@ -103,3 +103,8 @@ Detailed per-function notes and the development log are in
 
 - `SparkContext`/RDD code beyond the common subset in `python/spark_rust_rdd.py`
   (partition numbers; Hadoop formats need the [JVM bridge](docs/en/legacy-jvm.md)).
+- Spark Connect `PipelineCommand` (declarative pipelines are served by the
+  platform REST API) and Python Data Source API (`spark.dataSource.register`).
+- Distributed MLlib training, distributed GraphX, remote worker execution for
+  Python callbacks, and idempotent write failover across master loss
+  (details in [compatibility and benchmarks](docs/en/compatibility.md)).

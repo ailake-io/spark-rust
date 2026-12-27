@@ -224,7 +224,7 @@ local, NFSv4).
 | `SPARK_RUST_ALLOWED_BUCKETS` | todos | lista de buckets permitidos para caminhos diretos |
 | `SPARK_RUST_WAREHOUSE_DIR` | connect | local do `saveAsTable` |
 | `SPARK_RUST_ARTIFACT_DIR` | connect, worker | JARs enviados (compartilhado por todos os nós num cluster) |
-| `SPARK_RUST_PLUGIN_HOME` | connect, worker | bridge JVM instalado (iniciado no primeiro uso); habilita UDFs Java/Scala, `CREATE FUNCTION ... AS 'classe'`, JDBC, `reflect`, decodificação exata de JPEG, formatos Hadoop do RDD e callbacks de streaming Scala |
+| `SPARK_RUST_PLUGIN_HOME` | connect, worker | bridge JVM instalado (iniciado no primeiro uso); habilita UDFs Java/Scala, `CREATE FUNCTION ... AS 'classe'`, JDBC, `reflect`, formatos de imagem exclusivos do ImageIO, formatos Hadoop do RDD e callbacks de streaming Scala |
 | `SPARK_RUST_PLUGIN_CLASSPATH` | connect, worker | JARs extras para o bridge JVM (drivers JDBC, UDFs) |
 | `SPARK_RUST_PLUGIN_TIMEOUT_SECONDS` | connect, worker | timeout das chamadas JVM (padrão 300) |
 | `SPARK_RUST_PLUGIN_ADDR` | connect, worker | endereço de um bridge já rodando (padrão `http://127.0.0.1:15053`) |
