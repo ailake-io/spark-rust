@@ -703,7 +703,24 @@ impl ConnectSession {
                 opts.insert("path".to_owned(), path.clone());
             }
         }
-        let overwrite = write.mode == proto::write_operation::SaveMode::Overwrite as i32;
+        use proto::write_operation::SaveMode;
+        let mode = SaveMode::try_from(write.mode).unwrap_or(SaveMode::ErrorIfExists);
+        let overwrite = match mode {
+            SaveMode::Append => false,
+            SaveMode::Overwrite => true,
+            SaveMode::ErrorIfExists | SaveMode::Unspecified => {
+                return Err(ConnectError::UnsupportedPlan(format!(
+                    "[_JVM_EXCEPTION:org.apache.spark.sql.AnalysisException] [UNSUPPORTED_DATA_SOURCE_SAVE_MODE] The data source {:?} cannot be written in the \"ErrorIfExists\" mode. Please use either the \"Append\" or \"Overwrite\" mode instead. SQLSTATE: 0A000",
+                    ds.name
+                )));
+            }
+            SaveMode::Ignore => {
+                return Err(ConnectError::UnsupportedPlan(format!(
+                    "[_JVM_EXCEPTION:org.apache.spark.sql.AnalysisException] [UNSUPPORTED_DATA_SOURCE_SAVE_MODE] The data source {:?} cannot be written in the \"Ignore\" mode. Please use either the \"Append\" or \"Overwrite\" mode instead. SQLSTATE: 0A000",
+                    ds.name
+                )));
+            }
+        };
         let ds_cloned = ds.clone();
 
         tokio::task::spawn_blocking(move || {

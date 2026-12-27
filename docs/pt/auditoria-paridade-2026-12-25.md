@@ -148,6 +148,19 @@ Avro é implementado no motor Rust; a cobertura completa de opções e partiçõ
 - **Failover idempotente de escrita e Avro**: cache global de líder ativo (`ACTIVE_LEADER_CACHE`) em `ballista-core`, retry de escrita Avro durante troca de líder, `WriteCommitLedger` durável (local + object storage) integrado ao `WriteOperation` via `commitId` / `spark.rust.write.commitId`, e `avroSchemaUrl` HTTP/HTTPS/`file:` também na escrita Avro (`202ff22`).
 - **LATERAL, Protobuf Any e RDD**: decorrelação de `LATERAL ... FETCH FIRST/NEXT ... WITH TIES` via `RANK() OVER`, registro automático dos Google Protobuf Well-Known Types em `Descriptors::load` (`b6bdee5`), e detecção automática de perfil CPython 3.10 vs 3.11+ (`PySparkHashProfile::detect()` / `PySparkAutoPartitioner`) em `engine-rdd` (`683a2e5`).
 
+## Diferenças encontradas na validação diferencial ao vivo (2026-12-27)
+
+Na bateria diferencial ao vivo executada contra o Apache Spark 4.3.0 (`sc://127.0.0.1:15003`) com todos os 10 providers do `plugins/jvm-bridge` ativos (`reflect`, Java Scalar UDF, Java UDAF, Derby JDBC, `ExecuteExternalCommand`, `HadoopProvider`, `ImageDecodeProvider`, `FunctionClassProvider`, `ScalaUdfProvider`, `ScalaForeachProvider`):
+
+- **Corrigido durante a validação**:
+  - `ExternalCommandProvider.java`: suporte explícito a `org.apache.spark.sql.util.CaseInsensitiveStringMap` exigido por `org.apache.spark.sql.connector.ExternalCommandRunner` no Spark 4.3.0 e reconstrução do `jvm-bridge-0.1.0.jar` com todos os 10 providers registrados via `ServiceLoader`.
+  - `python_datasource.rs`: validação de `SaveMode` na escrita de Python Data Source, rejeitando `ErrorIfExists` e `Ignore` com `[UNSUPPORTED_DATA_SOURCE_SAVE_MODE]`, igual ao Spark 4.3.0.
+- **Diferença real documentada para ajuste fino futuro**:
+  - **MLlib `LinearRegression` com `regParam > 0`**: com `regParam = 0.0` (OLS), a diferença máxima em relação ao Spark 4.3.0 é `1.42e-14`; com `regParam > 0` (ex.: `0.1`), há divergência numérica (~`0.079` na sonda de 14 linhas) porque o Spark MLlib minimiza $\frac{1}{2n}\|X\beta - y\|^2 + \frac{\lambda}{2}\|\beta_{\text{std}}\|^2$ com `standardization=true` por padrão, enquanto `engine-ml` aplica `reg_param` diretamente sem multiplicar por `n` nem padronizar as colunas.
+- **Diferenças onde o `spark-rust` segue SQL padrão além do Spark 4.3.0**:
+  - **`LATERAL` com `FETCH FIRST N ROWS WITH TIES`**: aceito e decorrelacionado no `spark-rust`, enquanto o parser do Spark 4.3.0 rejeita `FETCH` nessa posição (`PARSE_SYNTAX_ERROR`).
+  - **`LATERAL` com `LIMIT` + `OFFSET` sobre CTE/`LocalRelation`**: o `spark-rust` aplica `LIMIT`/`OFFSET` por linha externa (`ROW_NUMBER() OVER (PARTITION BY ...)`), enquanto o Catalyst do Spark 4.3.0 apresentou bug puxando `GlobalLimit`/`Offset` para antes do join em `LocalRelation`.
+
 ## Diferenças arquiteturais aceitas
 
 - **`EXPLAIN` / `df.explain`**: exibe o plano lógico/físico real executado pelo DataFusion em vez do Catalyst/codegen Java.

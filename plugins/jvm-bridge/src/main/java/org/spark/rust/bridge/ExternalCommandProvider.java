@@ -112,7 +112,11 @@ public final class ExternalCommandProvider implements OperationProvider {
             Class<?>[] params = m.getParameterTypes();
             if (params[0].isAssignableFrom(String.class)) {
                 Object result;
-                if (Map.class.isAssignableFrom(params[1])) {
+                if (params[1].getName().equals("org.apache.spark.sql.util.CaseInsensitiveStringMap")) {
+                    Object ciMap =
+                            params[1].getConstructor(Map.class).newInstance(options);
+                    result = m.invoke(instance, command, ciMap);
+                } else if (Map.class.isAssignableFrom(params[1])) {
                     result = m.invoke(instance, command, options);
                 } else if (params[1].getName().startsWith("scala.collection.")) {
                     Object scalaMap = toScalaImmutableMap(options);
