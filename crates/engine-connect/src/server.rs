@@ -1753,6 +1753,66 @@ impl SparkConnectServer {
                     Ok(complete),
                 ])));
             }
+            if let Some(proto::command::CommandType::GetResourcesCommand(_)) =
+                command.command_type.as_ref()
+            {
+                let operation_id = request
+                    .operation_id
+                    .unwrap_or_else(|| Uuid::new_v4().to_string());
+                let response = proto::ExecutePlanResponse {
+                    session_id: request.session_id.clone(),
+                    server_side_session_id: session.server_side_session_id.clone(),
+                    operation_id: operation_id.clone(),
+                    response_id: Uuid::new_v4().to_string(),
+                    metrics: None,
+                    observed_metrics: Vec::new(),
+                    schema: None,
+                    response_type: Some(
+                        proto::execute_plan_response::ResponseType::GetResourcesCommandResult(
+                            proto::GetResourcesCommandResult {
+                                resources: HashMap::new(),
+                            },
+                        ),
+                    ),
+                };
+                let complete = result_complete_response(
+                    &response.session_id,
+                    &session.server_side_session_id,
+                    &operation_id,
+                );
+                return Ok(Response::new(tokio_stream::iter(vec![
+                    Ok(response),
+                    Ok(complete),
+                ])));
+            }
+            if let Some(proto::command::CommandType::CreateResourceProfileCommand(_)) =
+                command.command_type.as_ref()
+            {
+                return Err(spark_status(
+                    tonic::Code::Internal,
+                    "[_JVM_EXCEPTION:org.apache.spark.SparkException] ResourceProfiles are only supported on YARN and Kubernetes and Standalone with dynamic allocation enabled.".to_owned(),
+                ));
+            }
+            if let Some(proto::command::CommandType::RemoveCachedRemoteRelationCommand(remove)) =
+                command.command_type.as_ref()
+            {
+                let relation = remove.relation.as_ref().ok_or_else(|| {
+                    Status::invalid_argument("RemoveCachedRemoteRelationCommand requires relation")
+                })?;
+                session
+                    .connect
+                    .remove_cached_remote_relation(&relation.relation_id)
+                    .map_err(connect_status)?;
+                let operation_id = request
+                    .operation_id
+                    .unwrap_or_else(|| Uuid::new_v4().to_string());
+                let complete = result_complete_response(
+                    &request.session_id,
+                    &session.server_side_session_id,
+                    &operation_id,
+                );
+                return Ok(Response::new(tokio_stream::iter(vec![Ok(complete)])));
+            }
             if let Some(proto::command::CommandType::CheckpointCommand(checkpoint)) =
                 command.command_type.as_ref()
             {
@@ -5388,6 +5448,159 @@ mod tests {
             ]
         );
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[tokio::test]
+    async fn execute_plan_handles_resources_resource_profile_and_remove_cached_remote_relation() {
+        use proto::spark_connect_service_server::SparkConnectService;
+        use tokio_stream::StreamExt;
+
+        let server = SparkConnectServer::new();
+        let session_id = "commands-parity-test".to_owned();
+
+        // 1. GetResourcesCommand returns an empty resources map + ResultComplete.
+        let mut stream = server
+            .execute_plan(Request::new(proto::ExecutePlanRequest {
+                session_id: session_id.clone(),
+                plan: Some(proto::Plan {
+                    op_type: Some(proto::plan::OpType::Command(proto::Command {
+                        command_type: Some(proto::command::CommandType::GetResourcesCommand(
+                            proto::GetResourcesCommand {},
+                        )),
+                    })),
+                }),
+                ..Default::default()
+            }))
+            .await
+            .expect("GetResourcesCommand ok")
+            .into_inner();
+        let mut saw_resources = false;
+        while let Some(item) = stream.next().await {
+            let resp = item.expect("response ok");
+            if let Some(proto::execute_plan_response::ResponseType::GetResourcesCommandResult(res)) =
+                resp.response_type
+            {
+                assert!(res.resources.is_empty());
+                saw_resources = true;
+            }
+        }
+        assert!(saw_resources, "expected GetResourcesCommandResult");
+
+        // 2. CreateResourceProfileCommand matches Spark 4.3.0 local-mode error.
+        let err = server
+            .execute_plan(Request::new(proto::ExecutePlanRequest {
+                session_id: session_id.clone(),
+                plan: Some(proto::Plan {
+                    op_type: Some(proto::plan::OpType::Command(proto::Command {
+                        command_type: Some(
+                            proto::command::CommandType::CreateResourceProfileCommand(
+                                proto::CreateResourceProfileCommand { profile: None },
+                            ),
+                        ),
+                    })),
+                }),
+                ..Default::default()
+            }))
+            .await
+            .err()
+            .expect("CreateResourceProfileCommand should fail in local mode");
+        assert!(
+            err.message()
+                .contains("ResourceProfiles are only supported on YARN and Kubernetes"),
+            "unexpected error: {}",
+            err.message()
+        );
+
+        // 3. Checkpoint -> read CachedRemoteRelation -> RemoveCachedRemoteRelationCommand -> read fails.
+        let mut cp_stream = server
+            .execute_plan(Request::new(proto::ExecutePlanRequest {
+                session_id: session_id.clone(),
+                plan: Some(proto::Plan {
+                    op_type: Some(proto::plan::OpType::Command(proto::Command {
+                        command_type: Some(proto::command::CommandType::CheckpointCommand(
+                            proto::CheckpointCommand {
+                                relation: Some(proto::Relation {
+                                    common: None,
+                                    rel_type: Some(proto::relation::RelType::Range(proto::Range {
+                                        start: Some(0),
+                                        end: 3,
+                                        step: 1,
+                                        num_partitions: Some(1),
+                                    })),
+                                }),
+                                local: true,
+                                eager: true,
+                                storage_level: None,
+                            },
+                        )),
+                    })),
+                }),
+                ..Default::default()
+            }))
+            .await
+            .expect("local checkpoint ok")
+            .into_inner();
+        let mut relation_id = None;
+        while let Some(item) = cp_stream.next().await {
+            let resp = item.expect("cp resp ok");
+            if let Some(proto::execute_plan_response::ResponseType::CheckpointCommandResult(res)) =
+                resp.response_type
+            {
+                relation_id = res.relation.map(|r| r.relation_id);
+            }
+        }
+        let relation_id = relation_id.expect("checkpoint relation_id");
+
+        // Remove the cached remote relation.
+        let mut rm_stream = server
+            .execute_plan(Request::new(proto::ExecutePlanRequest {
+                session_id: session_id.clone(),
+                plan: Some(proto::Plan {
+                    op_type: Some(proto::plan::OpType::Command(proto::Command {
+                        command_type: Some(
+                            proto::command::CommandType::RemoveCachedRemoteRelationCommand(
+                                proto::RemoveCachedRemoteRelationCommand {
+                                    relation: Some(proto::CachedRemoteRelation {
+                                        relation_id: relation_id.clone(),
+                                    }),
+                                },
+                            ),
+                        ),
+                    })),
+                }),
+                ..Default::default()
+            }))
+            .await
+            .expect("RemoveCachedRemoteRelationCommand ok")
+            .into_inner();
+        let mut saw_complete = false;
+        while let Some(item) = rm_stream.next().await {
+            let resp = item.expect("rm resp ok");
+            if matches!(
+                resp.response_type,
+                Some(proto::execute_plan_response::ResponseType::ResultComplete(_))
+            ) {
+                saw_complete = true;
+            }
+        }
+        assert!(saw_complete);
+
+        // Reading the removed relation now fails instead of leaking cached state.
+        let read_removed = server
+            .execute_plan(Request::new(proto::ExecutePlanRequest {
+                session_id,
+                plan: Some(relation_plan(
+                    proto::relation::RelType::CachedRemoteRelation(proto::CachedRemoteRelation {
+                        relation_id,
+                    }),
+                )),
+                ..Default::default()
+            }))
+            .await;
+        assert!(
+            read_removed.is_err(),
+            "reading removed CachedRemoteRelation should fail"
+        );
     }
 }
 

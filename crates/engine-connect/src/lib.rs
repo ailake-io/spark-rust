@@ -1566,6 +1566,19 @@ impl ConnectSession {
         Ok(proto::CachedRemoteRelation { relation_id })
     }
 
+    /// Removes a previously cached remote relation (e.g. from `localCheckpoint`
+    /// or `checkpoint`) from this session's cache. Missing IDs are ignored, as
+    /// in Spark Connect when client GC cleans up an already-evicted handle.
+    pub fn remove_cached_remote_relation(&self, relation_id: &str) -> Result<(), ConnectError> {
+        self.cached_remote_relations
+            .write()
+            .map_err(|_| {
+                ConnectError::UnsupportedPlan("checkpoint relation lock is poisoned".into())
+            })?
+            .remove(relation_id);
+        Ok(())
+    }
+
     async fn reliable_checkpoint_relation(
         &self,
         command: &proto::CheckpointCommand,
