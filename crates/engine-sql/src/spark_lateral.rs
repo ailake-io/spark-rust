@@ -886,18 +886,42 @@ impl Shape<'_> {
     /// `query` over the domain; `Some(n)`: it gained `n` internal columns
     /// after the keys.
     fn query(&self, query: &mut Query) -> Result<Option<usize>, String> {
-        if query.fetch.is_some() {
-            return Ok(None);
-        }
-        let Some(limit_clause) = query.limit_clause.take() else {
-            // Without a LIMIT the order of a subquery's rows is unseen.
+        let fetch_limit = match query.fetch.take() {
+            Some(fetch) if !fetch.percent && !fetch.with_ties => {
+                Some(fetch.quantity.unwrap_or_else(|| {
+                    Expr::value(sqlparser::ast::Value::Number("1".to_owned(), false))
+                }))
+            }
+            Some(fetch) => {
+                query.fetch = Some(fetch);
+                return Ok(None);
+            }
+            None => None,
+        };
+        let limit_clause = query.limit_clause.take();
+        if limit_clause.is_none() && fetch_limit.is_none() {
+            // Without a LIMIT/FETCH the order of a subquery's rows is unseen.
             query.order_by = None;
             return Ok(self.body(&mut query.body)?.map(|()| 0));
-        };
-        let (limit, offset) = match limit_clause {
-            sqlparser::ast::LimitClause::LimitOffset { limit, offset, limit_by } if limit_by.is_empty() => {
-                (limit, offset.map(|offset| offset.value))
+        }
+        let (limit, offset) = match (limit_clause, fetch_limit) {
+            (
+                Some(sqlparser::ast::LimitClause::LimitOffset {
+                    limit,
+                    offset,
+                    limit_by,
+                }),
+                fetch,
+            ) if limit_by.is_empty() => {
+                let effective_limit = match (limit, fetch) {
+                    (Some(l), None) => Some(l),
+                    (None, Some(f)) => Some(f),
+                    (None, None) => None,
+                    (Some(_), Some(_)) => return Ok(None),
+                };
+                (effective_limit, offset.map(|offset| offset.value))
             }
+            (None, Some(fetch)) => (Some(fetch), None),
             _ => return Ok(None),
         };
         let order = match query.order_by.take() {
@@ -1030,6 +1054,7 @@ impl Shape<'_> {
 
     fn select(&self, select: &mut Select) -> Result<Option<()>, String> {
         if select.projection.iter().any(|item| matches!(item, SelectItem::Wildcard(_))) {
+            ensure_from_aliases(&mut select.from);
             let Some(aliases) = aliases_of(&select.from) else {
                 return Ok(None);
             };
@@ -1140,6 +1165,7 @@ impl Shape<'_> {
         // aggregate reads only rows that matched.
         let mut items = std::mem::take(&mut select.from);
         let mut inner = items.remove(0);
+        ensure_factor_alias(&mut inner.relation, 0);
         let Some(alias) = factor_alias(&inner.relation) else {
             return Ok(None);
         };
@@ -1308,6 +1334,34 @@ impl Shape<'_> {
     }
 }
 
+fn ensure_factor_alias(factor: &mut TableFactor, index: usize) {
+    if let TableFactor::Derived {
+        lateral: false,
+        alias: alias @ None,
+        ..
+    } = factor
+    {
+        *alias = Some(sqlparser::ast::TableAlias {
+            explicit: true,
+            name: Ident::new(format!("__spark_lateral_f{index}")),
+            columns: Vec::new(),
+            at: None,
+        });
+    }
+}
+
+fn ensure_from_aliases(items: &mut [TableWithJoins]) {
+    let mut index = 0usize;
+    for item in items {
+        ensure_factor_alias(&mut item.relation, index);
+        index += 1;
+        for join in &mut item.joins {
+            ensure_factor_alias(&mut join.relation, index);
+            index += 1;
+        }
+    }
+}
+
 
 #[cfg(test)]
 mod tests {
@@ -1378,5 +1432,53 @@ mod tests {
         // A bare name two left relations share is ambiguous.
         let bare = split("SELECT * FROM a, b, LATERAL (SELECT k + 1 AS z)").unwrap();
         assert!(bare.bind(&columns(&[("a", "k"), ("b", "k")]), "l3", 0).is_none());
+    }
+
+    #[test]
+    fn decorrelates_fetch_and_unaliased_derived_star() {
+        let left = columns(&[("t", "k"), ("t", "v")]);
+
+        // FETCH FIRST N ROWS ONLY decorrelates like LIMIT N.
+        let fetch = split(
+            "SELECT * FROM t, LATERAL (SELECT v FROM u WHERE u.k = t.k ORDER BY v DESC FETCH FIRST 2 ROWS ONLY) x",
+        )
+        .unwrap();
+        let right = fetch.decorrelate(&left).unwrap().unwrap();
+        assert_eq!(right.hidden, 2);
+        assert!(right.sql.contains("ROW_NUMBER() OVER (PARTITION BY u.k ORDER BY v DESC)"), "{}", right.sql);
+        assert!(right.sql.contains("__spark_lateral_rn <= 2"), "{}", right.sql);
+
+        // OFFSET + FETCH NEXT decorrelates with both bounds.
+        let fetch_off = split(
+            "SELECT * FROM t, LATERAL (SELECT v FROM u WHERE u.k = t.k ORDER BY v OFFSET 1 ROWS FETCH NEXT 3 ROWS ONLY) x",
+        )
+        .unwrap();
+        let right_off = fetch_off.decorrelate(&left).unwrap().unwrap();
+        assert!(right_off.sql.contains("__spark_lateral_rn > 1"), "{}", right_off.sql);
+        assert!(right_off.sql.contains("__spark_lateral_rn <= (1) + (3)"), "{}", right_off.sql);
+
+        // FETCH WITH TIES stays on the fallback path.
+        let ties = split(
+            "SELECT * FROM t, LATERAL (SELECT v FROM u WHERE u.k = t.k ORDER BY v FETCH FIRST 2 ROWS WITH TIES) x",
+        )
+        .unwrap();
+        assert!(ties.decorrelate(&left).unwrap().is_none());
+
+        // SELECT * over an unaliased derived relation gets a synthetic alias and decorrelates.
+        let star = split(
+            "SELECT * FROM t, LATERAL (SELECT * FROM (SELECT k, v FROM u) WHERE k = t.k) x",
+        )
+        .unwrap();
+        let right_star = star.decorrelate(&left).unwrap().unwrap();
+        assert!(right_star.sql.contains("`__spark_lateral_f0`.*"), "{}", right_star.sql);
+        assert!(right_star.sql.contains("AS __spark_lateral_f0"), "{}", right_star.sql);
+
+        // Scalar aggregate over an unaliased derived relation decorrelates cleanly.
+        let scalar_derived = split(
+            "SELECT * FROM t, LATERAL (SELECT count(*) AS c FROM (SELECT k FROM u) WHERE k > t.k) x",
+        )
+        .unwrap();
+        let right_scalar = scalar_derived.decorrelate(&left).unwrap().unwrap();
+        assert!(right_scalar.sql.contains("AS `__spark_lateral_f0`"), "{}", right_scalar.sql);
     }
 }
