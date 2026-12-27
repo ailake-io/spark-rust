@@ -105,6 +105,7 @@ mod pipelines;
 mod xml_source;
 mod json_source;
 mod csv_source;
+mod python_datasource;
 mod python_udf;
 mod reattach;
 mod rdd_accumulator_updates;
@@ -551,6 +552,9 @@ pub struct ConnectSession {
     session_variables: Arc<std::sync::Mutex<Vec<(String, datafusion::common::ScalarValue)>>>,
     /// Python UDTFs registered by name through Spark Connect.
     registered_udtf: Arc<RwLock<HashMap<String, python_udf::RegisteredUdtf>>>,
+    /// Python Data Sources registered via `spark.dataSource.register(...)`.
+    registered_data_sources:
+        Arc<RwLock<HashMap<String, python_datasource::RegisteredPythonDataSource>>>,
     /// Lowercase names of registered Python UDFs (for SQL `name => value`).
     python_udf_names: Arc<RwLock<std::collections::HashSet<String>>>,
     /// Fitted ML models by ObjectRef id (Spark Connect MLCommand cache).
@@ -1012,6 +1016,7 @@ impl ConnectSession {
             listener_bus: Arc::default(),
             session_variables: Arc::default(),
             registered_udtf: Arc::default(),
+            registered_data_sources: Arc::default(),
             python_udf_names: Arc::default(),
             ml_models: Arc::default(),
             ml_summaries: Arc::default(),
@@ -1046,6 +1051,7 @@ impl ConnectSession {
             listener_bus: Arc::default(),
             session_variables: Arc::default(),
             registered_udtf: Arc::default(),
+            registered_data_sources: Arc::default(),
             python_udf_names: Arc::default(),
             ml_models: Arc::default(),
             ml_summaries: Arc::default(),
@@ -2098,6 +2104,10 @@ impl ConnectSession {
         }
         self.sync_catalog_tables().await?;
         match command.command_type.as_ref() {
+            Some(proto::command::CommandType::RegisterDataSource(ds)) => {
+                self.register_python_data_source(ds)?;
+                Ok(())
+            }
             Some(proto::command::CommandType::RegisterFunction(function)) => {
                 if let Some(proto::common_inline_user_defined_function::Function::JavaUdf(java)) =
                     function.function.as_ref()
@@ -10578,6 +10588,11 @@ impl ConnectSession {
         if source == HADOOP_SOURCE {
             return self.write_hadoop(write).await;
         }
+        if !source.is_empty() {
+            if let Some(py_ds) = self.lookup_python_data_source(&source)? {
+                return self.write_registered_python_data_source(&py_ds, write).await;
+            }
+        }
         if matches!(write.save_type, None | Some(SaveType::Path(_))) && (source == "noop" || source == "console") {
             let input = write.input.as_ref().ok_or_else(|| {
                 ConnectError::UnsupportedPlan("WriteOperation has no input relation".into())
@@ -13905,6 +13920,16 @@ impl ConnectSession {
                             .schema
                             .as_deref()
                             .filter(|schema| !schema.trim().is_empty());
+                        if let Some(py_ds) = self.lookup_python_data_source(&format)? {
+                            return self
+                                .read_registered_python_data_source(
+                                    &py_ds,
+                                    &source.paths,
+                                    &source.options,
+                                    schema,
+                                )
+                                .await;
+                        }
                         if read.is_streaming && (format == "rate" || format == "rate-micro-batch") {
                             let schema = streaming::rate_schema();
                             return self
@@ -14033,6 +14058,9 @@ impl ConnectSession {
                 }
                 Some(proto::relation::RelType::Parse(parse)) => {
                     self.plan_parse_relation(parse).await
+                }
+                Some(proto::relation::RelType::CommonInlineUserDefinedDataSource(ds)) => {
+                    self.read_inline_python_data_source(ds).await
                 }
                 Some(proto::relation::RelType::Describe(describe)) => {
                     let input = describe.input.as_ref().ok_or_else(|| {

@@ -1853,6 +1853,23 @@ impl SparkConnectServer {
                     Ok(complete),
                 ])));
             }
+            if let Some(proto::command::CommandType::RegisterDataSource(ds)) =
+                command.command_type.as_ref()
+            {
+                session
+                    .connect
+                    .register_python_data_source(ds)
+                    .map_err(connect_status)?;
+                let operation_id = request
+                    .operation_id
+                    .unwrap_or_else(|| Uuid::new_v4().to_string());
+                let complete = result_complete_response(
+                    &request.session_id,
+                    &session.server_side_session_id,
+                    &operation_id,
+                );
+                return Ok(Response::new(tokio_stream::iter(vec![Ok(complete)])));
+            }
             if let Some(proto::command::CommandType::PipelineCommand(pipeline_command)) =
                 command.command_type.as_ref()
             {
@@ -6472,6 +6489,288 @@ mod tests {
             let _ = query_rows(format!("DROP TABLE IF EXISTS {tbl}")).await;
         }
         let _ = std::fs::remove_dir_all(&storage_dir);
+    }
+
+    #[tokio::test]
+    async fn python_data_source_register_read_write_and_inline() {
+        use datafusion::arrow::array::AsArray;
+        use proto::spark_connect_service_server::SparkConnectService;
+        use tokio_stream::StreamExt as _;
+        use uuid::Uuid;
+
+        let py_exe = std::env::var("SPARK_RUST_PYTHON_EXECUTABLE").unwrap_or_else(|_| {
+            let venv = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../.venv/connect-worker-3.14/bin/python");
+            if venv.exists() {
+                venv.to_string_lossy().into_owned()
+            } else {
+                "python3".to_owned()
+            }
+        });
+        let probe = std::process::Command::new(&py_exe)
+            .args([
+                "-c",
+                "import sys, cloudpickle, pyarrow; print(f'{sys.version_info.major}.{sys.version_info.minor}')",
+            ])
+            .output();
+        let Ok(probe) = probe else {
+            return;
+        };
+        if !probe.status.success() {
+            return;
+        }
+        let py_ver = String::from_utf8_lossy(&probe.stdout).trim().to_owned();
+
+        // Cloudpickle a custom Python DataSource class with reader + writer.
+        let pickle_out = std::process::Command::new(&py_exe)
+            .args([
+                "-c",
+                r#"
+import cloudpickle, json
+
+class Part:
+    def __init__(self, idx):
+        self.value = idx
+
+class CustomReader:
+    def __init__(self, schema, options):
+        self.schema = schema
+        self.options = options
+    def partitions(self):
+        n = int(self.options.get("num_parts", "2"))
+        return [Part(i) for i in range(n)]
+    def read(self, partition):
+        tag = self.options.get("tag", "def")
+        yield (partition.value, f"p{partition.value}_{tag}")
+
+class CustomWriter:
+    def __init__(self, options, overwrite):
+        self.options = options
+        self.overwrite = overwrite
+    def write(self, iterator):
+        return [dict(r.asDict()) for r in iterator]
+    def commit(self, messages):
+        path = self.options["path"]
+        mode = "w" if self.overwrite else "a"
+        with open(path, mode) as f:
+            for msg in messages:
+                for row in msg:
+                    f.write(json.dumps(row, sort_keys=True) + "\n")
+
+class CustomDataSource:
+    def __init__(self, options):
+        self.options = options
+    @classmethod
+    def name(cls):
+        return "custom_py_ds"
+    def schema(self):
+        return "id INT, label STRING"
+    def reader(self, schema):
+        return CustomReader(schema, self.options)
+    def writer(self, schema, overwrite):
+        return CustomWriter(self.options, overwrite)
+
+import sys
+sys.stdout.buffer.write(cloudpickle.dumps(CustomDataSource))
+"#,
+            ])
+            .output()
+            .expect("pickle datasource");
+        assert!(
+            pickle_out.status.success(),
+            "pickle script failed: {}",
+            String::from_utf8_lossy(&pickle_out.stderr)
+        );
+        let command_bytes = pickle_out.stdout;
+
+        let server = SparkConnectServer::new();
+        let session_id = Uuid::new_v4().to_string();
+
+        // 1. RegisterDataSource
+        let reg_stream = server
+            .execute_plan(Request::new(proto::ExecutePlanRequest {
+                session_id: session_id.clone(),
+                plan: Some(proto::Plan {
+                    op_type: Some(proto::plan::OpType::Command(proto::Command {
+                        command_type: Some(proto::command::CommandType::RegisterDataSource(
+                            proto::CommonInlineUserDefinedDataSource {
+                                name: "custom_py_ds".into(),
+                                data_source: Some(
+                                    proto::common_inline_user_defined_data_source::DataSource::PythonDataSource(
+                                        proto::PythonDataSource {
+                                            command: command_bytes.clone(),
+                                            python_ver: py_ver.clone(),
+                                        },
+                                    ),
+                                ),
+                            },
+                        )),
+                    })),
+                }),
+                ..Default::default()
+            }))
+            .await
+            .expect("register python datasource");
+        let mut reg_stream = reg_stream.into_inner();
+        while let Some(item) = reg_stream.next().await {
+            item.expect("register frame ok");
+        }
+
+        // 2. Read via format("custom_py_ds") with options
+        let mut read_stream = server
+            .execute_plan(Request::new(proto::ExecutePlanRequest {
+                session_id: session_id.clone(),
+                plan: Some(proto::Plan {
+                    op_type: Some(proto::plan::OpType::Root(proto::Relation {
+                        common: None,
+                        rel_type: Some(proto::relation::RelType::Read(proto::Read {
+                            read_type: Some(proto::read::ReadType::DataSource(
+                                proto::read::DataSource {
+                                    format: Some("custom_py_ds".into()),
+                                    options: HashMap::from([
+                                        ("num_parts".into(), "3".into()),
+                                        ("TAG".into(), "ok".into()),
+                                    ]),
+                                    ..Default::default()
+                                },
+                            )),
+                            is_streaming: false,
+                        })),
+                    })),
+                }),
+                ..Default::default()
+            }))
+            .await
+            .expect("read python datasource")
+            .into_inner();
+        let mut pairs = Vec::new();
+        while let Some(item) = read_stream.next().await {
+            let resp = item.expect("read frame ok");
+            if let Some(proto::execute_plan_response::ResponseType::ArrowBatch(ab)) =
+                resp.response_type
+            {
+                let reader = datafusion::arrow::ipc::reader::StreamReader::try_new(
+                    std::io::Cursor::new(&ab.data),
+                    None,
+                )
+                .expect("arrow ipc");
+                for batch in reader {
+                    let batch = batch.expect("batch");
+                    let ids = batch
+                        .column(0)
+                        .as_primitive::<datafusion::arrow::datatypes::Int32Type>();
+                    let labels = batch.column(1).as_string::<i32>();
+                    for i in 0..batch.num_rows() {
+                        pairs.push((ids.value(i), labels.value(i).to_owned()));
+                    }
+                }
+            }
+        }
+        pairs.sort();
+        assert_eq!(
+            pairs,
+            vec![
+                (0, "p0_ok".into()),
+                (1, "p1_ok".into()),
+                (2, "p2_ok".into()),
+            ]
+        );
+
+        // 3. Write via WriteOperation(source="custom_py_ds")
+        let out_file = std::env::temp_dir().join(format!("spark_rust_pyds_{}.jsonl", Uuid::new_v4()));
+        let mut write_stream = server
+            .execute_plan(Request::new(proto::ExecutePlanRequest {
+                session_id: session_id.clone(),
+                plan: Some(proto::Plan {
+                    op_type: Some(proto::plan::OpType::Command(proto::Command {
+                        command_type: Some(proto::command::CommandType::WriteOperation(
+                            proto::WriteOperation {
+                                input: Some(proto::Relation {
+                                    common: None,
+                                    rel_type: Some(proto::relation::RelType::Sql(proto::Sql {
+                                        query: "SELECT 10 AS id, 'ten' AS label UNION ALL SELECT 20 AS id, 'twenty' AS label".into(),
+                                        ..Default::default()
+                                    })),
+                                }),
+                                source: Some("custom_py_ds".into()),
+                                mode: proto::write_operation::SaveMode::Overwrite as i32,
+                                save_type: Some(proto::write_operation::SaveType::Path(
+                                    out_file.to_string_lossy().into_owned(),
+                                )),
+                                ..Default::default()
+                            },
+                        )),
+                    })),
+                }),
+                ..Default::default()
+            }))
+            .await
+            .expect("write python datasource")
+            .into_inner();
+        while let Some(item) = write_stream.next().await {
+            item.expect("write frame ok");
+        }
+        let mut written: Vec<String> = std::fs::read_to_string(&out_file)
+            .expect("read written file")
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        written.sort();
+        assert_eq!(
+            written,
+            vec![
+                r#"{"id": 10, "label": "ten"}"#.to_owned(),
+                r#"{"id": 20, "label": "twenty"}"#.to_owned(),
+            ]
+        );
+        let _ = std::fs::remove_file(&out_file);
+
+        // 4. Inline CommonInlineUserDefinedDataSource relation
+        let mut inline_stream = server
+            .execute_plan(Request::new(proto::ExecutePlanRequest {
+                session_id: session_id.clone(),
+                plan: Some(proto::Plan {
+                    op_type: Some(proto::plan::OpType::Root(proto::Relation {
+                        common: None,
+                        rel_type: Some(
+                            proto::relation::RelType::CommonInlineUserDefinedDataSource(
+                                proto::CommonInlineUserDefinedDataSource {
+                                    name: "inline_py_ds".into(),
+                                    data_source: Some(
+                                        proto::common_inline_user_defined_data_source::DataSource::PythonDataSource(
+                                            proto::PythonDataSource {
+                                                command: command_bytes,
+                                                python_ver: py_ver,
+                                            },
+                                        ),
+                                    ),
+                                },
+                            ),
+                        ),
+                    })),
+                }),
+                ..Default::default()
+            }))
+            .await
+            .expect("inline python datasource")
+            .into_inner();
+        let mut inline_rows = 0usize;
+        while let Some(item) = inline_stream.next().await {
+            let resp = item.expect("inline frame ok");
+            if let Some(proto::execute_plan_response::ResponseType::ArrowBatch(ab)) =
+                resp.response_type
+            {
+                let reader = datafusion::arrow::ipc::reader::StreamReader::try_new(
+                    std::io::Cursor::new(&ab.data),
+                    None,
+                )
+                .expect("arrow ipc");
+                for batch in reader {
+                    inline_rows += batch.expect("batch").num_rows();
+                }
+            }
+        }
+        assert_eq!(inline_rows, 2);
     }
 }
 
