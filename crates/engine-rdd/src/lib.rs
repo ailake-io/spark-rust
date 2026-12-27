@@ -3425,26 +3425,37 @@ where
         Arc::get_mut(&mut metadata)
             .expect("new RDD metadata has no aliases")
             .partitioner = Some(Arc::new(TypedRddPartitioner(Arc::clone(&partitioner))));
+        let shuffled = Mutex::new(None::<Vec<Vec<T>>>);
         Ok(Self {
             partition_count,
             cache_clear: None,
             metadata,
             compute: Arc::new(move |requested| {
-                let mut right_values = HashSet::new();
-                for partition in 0..right.partition_count {
-                    right_values.extend(right.compute_partition(partition)?);
-                }
-                let mut output = Vec::new();
-                for partition in 0..left.partition_count {
-                    for value in left.compute_partition(partition)? {
-                        if !right_values.contains(&value)
-                            && partitioner.get_partition(&value) == requested
-                        {
-                            output.push(value);
+                let mut shuffled = shuffled.lock().map_err(|_| RddError::CachePoisoned)?;
+                if shuffled.is_none() {
+                    let mut right_values = HashSet::new();
+                    for partition in 0..right.partition_count {
+                        right_values.extend(right.compute_partition(partition)?);
+                    }
+                    let mut buckets = vec![Vec::new(); partition_count];
+                    for partition in 0..left.partition_count {
+                        for value in left.compute_partition(partition)? {
+                            if !right_values.contains(&value) {
+                                let target = partitioner.get_partition(&value);
+                                buckets
+                                    .get_mut(target)
+                                    .ok_or(RddError::PartitionOutOfBounds(target))?
+                                    .push(value);
+                            }
                         }
                     }
+                    *shuffled = Some(buckets);
                 }
-                Ok(output)
+                shuffled
+                    .as_ref()
+                    .and_then(|buckets| buckets.get(requested))
+                    .cloned()
+                    .ok_or(RddError::PartitionOutOfBounds(requested))
             }),
         })
     }

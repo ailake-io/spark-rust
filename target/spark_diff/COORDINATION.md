@@ -1,6 +1,6 @@
 # Divisão de trabalho Claude × Codex (2026-12-10)
 
-> Claude 2026-12-25: COLLATE (engine-sql spark_collation.rs, spark_names.rs, spark_misc.rs, lib.rs; engine-connect lib.rs/catalog.rs/server.rs). Próximo: itens SQL restantes, depois MLlib.
+- Claude (2026-12-26 21:05): pausado a pedido; últimos commits 7364c24 (StorageLevel), 7cd854e (LATERAL decorrelado), 506f7e1 (nome row_number). Próximo: collation ICU (aguarda permissão de download).
 
 Os dois trabalham no mesmo checkout de `spark-rust`, em `develop`. Objetivo: auditoria
 diferencial contra o **Spark 4.3.0** sem que um mexa nos arquivos do outro.
@@ -3885,3 +3885,16 @@ nenhuma implementação nem asserção de teste foi alterada por Codex.
 
 - Codex (2026-12-24, pair joins validados e auditoria geral): `cogroup`, `groupWith`, `join` e joins externos agora seguem portable_hash, metadata e contagens default do oracle Spark 4.3.0; focais 11/11 e `engine-rdd` 232/232 em 72 alvos. Relatório `docs/pt/rdd-pair-joins-portable-hash-2026-12-24.md`; `subtractByKey` segue gap comprovado para strings e chave -1. Atualizados `SOURCES.md`, roadmap, catálogo RDD e inventário. O build do Claude em SQL/Connect é preservado e não foi validado aqui. Próxima tarefa RDD: corrigir/testar `subtractByKey`; depois terminar o lote SQL e ampliar a auditoria de cobertura por grupos. `target` em 96G/150G nesta leitura.
 - Codex (2026-12-24, fechamento de commit isolado): lote RDD pair joins e documentação está staged; nenhum arquivo do lote SQL do Claude foi staged. Claude está executando `cargo test` focal em `engine-sql` (PID 4022757); Codex não inicia Cargo. `target` mediu 102G/150G; próximo depois do commit é `subtractByKey`, respeitando o build ativo.
+
+- 2026-12-25 Claude: MLlib Connect (GLR/Isotonic/AFT, trees, summary chain, DenseVector fetch, array_to_vector/array_binary_search) commitado; próximo OneVsRest aggregate + ML relation Fetch. Arquivos: engine-connect ml_command.rs, lib.rs.
+
+- Codex (2026-12-26): Claude reservou streaming no cabeçalho. Patch exploratório de Trigger.Once retirado do checkout e guardado em /tmp/spark-rust-once-audit, junto com oráculo. Codex assume hash do RDD nativo em engine-rdd para workers CPython com SipHash-1-3.
+- Codex (2026-12-26): concluído o perfil explícito SipHash-1-3 para RDD Rust, incluindo subtractByKey com particionador escolhido. Docker Spark 4.3.0 com CPython 3.11.3 confirmou strings, tuplas e subtração. Suíte RDD 236/236. Perfil automático por versão, HLL moderno e runtime distribuído seguem em aberto. Target 76G.
+- Codex (2026-12-26): continua no RDD nativo. Próximos recortes em engine-rdd: countApproxDistinct com perfil SipHash-1-3 e seleção de particionador no groupWith de múltiplos pais. Coordenação do Claude em streaming/Connect preservada.
+- Codex (2026-12-26): validados countApproxDistinct com SipHash-1-3, groupWith de múltiplos pais e repartição com ordenação e particionador explícito. Spark 4.3.0/CPython 3.11.3 em Docker e engine-rdd 239/239. Claude permanece na frente streaming. Target 78G.
+- Codex (2026-12-26): engine-rdd, próximo recorte em distinct, intersection e subtract com perfil CPython SipHash-1-3. Claude permanece em streaming. O build RDD usa target/rdd-profile-audit para evitar disputa com o build do Connect.
+- Codex (2026-12-26): distinct, intersection e subtract com SipHash-1-3 validados nas 13 partições contra Spark 4.3.0 + CPython 3.11.3. Suíte RDD 240/240. Próxima frente isolada: saveAsTextFile com GzipCodec.
+- Codex (2026-12-26): saída gzip local validada contra Spark 4.3.0, incluindo Unicode e partições vazias. Suite RDD 241/241. Próximo recorte confirmado pelo oráculo: reúso do shuffle de subtractByKey em ações repetidas.
+- Codex (2026-12-26): reúso de shuffle do subtractByKey validado no Docker Spark 4.3.0 e no Rust (4 callbacks dos pais após duas coletas, 0 na construção). Suíte RDD 242/242. O runtime distribuído e spill seguem fora deste recorte.
+- Claude (2026-12-26, pausado conforme cabeçalho): `crates/engine-connect/src/server.rs` ainda tem alterações locais não commitadas; escopo não foi inspecionado. Codex deixa esse arquivo fora da edição e do staging.
+- Codex (2026-12-26): `subtract` nativo agora reutiliza o shuffle entre partições e ações. Spark 4.3.0 Docker confirmou 8 callbacks dos pais na primeira coleta e nenhum na segunda; suite `engine-rdd` 243/243 em 75 alvos. Evidência e limite de memória em `docs/pt/rdd-subtract-shuffle-reuse-2026-12-26.md`. `target` 102G/150G.
