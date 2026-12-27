@@ -5602,6 +5602,155 @@ mod tests {
             "reading removed CachedRemoteRelation should fail"
         );
     }
+
+    #[tokio::test]
+    async fn catalog_refresh_by_path_create_external_table_and_drop_view() {
+        use proto::catalog::CatType;
+        use proto::spark_connect_service_server::SparkConnectService;
+        use tokio_stream::StreamExt;
+
+        let server = SparkConnectServer::new();
+        let session_id = "catalog-parity-test".to_owned();
+        let temp_dir = std::env::temp_dir()
+            .join(format!("spark-rust-cat-parity-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let csv_path = temp_dir.join("items.csv");
+        std::fs::write(&csv_path, "x,y\n1,hi\n2,ok\n").unwrap();
+
+        let run_rel = |rel_type: proto::relation::RelType| {
+            let server = server.clone();
+            let session_id = session_id.clone();
+            async move {
+                let mut stream = server
+                    .execute_plan(Request::new(proto::ExecutePlanRequest {
+                        session_id,
+                        plan: Some(relation_plan(rel_type)),
+                        ..Default::default()
+                    }))
+                    .await?
+                    .into_inner();
+                let mut rows = 0usize;
+                while let Some(item) = stream.next().await {
+                    let resp = item?;
+                    if let Some(proto::execute_plan_response::ResponseType::ArrowBatch(batch)) =
+                        resp.response_type
+                    {
+                        rows += batch.row_count as usize;
+                    }
+                }
+                Ok::<usize, tonic::Status>(rows)
+            }
+        };
+
+        // 1. RefreshByPath succeeds for existing and non-existing paths.
+        assert_eq!(
+            run_rel(proto::relation::RelType::Catalog(proto::Catalog {
+                cat_type: Some(CatType::RefreshByPath(proto::RefreshByPath {
+                    path: csv_path.to_string_lossy().into_owned(),
+                })),
+            }))
+            .await
+            .expect("refreshByPath existing"),
+            0
+        );
+        assert_eq!(
+            run_rel(proto::relation::RelType::Catalog(proto::Catalog {
+                cat_type: Some(CatType::RefreshByPath(proto::RefreshByPath {
+                    path: "/tmp/nonexistent-path-spark-rust-test".into(),
+                })),
+            }))
+            .await
+            .expect("refreshByPath missing"),
+            0
+        );
+
+        // 2. CreateExternalTable creates and returns the table rows.
+        let ext_rows = run_rel(proto::relation::RelType::Catalog(proto::Catalog {
+            cat_type: Some(CatType::CreateExternalTable(proto::CreateExternalTable {
+                table_name: "ext_cat_parity".into(),
+                path: Some(csv_path.to_string_lossy().into_owned()),
+                source: Some("csv".into()),
+                schema: None,
+                options: vec![
+                    proto::CatalogOption {
+                        key: "header".into(),
+                        value: "true".into(),
+                    },
+                    proto::CatalogOption {
+                        key: "inferSchema".into(),
+                        value: "true".into(),
+                    },
+                ],
+            })),
+        }))
+        .await
+        .expect("createExternalTable ok");
+        assert_eq!(ext_rows, 2);
+
+        // 3. DropView drops persistent views, temp views, handles if_exists, and rejects tables.
+        run_rel(proto::relation::RelType::Sql(proto::Sql {
+            query: "CREATE VIEW v_cat_parity AS SELECT 1 AS a".into(),
+            ..Default::default()
+        }))
+        .await
+        .expect("create view");
+        run_rel(proto::relation::RelType::Catalog(proto::Catalog {
+            cat_type: Some(CatType::DropView(proto::DropView {
+                view_name: "v_cat_parity".into(),
+                if_exists: false,
+            })),
+        }))
+        .await
+        .expect("dropView persistent");
+
+        // Missing view with if_exists=true succeeds, if_exists=false fails with TABLE_OR_VIEW_NOT_FOUND.
+        run_rel(proto::relation::RelType::Catalog(proto::Catalog {
+            cat_type: Some(CatType::DropView(proto::DropView {
+                view_name: "v_cat_parity".into(),
+                if_exists: true,
+            })),
+        }))
+        .await
+        .expect("dropView if_exists=true");
+        let missing_err = run_rel(proto::relation::RelType::Catalog(proto::Catalog {
+            cat_type: Some(CatType::DropView(proto::DropView {
+                view_name: "v_cat_parity".into(),
+                if_exists: false,
+            })),
+        }))
+        .await
+        .err()
+        .expect("dropView missing should fail");
+        assert!(
+            missing_err.message().contains("TABLE_OR_VIEW_NOT_FOUND"),
+            "unexpected error: {}",
+            missing_err.message()
+        );
+
+        // DropView on a table fails with WRONG_COMMAND_FOR_OBJECT_TYPE.
+        let table_err = run_rel(proto::relation::RelType::Catalog(proto::Catalog {
+            cat_type: Some(CatType::DropView(proto::DropView {
+                view_name: "ext_cat_parity".into(),
+                if_exists: false,
+            })),
+        }))
+        .await
+        .err()
+        .expect("dropView on table should fail");
+        assert!(
+            table_err.message().contains("WRONG_COMMAND_FOR_OBJECT_TYPE"),
+            "unexpected error: {}",
+            table_err.message()
+        );
+
+        // Cleanup
+        let _ = run_rel(proto::relation::RelType::Sql(proto::Sql {
+            query: "DROP TABLE IF EXISTS ext_cat_parity".into(),
+            ..Default::default()
+        }))
+        .await;
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
 }
 
 /// SQL text of a plan whose root is a SQL relation or SQL command.

@@ -6236,6 +6236,122 @@ impl ConnectSession {
                 self.sync_catalog_tables().await?;
                 empty()
             }
+            CatType::RefreshByPath(_request) => {
+                self.update_catalog(|catalog| {
+                    catalog.touch();
+                    Ok(())
+                })?;
+                self.sync_catalog_tables().await?;
+                if let Ok(mut cache) = self.cached_relations.write() {
+                    cache.clear();
+                }
+                empty()
+            }
+            CatType::DropView(request) => {
+                let parts = parse_name_parts(&request.view_name)?;
+                if parts.len() == 1 {
+                    let key = parts[0].to_lowercase();
+                    let removed = self
+                        .temp_views
+                        .lock()
+                        .map_err(|_| {
+                            ConnectError::UnsupportedPlan("temp view lock is poisoned".into())
+                        })?
+                        .remove(&key);
+                    if removed {
+                        self.sql
+                            .sql(&format!("DROP VIEW IF EXISTS {}", quote_sql_identifier(&key)))
+                            .await?
+                            .collect()
+                            .await?;
+                        self.catalog_registered
+                            .lock()
+                            .map_err(|_| {
+                                ConnectError::UnsupportedPlan("catalog lock is poisoned".into())
+                            })?
+                            .0 = u64::MAX;
+                        self.sync_catalog_tables().await?;
+                        return self
+                            .plan_relation(&proto::Relation {
+                                common: None,
+                                rel_type: Some(proto::relation::RelType::LocalRelation(
+                                    proto::LocalRelation {
+                                        data: Some(encode_batches(&empty().schema(), &[empty()])?),
+                                        schema: None,
+                                    },
+                                )),
+                            })
+                            .await;
+                    }
+                }
+                if parts.len() == 2 && parts[0].eq_ignore_ascii_case("global_temp") {
+                    let key = parts[1].to_lowercase();
+                    let existed = {
+                        let mut registry = global_temp_view_registry().write().map_err(|_| {
+                            ConnectError::UnsupportedPlan(
+                                "global temporary view registry lock is poisoned".into(),
+                            )
+                        })?;
+                        let before = registry.plans.len();
+                        let mut freed = 0;
+                        registry.plans.retain(|(name, _, bytes)| {
+                            let keep = name.to_lowercase() != key;
+                            if !keep {
+                                freed += *bytes;
+                            }
+                            keep
+                        });
+                        registry.encoded_bytes = registry.encoded_bytes.saturating_sub(freed);
+                        registry.plans.len() != before
+                    };
+                    if existed {
+                        self.sql
+                            .sql(&format!(
+                                "DROP VIEW IF EXISTS global_temp.{}",
+                                quote_sql_identifier(&key)
+                            ))
+                            .await?
+                            .collect()
+                            .await?;
+                        return self
+                            .plan_relation(&proto::Relation {
+                                common: None,
+                                rel_type: Some(proto::relation::RelType::LocalRelation(
+                                    proto::LocalRelation {
+                                        data: Some(encode_batches(&empty().schema(), &[empty()])?),
+                                        schema: None,
+                                    },
+                                )),
+                            })
+                            .await;
+                    }
+                    if !request.if_exists {
+                        return Err(Self::catalog_object_not_found(&parts[1], Some("global_temp")));
+                    }
+                } else {
+                    let (database, bare) = catalog::parse_table_identifier(
+                        &request.view_name,
+                        &self.current_database()?,
+                    )?;
+                    match self.catalog_table(&database, &bare)? {
+                        Some(table) if table.provider == CATALOG_VIEW_PROVIDER => {
+                            self.update_catalog(|catalog| catalog.remove(&database, &bare))?;
+                            self.sync_catalog_tables().await?;
+                        }
+                        Some(table) => {
+                            return Err(ConnectError::UnsupportedPlan(format!(
+                                "[WRONG_COMMAND_FOR_OBJECT_TYPE] The operation DROP VIEW requires a VIEW. The following object mismatch is found: {}. Please use DROP TABLE instead. SQLSTATE: 42809",
+                                table.quoted_name()
+                            )));
+                        }
+                        None if request.if_exists => {}
+                        None => {
+                            return Err(Self::catalog_object_not_found(&bare, Some(&database)));
+                        }
+                    }
+                }
+                empty()
+            }
             CatType::TruncateTable(request) => {
                 let Some(CatalogObject::Table(table)) = self
                     .resolve_catalog_object(&request.table_name, None)
@@ -6484,6 +6600,64 @@ impl ConnectSession {
                     rows.extend(lookup_function(&name, Some(&database))?);
                 }
                 functions_batch(rows)?
+            }
+            // `spark.catalog.createExternalTable`: deprecated alias of `createTable`.
+            CatType::CreateExternalTable(request) => {
+                let fields = match request.schema.as_ref().map(connect_data_type).transpose()? {
+                    Some(ArrowDataType::Struct(fields)) => fields,
+                    Some(_) => {
+                        return Err(ConnectError::UnsupportedPlan(
+                            "Catalog.createExternalTable expects a struct schema".into(),
+                        ));
+                    }
+                    None => Default::default(),
+                };
+                let columns = fields
+                    .iter()
+                    .map(|field| Ok((field.name().clone(), arrow_type_to_spark_ddl(field.data_type())?)))
+                    .collect::<Result<Vec<_>, ConnectError>>()?;
+                let mut ordered = request
+                    .options
+                    .iter()
+                    .map(|option| (option.key.clone(), option.value.clone()))
+                    .collect::<Vec<_>>();
+                if let Some(path) = &request.path {
+                    ordered.push(("path".to_owned(), path.clone()));
+                }
+                let mut option_order: Vec<String> = Vec::new();
+                for (key, _) in &ordered {
+                    if !option_order.contains(key) {
+                        option_order.push(key.clone());
+                    }
+                }
+                let source = request
+                    .source
+                    .clone()
+                    .or_else(|| self.sql.get_spark_config("spark.sql.sources.default"))
+                    .unwrap_or_else(|| "parquet".to_owned())
+                    .to_ascii_lowercase();
+                self.execute_create_table(ManagedCreateTable {
+                    name: request.table_name.clone(),
+                    column_comments: fields
+                        .iter()
+                        .filter_map(|field| Some((field.name().clone(), field_comment(field)?)))
+                        .collect(),
+                    columns,
+                    format: source,
+                    query: None,
+                    partition_by: Vec::new(),
+                    options: ordered.into_iter().collect(),
+                    option_order,
+                    replace: false,
+                    if_not_exists: false,
+                    properties: Default::default(),
+                    bucket_by: None,
+                    sort_by: Vec::new(),
+                })
+                .await?;
+                self.sync_catalog_tables().await?;
+                let relation = self.table_read_relation(&request.table_name).await?;
+                return self.plan_relation(&relation).await;
             }
             // `spark.catalog.createTable`: `CREATE TABLE name (schema) USING
             // source [OPTIONS (...)] [LOCATION path] [COMMENT description]`.
