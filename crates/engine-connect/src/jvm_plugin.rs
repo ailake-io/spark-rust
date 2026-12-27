@@ -1021,6 +1021,44 @@ impl engine_cluster::UdfCodec for JvmUdfCodec {
     }
 }
 
+/// Invokes a Java/Scala `ExternalCommandRunner` through the out-of-process JVM
+/// bridge (`plugins/jvm-bridge`, operation `external_command:`), returning the
+/// Arrow IPC stream of output string lines (column `value`).
+pub(crate) async fn execute_external_command(
+    runner: &str,
+    command: &str,
+    options: &std::collections::HashMap<String, String>,
+) -> std::result::Result<Vec<u8>, crate::ConnectError> {
+    if runner.trim().is_empty() {
+        return Err(crate::ConnectError::UnsupportedPlan(format!(
+            "{}org.apache.spark.sql.connect.common.InvalidPlanInput] runner cannot be empty",
+            crate::JVM_EXCEPTION_PREFIX
+        )));
+    }
+    if command.trim().is_empty() {
+        return Err(crate::ConnectError::UnsupportedPlan(format!(
+            "{}org.apache.spark.sql.connect.common.InvalidPlanInput] command cannot be empty",
+            crate::JVM_EXCEPTION_PREFIX
+        )));
+    }
+    let endpoint = bridge_endpoint();
+    check_bridge(&endpoint).await.map_err(|e| {
+        crate::ConnectError::UnsupportedPlan(format!(
+            "ExecuteExternalCommand requires the JVM bridge at {endpoint}: {e}"
+        ))
+    })?;
+    let payload = serde_json::json!({
+        "runner": runner,
+        "command": command,
+        "options": options,
+    });
+    let aux = serde_json::to_vec(&payload)
+        .map_err(|e| crate::ConnectError::UnsupportedPlan(e.to_string()))?;
+    invoke_bridge_aux(&endpoint, "external_command:", Vec::new(), aux)
+        .await
+        .map_err(|e| crate::ConnectError::UnsupportedPlan(e.to_string()))
+}
+
 /// Let cluster plans carry Java/Scala UDFs (call once per process).
 pub fn register_cluster_codec() {
     static ONCE: std::sync::Once = std::sync::Once::new();

@@ -1853,6 +1853,54 @@ impl SparkConnectServer {
                     Ok(complete),
                 ])));
             }
+            if let Some(proto::command::CommandType::ExecuteExternalCommand(ext)) =
+                command.command_type.as_ref()
+            {
+                let data = crate::jvm_plugin::execute_external_command(
+                    &ext.runner,
+                    &ext.command,
+                    &ext.options,
+                )
+                .await
+                .map_err(connect_status)?;
+                let operation_id = request
+                    .operation_id
+                    .clone()
+                    .unwrap_or_else(|| Uuid::new_v4().to_string());
+                let response = proto::ExecutePlanResponse {
+                    session_id: request.session_id.clone(),
+                    server_side_session_id: session.server_side_session_id.clone(),
+                    operation_id: operation_id.clone(),
+                    response_id: Uuid::new_v4().to_string(),
+                    metrics: None,
+                    observed_metrics: Vec::new(),
+                    schema: None,
+                    response_type: Some(
+                        proto::execute_plan_response::ResponseType::SqlCommandResult(
+                            proto::execute_plan_response::SqlCommandResult {
+                                relation: Some(proto::Relation {
+                                    common: None,
+                                    rel_type: Some(proto::relation::RelType::LocalRelation(
+                                        proto::LocalRelation {
+                                            data: Some(data),
+                                            schema: None,
+                                        },
+                                    )),
+                                }),
+                            },
+                        ),
+                    ),
+                };
+                let complete = result_complete_response(
+                    &request.session_id,
+                    &session.server_side_session_id,
+                    &operation_id,
+                );
+                return Ok(Response::new(tokio_stream::iter(vec![
+                    Ok(response),
+                    Ok(complete),
+                ])));
+            }
             if let Some(proto::command::CommandType::RegisterDataSource(ds)) =
                 command.command_type.as_ref()
             {
@@ -6771,6 +6819,59 @@ sys.stdout.buffer.write(cloudpickle.dumps(CustomDataSource))
             }
         }
         assert_eq!(inline_rows, 2);
+    }
+
+    #[tokio::test]
+    async fn execute_external_command_validates_inputs_and_routes_to_jvm_bridge() {
+        use proto::spark_connect_service_server::SparkConnectService;
+        use uuid::Uuid;
+
+        let server = SparkConnectServer::new();
+        let session_id = Uuid::new_v4().to_string();
+
+        // Empty runner must fail like Spark 4.3.0
+        let empty_runner = server
+            .execute_plan(Request::new(proto::ExecutePlanRequest {
+                session_id: session_id.clone(),
+                plan: Some(proto::Plan {
+                    op_type: Some(proto::plan::OpType::Command(proto::Command {
+                        command_type: Some(proto::command::CommandType::ExecuteExternalCommand(
+                            proto::ExecuteExternalCommand {
+                                runner: String::new(),
+                                command: "echo hi".into(),
+                                options: HashMap::new(),
+                            },
+                        )),
+                    })),
+                }),
+                ..Default::default()
+            }))
+            .await
+            .err()
+            .expect("empty runner should fail");
+        assert!(empty_runner.message().contains("runner cannot be empty"));
+
+        // Empty command must fail like Spark 4.3.0
+        let empty_cmd = server
+            .execute_plan(Request::new(proto::ExecutePlanRequest {
+                session_id,
+                plan: Some(proto::Plan {
+                    op_type: Some(proto::plan::OpType::Command(proto::Command {
+                        command_type: Some(proto::command::CommandType::ExecuteExternalCommand(
+                            proto::ExecuteExternalCommand {
+                                runner: "com.example.MyRunner".into(),
+                                command: String::new(),
+                                options: HashMap::new(),
+                            },
+                        )),
+                    })),
+                }),
+                ..Default::default()
+            }))
+            .await
+            .err()
+            .expect("empty command should fail");
+        assert!(empty_cmd.message().contains("command cannot be empty"));
     }
 }
 
