@@ -90,6 +90,7 @@ pub struct LinearSVC {
     max_iter: usize,
     reg_param: f64,
     threshold: f64,
+    fit_intercept: bool,
 }
 
 impl Default for LinearSVC {
@@ -98,6 +99,7 @@ impl Default for LinearSVC {
             max_iter: 100,
             reg_param: 0.0,
             threshold: 0.0,
+            fit_intercept: true,
         }
     }
 }
@@ -128,6 +130,11 @@ impl LinearSVC {
         self
     }
 
+    pub fn with_fit_intercept(mut self, value: bool) -> Self {
+        self.fit_intercept = value;
+        self
+    }
+
     pub fn max_iter(&self) -> usize {
         self.max_iter
     }
@@ -136,6 +143,9 @@ impl LinearSVC {
     }
     pub fn threshold(&self) -> f64 {
         self.threshold
+    }
+    pub fn fit_intercept(&self) -> bool {
+        self.fit_intercept
     }
 
     /// Fit a binary SVM: labels must be 0.0/1.0 (mapped to -1/+1).
@@ -210,7 +220,9 @@ impl LinearSVC {
             for (index, weight) in coefficients.iter_mut().enumerate() {
                 *weight -= step * (grad_w[index] + self.reg_param * *weight);
             }
-            intercept -= step * grad_b;
+            if self.fit_intercept {
+                intercept -= step * grad_b;
+            }
         }
         Ok(LinearSVCModel {
             uid: crate::string_indexer::generate_ml_uid("LinearSVC"),

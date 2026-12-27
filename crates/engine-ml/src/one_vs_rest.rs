@@ -1,14 +1,18 @@
 //! Local Rust core for Spark ML `OneVsRest` classification.
 //!
-//! Trains one binary logistic-regression model per class. Prediction
-//! picks the class whose model has the largest margin, matching
-//! Spark's `OneVsRestModel` raw-prediction semantics.
+//! Trains one binary classifier submodel per class (`LogisticRegression`,
+//! `LinearSVC`, `DecisionTreeClassifier`, `RandomForestClassifier`,
+//! `GBTClassifier`, or `NaiveBayes`). Prediction picks the class whose
+//! submodel has the largest positive margin/score, matching Spark's
+//! `OneVsRestModel` raw-prediction semantics.
 
 use std::fmt;
 
 use crate::{
-    LogisticRegression, LogisticRegressionConfig, LogisticRegressionError, LogisticRegressionModel,
-    MlVector,
+    DecisionTreeClassificationModel, DecisionTreeClassifier, GBTClassificationModel, GBTClassifier,
+    LinearSVC, LinearSVCModel, LogisticRegression, LogisticRegressionConfig,
+    LogisticRegressionError, LogisticRegressionModel, MlVector, NaiveBayes, NaiveBayesConfig,
+    NaiveBayesModel, RandomForestClassificationModel, RandomForestClassifier,
 };
 
 /// Errors from OneVsRest configuration, fitting, or persistence.
@@ -18,6 +22,7 @@ pub enum OneVsRestError {
     LabelCountMismatch { samples: usize, labels: usize },
     InvalidLabel { sample: usize, label: f64 },
     LogisticRegression(LogisticRegressionError),
+    Submodel(String),
     Persistence(String),
 }
 
@@ -37,6 +42,9 @@ impl fmt::Display for OneVsRestError {
             Self::LogisticRegression(error) => {
                 write!(f, "OneVsRest submodel training failed: {error}")
             }
+            Self::Submodel(detail) => {
+                write!(f, "OneVsRest submodel training/prediction failed: {detail}")
+            }
             Self::Persistence(detail) => {
                 write!(f, "OneVsRest persistence failed: {detail}")
             }
@@ -52,14 +60,187 @@ impl From<LogisticRegressionError> for OneVsRestError {
     }
 }
 
-/// Local OneVsRest estimator wrapping logistic-regression submodels.
+/// Supported binary base classifiers for `OneVsRest`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum OneVsRestBaseClassifier {
+    LogisticRegression(LogisticRegressionConfig),
+    LinearSVC(LinearSVC),
+    DecisionTreeClassifier(DecisionTreeClassifier),
+    RandomForestClassifier(RandomForestClassifier),
+    GBTClassifier(GBTClassifier),
+    NaiveBayes(NaiveBayesConfig),
+}
+
+impl Default for OneVsRestBaseClassifier {
+    fn default() -> Self {
+        Self::LogisticRegression(LogisticRegressionConfig::default())
+    }
+}
+
+impl OneVsRestBaseClassifier {
+    fn spark_class_name(&self) -> &'static str {
+        match self {
+            Self::LogisticRegression(_) => "org.apache.spark.ml.classification.LogisticRegression",
+            Self::LinearSVC(_) => "org.apache.spark.ml.classification.LinearSVC",
+            Self::DecisionTreeClassifier(_) => {
+                "org.apache.spark.ml.classification.DecisionTreeClassifier"
+            }
+            Self::RandomForestClassifier(_) => {
+                "org.apache.spark.ml.classification.RandomForestClassifier"
+            }
+            Self::GBTClassifier(_) => "org.apache.spark.ml.classification.GBTClassifier",
+            Self::NaiveBayes(_) => "org.apache.spark.ml.classification.NaiveBayes",
+        }
+    }
+}
+
+/// Fitted binary submodel held by `OneVsRestModel`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum OneVsRestSubModel {
+    LogisticRegression(LogisticRegressionModel),
+    LinearSVC(LinearSVCModel),
+    DecisionTreeClassifier(DecisionTreeClassificationModel),
+    RandomForestClassifier(RandomForestClassificationModel),
+    GBTClassifier(GBTClassificationModel),
+    NaiveBayes(NaiveBayesModel),
+}
+
+impl OneVsRestSubModel {
+    pub fn positive_score(&self, vector: &MlVector) -> Result<f64, OneVsRestError> {
+        match self {
+            Self::LogisticRegression(model) => {
+                let dense = vector.to_dense();
+                Ok(dense
+                    .iter()
+                    .zip(model.coefficients())
+                    .map(|(x, w)| x * w)
+                    .sum::<f64>()
+                    + model.intercept())
+            }
+            Self::LinearSVC(model) => model
+                .decision_function(vector)
+                .map_err(|e| OneVsRestError::Submodel(e.to_string())),
+            Self::DecisionTreeClassifier(model) => {
+                let raw = model
+                    .predict_raw(vector)
+                    .map_err(|e| OneVsRestError::Submodel(e.to_string()))?;
+                Ok(raw.get(1).copied().unwrap_or(0.0) - raw.first().copied().unwrap_or(0.0))
+            }
+            Self::RandomForestClassifier(model) => {
+                let raw = model
+                    .predict_raw(vector)
+                    .map_err(|e| OneVsRestError::Submodel(e.to_string()))?;
+                Ok(raw.get(1).copied().unwrap_or(0.0) - raw.first().copied().unwrap_or(0.0))
+            }
+            Self::GBTClassifier(model) => {
+                let raw = model
+                    .predict_raw(vector)
+                    .map_err(|e| OneVsRestError::Submodel(e.to_string()))?;
+                Ok(raw.get(1).copied().unwrap_or(0.0))
+            }
+            Self::NaiveBayes(model) => {
+                let scores = model
+                    .predict_log_scores(vector)
+                    .map_err(|e| OneVsRestError::Submodel(e.to_string()))?;
+                Ok(scores.get(1).copied().unwrap_or(f64::NEG_INFINITY))
+            }
+        }
+    }
+
+    pub fn num_features(&self) -> usize {
+        match self {
+            Self::LogisticRegression(m) => m.coefficients().len(),
+            Self::LinearSVC(m) => m.coefficients().len(),
+            Self::DecisionTreeClassifier(m) => m.num_features(),
+            Self::RandomForestClassifier(m) => m.num_features(),
+            Self::GBTClassifier(m) => m.num_features(),
+            Self::NaiveBayes(m) => m.feature_count(),
+        }
+    }
+
+    pub fn save(&self, path: &std::path::Path) -> Result<(), OneVsRestError> {
+        match self {
+            Self::LogisticRegression(m) => m
+                .save(path)
+                .map_err(|e| OneVsRestError::Persistence(e.to_string())),
+            Self::LinearSVC(m) => m
+                .save(path)
+                .map_err(|e| OneVsRestError::Persistence(e.to_string())),
+            Self::DecisionTreeClassifier(m) => m
+                .save(path)
+                .map_err(|e| OneVsRestError::Persistence(e.to_string())),
+            Self::RandomForestClassifier(m) => m
+                .save(path)
+                .map_err(|e| OneVsRestError::Persistence(e.to_string())),
+            Self::GBTClassifier(m) => m
+                .save(path)
+                .map_err(|e| OneVsRestError::Persistence(e.to_string())),
+            Self::NaiveBayes(m) => m
+                .save(path)
+                .map_err(|e| OneVsRestError::Persistence(e.to_string())),
+        }
+    }
+
+    pub fn load(path: &std::path::Path) -> Result<Self, OneVsRestError> {
+        let meta_dir = path.join("metadata");
+        let meta_file = std::fs::read_dir(&meta_dir)
+            .map_err(|e| OneVsRestError::Persistence(format!("read submodel metadata dir: {e}")))?
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .find(|p| {
+                p.file_name()
+                    .is_some_and(|n| n.to_string_lossy().starts_with("part-"))
+            })
+            .ok_or_else(|| {
+                OneVsRestError::Persistence("submodel metadata part file missing".to_string())
+            })?;
+        let text = std::fs::read_to_string(&meta_file)
+            .map_err(|e| OneVsRestError::Persistence(format!("read submodel metadata: {e}")))?;
+        let parsed: serde_json::Value = serde_json::from_str(text.trim())
+            .map_err(|e| OneVsRestError::Persistence(format!("parse submodel metadata: {e}")))?;
+        let class_name = parsed
+            .get("class")
+            .and_then(|v| v.as_str())
+            .unwrap_or("org.apache.spark.ml.classification.LogisticRegressionModel");
+        match class_name {
+            "org.apache.spark.ml.classification.LinearSVCModel" => {
+                LinearSVCModel::load(path)
+                    .map(Self::LinearSVC)
+                    .map_err(|e| OneVsRestError::Persistence(e.to_string()))
+            }
+            "org.apache.spark.ml.classification.DecisionTreeClassificationModel" => {
+                DecisionTreeClassificationModel::load(path)
+                    .map(Self::DecisionTreeClassifier)
+                    .map_err(|e| OneVsRestError::Persistence(e.to_string()))
+            }
+            "org.apache.spark.ml.classification.RandomForestClassificationModel" => {
+                RandomForestClassificationModel::load(path)
+                    .map(Self::RandomForestClassifier)
+                    .map_err(|e| OneVsRestError::Persistence(e.to_string()))
+            }
+            "org.apache.spark.ml.classification.GBTClassificationModel" => {
+                GBTClassificationModel::load(path)
+                    .map(Self::GBTClassifier)
+                    .map_err(|e| OneVsRestError::Persistence(e.to_string()))
+            }
+            "org.apache.spark.ml.classification.NaiveBayesModel" => NaiveBayesModel::load(path)
+                .map(Self::NaiveBayes)
+                .map_err(|e| OneVsRestError::Persistence(e.to_string())),
+            _ => LogisticRegressionModel::load(path)
+                .map(Self::LogisticRegression)
+                .map_err(|e| OneVsRestError::Persistence(e.to_string())),
+        }
+    }
+}
+
+/// Local OneVsRest estimator wrapping binary classifier submodels.
 #[derive(Clone, Debug, PartialEq)]
 pub struct OneVsRest {
     features_col: String,
     label_col: String,
     prediction_col: String,
     raw_prediction_col: String,
-    classifier_config: LogisticRegressionConfig,
+    classifier: OneVsRestBaseClassifier,
 }
 
 impl Default for OneVsRest {
@@ -69,7 +250,7 @@ impl Default for OneVsRest {
             label_col: "label".to_string(),
             prediction_col: "prediction".to_string(),
             raw_prediction_col: "rawPrediction".to_string(),
-            classifier_config: LogisticRegressionConfig::default(),
+            classifier: OneVsRestBaseClassifier::default(),
         }
     }
 }
@@ -100,7 +281,12 @@ impl OneVsRest {
     }
 
     pub fn with_classifier_config(mut self, config: LogisticRegressionConfig) -> Self {
-        self.classifier_config = config;
+        self.classifier = OneVsRestBaseClassifier::LogisticRegression(config);
+        self
+    }
+
+    pub fn with_base_classifier(mut self, classifier: OneVsRestBaseClassifier) -> Self {
+        self.classifier = classifier;
         self
     }
 
@@ -137,9 +323,41 @@ impl OneVsRest {
                 .iter()
                 .map(|label| if label == class { 1.0 } else { 0.0 })
                 .collect();
-            let model =
-                LogisticRegression::fit(samples, &binary, None, self.classifier_config.clone())?;
-            models.push(model);
+            let submodel = match &self.classifier {
+                OneVsRestBaseClassifier::LogisticRegression(config) => {
+                    OneVsRestSubModel::LogisticRegression(LogisticRegression::fit(
+                        samples,
+                        &binary,
+                        None,
+                        config.clone(),
+                    )?)
+                }
+                OneVsRestBaseClassifier::LinearSVC(est) => OneVsRestSubModel::LinearSVC(
+                    est.fit(samples, &binary)
+                        .map_err(|e| OneVsRestError::Submodel(e.to_string()))?,
+                ),
+                OneVsRestBaseClassifier::DecisionTreeClassifier(est) => {
+                    OneVsRestSubModel::DecisionTreeClassifier(
+                        est.fit(samples, &binary)
+                            .map_err(|e| OneVsRestError::Submodel(e.to_string()))?,
+                    )
+                }
+                OneVsRestBaseClassifier::RandomForestClassifier(est) => {
+                    OneVsRestSubModel::RandomForestClassifier(
+                        est.fit(samples, &binary)
+                            .map_err(|e| OneVsRestError::Submodel(e.to_string()))?,
+                    )
+                }
+                OneVsRestBaseClassifier::GBTClassifier(est) => OneVsRestSubModel::GBTClassifier(
+                    est.fit(samples, &binary)
+                        .map_err(|e| OneVsRestError::Submodel(e.to_string()))?,
+                ),
+                OneVsRestBaseClassifier::NaiveBayes(config) => OneVsRestSubModel::NaiveBayes(
+                    NaiveBayes::fit(samples, &binary, config.clone())
+                        .map_err(|e| OneVsRestError::Submodel(e.to_string()))?,
+                ),
+            };
+            models.push(submodel);
         }
         Ok(OneVsRestModel {
             uid: crate::string_indexer::generate_ml_uid("OneVsRestModel"),
@@ -147,14 +365,14 @@ impl OneVsRest {
             label_col: self.label_col.clone(),
             prediction_col: self.prediction_col.clone(),
             raw_prediction_col: self.raw_prediction_col.clone(),
-            classifier_config: self.classifier_config.clone(),
+            classifier: self.classifier.clone(),
             models,
             classes,
         })
     }
 }
 
-/// Fitted OneVsRest model: one logistic-regression submodel per class.
+/// Fitted OneVsRest model: one binary classifier submodel per class.
 #[derive(Clone, Debug, PartialEq)]
 pub struct OneVsRestModel {
     uid: String,
@@ -162,8 +380,8 @@ pub struct OneVsRestModel {
     label_col: String,
     prediction_col: String,
     raw_prediction_col: String,
-    classifier_config: LogisticRegressionConfig,
-    models: Vec<LogisticRegressionModel>,
+    classifier: OneVsRestBaseClassifier,
+    models: Vec<OneVsRestSubModel>,
     classes: Vec<f64>,
 }
 
@@ -183,7 +401,7 @@ impl OneVsRestModel {
     pub fn raw_prediction_col(&self) -> &str {
         &self.raw_prediction_col
     }
-    pub fn models(&self) -> &[LogisticRegressionModel] {
+    pub fn models(&self) -> &[OneVsRestSubModel] {
         &self.models
     }
     pub fn classes(&self) -> &[f64] {
@@ -191,6 +409,12 @@ impl OneVsRestModel {
     }
     pub fn num_classes(&self) -> usize {
         self.models.len()
+    }
+    pub fn num_features(&self) -> usize {
+        self.models
+            .first()
+            .map(OneVsRestSubModel::num_features)
+            .unwrap_or(0)
     }
 
     pub fn with_columns(
@@ -209,14 +433,7 @@ impl OneVsRestModel {
     pub fn raw_predictions(&self, vector: &MlVector) -> Result<Vec<f64>, OneVsRestError> {
         let mut margins = Vec::with_capacity(self.models.len());
         for model in &self.models {
-            let dense = vector.to_dense();
-            let margin: f64 = dense
-                .iter()
-                .zip(model.coefficients())
-                .map(|(x, w)| x * w)
-                .sum::<f64>()
-                + model.intercept();
-            margins.push(margin);
+            margins.push(model.positive_score(vector)?);
         }
         Ok(margins)
     }
@@ -294,43 +511,28 @@ impl OneVsRestModel {
         {
             let classifier_root = root.join("classifier");
             let mut c_defaults = serde_json::Map::new();
-            c_defaults.insert("aggregationDepth".to_string(), serde_json::json!(2_i64));
-            c_defaults.insert("elasticNetParam".to_string(), serde_json::json!(0.0_f64));
-            c_defaults.insert(
-                "family".to_string(),
-                serde_json::Value::String("auto".to_string()),
-            );
             c_defaults.insert(
                 "featuresCol".to_string(),
                 serde_json::Value::String("features".to_string()),
             );
-            c_defaults.insert("fitIntercept".to_string(), serde_json::Value::Bool(true));
             c_defaults.insert(
                 "labelCol".to_string(),
                 serde_json::Value::String("label".to_string()),
             );
-            c_defaults.insert("maxBlockSizeInMB".to_string(), serde_json::json!(0.0_f64));
-            c_defaults.insert("maxIter".to_string(), serde_json::json!(100_i64));
             c_defaults.insert(
                 "predictionCol".to_string(),
                 serde_json::Value::String("prediction".to_string()),
             );
             c_defaults.insert(
-                "probabilityCol".to_string(),
-                serde_json::Value::String("probability".to_string()),
-            );
-            c_defaults.insert(
                 "rawPredictionCol".to_string(),
                 serde_json::Value::String("rawPrediction".to_string()),
             );
-            c_defaults.insert("regParam".to_string(), serde_json::json!(0.0_f64));
-            c_defaults.insert("standardization".to_string(), serde_json::Value::Bool(true));
-            c_defaults.insert("threshold".to_string(), serde_json::json!(0.5_f64));
-            c_defaults.insert("tol".to_string(), serde_json::json!(0.000001_f64));
+            let cls_name = self.classifier.spark_class_name();
+            let short = cls_name.rsplit('.').next().unwrap_or("Classifier");
             crate::spark_ml_write_metadata(
                 &classifier_root,
-                "org.apache.spark.ml.classification.LogisticRegression",
-                &crate::string_indexer::generate_ml_uid("LogisticRegression"),
+                cls_name,
+                &crate::string_indexer::generate_ml_uid(short),
                 serde_json::Map::new(),
                 c_defaults,
             )
@@ -339,9 +541,7 @@ impl OneVsRestModel {
 
         for (index, model) in self.models.iter().enumerate() {
             let subdir = root.join(format!("model_{index}"));
-            model
-                .save(&subdir)
-                .map_err(|e| OneVsRestError::Persistence(e.to_string()))?;
+            model.save(&subdir)?;
         }
         Ok(())
     }
@@ -363,9 +563,7 @@ impl OneVsRestModel {
         let mut models = Vec::new();
         for index in 0..num_classes {
             let subdir = root.join(format!("model_{index}"));
-            let model = LogisticRegressionModel::load(&subdir)
-                .map_err(|e| OneVsRestError::Persistence(e.to_string()))?;
-            models.push(model);
+            models.push(OneVsRestSubModel::load(&subdir)?);
         }
         if models.is_empty() {
             return Err(OneVsRestError::Persistence(
@@ -384,7 +582,7 @@ impl OneVsRestModel {
             prediction_col: text("predictionCol").unwrap_or_else(|| "prediction".to_string()),
             raw_prediction_col: text("rawPredictionCol")
                 .unwrap_or_else(|| "rawPrediction".to_string()),
-            classifier_config: LogisticRegressionConfig::default(),
+            classifier: OneVsRestBaseClassifier::default(),
             models,
             classes,
         })

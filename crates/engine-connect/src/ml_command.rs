@@ -25,12 +25,14 @@ use engine_ml::{
     FMClassificationModel, FMClassifier, FMRegressionModel, FMRegressor, FittedMinMaxScaler,
     FittedStandardScaler, GBTClassificationModel, GBTClassifier, GBTRegressionModel, GBTRegressor,
     GaussianCovariance, GaussianMixture, GaussianMixtureConfig, GaussianMixtureModel, HashingTF,
-    IDF, IDFModel, KMeans, KMeansConfig, KMeansModel, LinearRegression, LinearRegressionModel,
-    LinearSVC, LinearSVCModel, LocalLDAModel, LogisticRegression, LogisticRegressionConfig,
-    LogisticRegressionModel, MaxAbsScaler, MaxAbsScalerModel, MinMaxScaler, MlVector,
-    MulticlassLogisticRegressionModel, MultilayerPerceptronClassificationModel,
-    MultilayerPerceptronClassifier, NGram, NaiveBayes, NaiveBayesConfig, NaiveBayesModel,
-    Normalizer, OneHotEncoderHandleInvalid, OneHotEncoderModel, OneVsRest, OneVsRestModel, PCA,
+    IDF, IDFModel, KMeans, KMeansConfig, KMeansDistanceMeasure, KMeansModel, LinearRegression,
+    LinearRegressionModel, LinearSVC, LinearSVCModel, LocalLDAModel, LogisticRegression,
+    LogisticRegressionConfig, LogisticRegressionModel, MaxAbsScaler, MaxAbsScalerModel,
+    MinMaxScaler, MlVector, MulticlassLogisticRegressionModel,
+    MultilayerPerceptronClassificationModel, MultilayerPerceptronClassifier, NGram, NaiveBayes,
+    NaiveBayesConfig, NaiveBayesModel, NaiveBayesModelType, Normalizer,
+    OneHotEncoderHandleInvalid, OneHotEncoderModel, OneVsRest, OneVsRestBaseClassifier,
+    OneVsRestModel, PCA,
     PCAModel, PicInitMode, PolynomialExpansion, PowerIterationClustering, QuantileDiscretizer,
     QuantileDiscretizerHandleInvalid, QuantileDiscretizerModel, RandomForestClassificationModel,
     RandomForestClassifier, RandomForestRegressionModel, RandomForestRegressor, Rating,
@@ -2590,12 +2592,10 @@ impl ConnectSession {
                 )
             }
             "org.apache.spark.ml.classification.LinearSVC" => {
-                if param_bool(params, "fitIntercept") == Some(false) {
-                    return Err(ConnectError::UnsupportedPlan(
-                        "LinearSVC fitIntercept=false is not supported by the native core (intercept always fitted)".into(),
-                    ));
-                }
                 let mut est = LinearSVC::new();
+                if let Some(fit_intercept) = param_bool(params, "fitIntercept") {
+                    est = est.with_fit_intercept(fit_intercept);
+                }
                 if let Some(max_iter) = param_usize(params, "maxIter") {
                     est = est
                         .with_max_iter(max_iter)
@@ -2615,14 +2615,15 @@ impl ConnectSession {
                 )
             }
             "org.apache.spark.ml.classification.NaiveBayes" => {
-                if let Some(model_type) = param_string(params, "modelType") {
-                    if model_type != "multinomial" {
-                        return Err(ConnectError::UnsupportedPlan(format!(
-                            "NaiveBayes modelType {model_type:?} is not supported by the native engine yet (multinomial only)"
-                        )));
-                    }
-                }
                 let mut config = NaiveBayesConfig::default();
+                if let Some(model_type) = param_string(params, "modelType") {
+                    let parsed = NaiveBayesModelType::from_name(&model_type).ok_or_else(|| {
+                        ConnectError::UnsupportedPlan(format!(
+                            "NaiveBayes modelType {model_type:?} is invalid (expected multinomial, bernoulli, complement, or gaussian)"
+                        ))
+                    })?;
+                    config = config.with_model_type(parsed);
+                }
                 if let Some(smoothing) = param_f64(params, "smoothing") {
                     config = config
                         .with_smoothing(smoothing)
@@ -2634,15 +2635,16 @@ impl ConnectSession {
                 )
             }
             "org.apache.spark.ml.clustering.KMeans" => {
-                if let Some(distance) = param_string(params, "distanceMeasure") {
-                    if distance != "euclidean" {
-                        return Err(ConnectError::UnsupportedPlan(format!(
-                            "KMeans distanceMeasure {distance:?} is not supported by the native engine yet (euclidean only)"
-                        )));
-                    }
-                }
                 let k = param_usize(params, "k").unwrap_or(2);
                 let mut config = KMeansConfig::new(k).map_err(|e| sql_exec_err(e.to_string()))?;
+                if let Some(distance) = param_string(params, "distanceMeasure") {
+                    let measure = KMeansDistanceMeasure::from_name(&distance).ok_or_else(|| {
+                        ConnectError::UnsupportedPlan(format!(
+                            "KMeans distanceMeasure {distance:?} is invalid (expected euclidean or cosine)"
+                        ))
+                    })?;
+                    config = config.with_distance_measure(measure);
+                }
                 if let Some(max_iter) = param_usize(params, "maxIter") {
                     config = config
                         .with_max_iterations(max_iter)
@@ -2671,12 +2673,11 @@ impl ConnectSession {
                 )
             }
             "org.apache.spark.ml.classification.MultilayerPerceptronClassifier" => {
-                if let Some(solver) = param_string(params, "solver") {
-                    if solver != "lbfgs" {
-                        return Err(ConnectError::UnsupportedPlan(format!(
-                            "MultilayerPerceptronClassifier solver {solver:?} is not supported by the native engine yet (lbfgs only)"
-                        )));
-                    }
+                let solver = param_string(params, "solver").unwrap_or_else(|| "lbfgs".into());
+                if !solver.eq_ignore_ascii_case("lbfgs") && !solver.eq_ignore_ascii_case("gd") {
+                    return Err(ConnectError::UnsupportedPlan(format!(
+                        "MultilayerPerceptronClassifier solver {solver:?} is invalid (expected lbfgs or gd)"
+                    )));
                 }
                 let layers: Vec<usize> = param_int_list(params, "layers")
                     .ok_or_else(|| {
@@ -2687,12 +2688,18 @@ impl ConnectSession {
                     .into_iter()
                     .filter_map(|v| usize::try_from(v).ok())
                     .collect();
-                let mut est = MultilayerPerceptronClassifier::new();
+                let mut est = MultilayerPerceptronClassifier::new().with_solver(solver);
                 est = est
                     .with_layers(layers)
                     .map_err(|e| sql_exec_err(e.to_string()))?;
                 if let Some(max_iter) = param_usize(params, "maxIter") {
                     est = est.with_max_iter(max_iter);
+                }
+                if let Some(step_size) = param_f64(params, "stepSize") {
+                    est = est.with_step_size(step_size);
+                }
+                if let Some(seed) = param_i64(params, "seed") {
+                    est = est.with_seed(seed);
                 }
                 if let Some(seed) = param_i64(params, "seed") {
                     est = est.with_seed(seed);
@@ -2815,35 +2822,92 @@ impl ConnectSession {
                 )
             }
             "org.apache.spark.ml.classification.OneVsRest" => {
-                if let Some(classifier) = param_string(params, "classifier") {
-                    if !classifier.contains("LogisticRegression") {
+                let classifier_name = param_string(params, "classifier");
+                let base_classifier = match classifier_name.as_deref() {
+                    Some(c) if c.contains("LinearSVC") => {
+                        let mut svc = LinearSVC::new();
+                        if let Some(fit_intercept) = param_bool(params, "fitIntercept") {
+                            svc = svc.with_fit_intercept(fit_intercept);
+                        }
+                        if let Some(max_iter) = param_usize(params, "maxIter") {
+                            svc = svc
+                                .with_max_iter(max_iter)
+                                .map_err(|e| sql_exec_err(e.to_string()))?;
+                        }
+                        if let Some(reg) = param_f64(params, "regParam") {
+                            svc = svc
+                                .with_reg_param(reg)
+                                .map_err(|e| sql_exec_err(e.to_string()))?;
+                        }
+                        OneVsRestBaseClassifier::LinearSVC(svc)
+                    }
+                    Some(c) if c.contains("DecisionTreeClassifier") => {
+                        let est = apply_dt_classifier_params(
+                            DecisionTreeClassifier::new(),
+                            params,
+                        )?;
+                        OneVsRestBaseClassifier::DecisionTreeClassifier(est)
+                    }
+                    Some(c) if c.contains("RandomForestClassifier") => {
+                        let est = apply_forest_classifier_params(
+                            RandomForestClassifier::new(),
+                            params,
+                        )?;
+                        OneVsRestBaseClassifier::RandomForestClassifier(est)
+                    }
+                    Some(c) if c.contains("GBTClassifier") => {
+                        let est =
+                            apply_gbt_classifier_params(GBTClassifier::new(), params)?;
+                        OneVsRestBaseClassifier::GBTClassifier(est)
+                    }
+                    Some(c) if c.contains("NaiveBayes") => {
+                        let mut nb = NaiveBayesConfig::default();
+                        if let Some(mt) = param_string(params, "modelType")
+                            .as_deref()
+                            .and_then(NaiveBayesModelType::from_name)
+                        {
+                            nb = nb.with_model_type(mt);
+                        }
+                        if let Some(s) = param_f64(params, "smoothing") {
+                            nb = nb
+                                .with_smoothing(s)
+                                .map_err(|e| sql_exec_err(e.to_string()))?;
+                        }
+                        OneVsRestBaseClassifier::NaiveBayes(nb)
+                    }
+                    other
+                        if other.is_none_or(|c| c.contains("LogisticRegression")) =>
+                    {
+                        let mut config = LogisticRegressionConfig::default();
+                        if let Some(reg) = param_f64(params, "regParam") {
+                            config = config
+                                .with_reg_param(reg)
+                                .map_err(|e| sql_exec_err(e.to_string()))?;
+                        }
+                        if let Some(max_iter) = param_usize(params, "maxIter") {
+                            if max_iter > 0 {
+                                config = config
+                                    .with_max_iter(max_iter)
+                                    .map_err(|e| sql_exec_err(e.to_string()))?;
+                            }
+                        }
+                        if let Some(tol) = param_f64(params, "tol") {
+                            config = config
+                                .with_tolerance(tol)
+                                .map_err(|e| sql_exec_err(e.to_string()))?;
+                        }
+                        if let Some(fit_intercept) = param_bool(params, "fitIntercept") {
+                            config = config.with_fit_intercept(fit_intercept);
+                        }
+                        OneVsRestBaseClassifier::LogisticRegression(config)
+                    }
+                    other => {
                         return Err(ConnectError::UnsupportedPlan(format!(
-                            "OneVsRest base classifier {classifier:?} is not supported by the native engine yet (LogisticRegression only)"
+                            "OneVsRest base classifier {other:?} is not supported"
                         )));
                     }
-                }
-                let mut config = LogisticRegressionConfig::default();
-                if let Some(reg) = param_f64(params, "regParam") {
-                    config = config
-                        .with_reg_param(reg)
-                        .map_err(|e| sql_exec_err(e.to_string()))?;
-                }
-                if let Some(max_iter) = param_usize(params, "maxIter") {
-                    if max_iter > 0 {
-                        config = config
-                            .with_max_iter(max_iter)
-                            .map_err(|e| sql_exec_err(e.to_string()))?;
-                    }
-                }
-                if let Some(tol) = param_f64(params, "tol") {
-                    config = config
-                        .with_tolerance(tol)
-                        .map_err(|e| sql_exec_err(e.to_string()))?;
-                }
-                if let Some(fit_intercept) = param_bool(params, "fitIntercept") {
-                    config = config.with_fit_intercept(fit_intercept);
-                }
-                let mut est = OneVsRest::new().with_classifier_config(config);
+                };
+                let mut est = OneVsRest::new().with_base_classifier(base_classifier);
                 if let Some(raw) = param_string(params, "rawPredictionCol") {
                     est = est.with_raw_prediction_col(raw);
                 }
@@ -3241,13 +3305,14 @@ impl ConnectSession {
                 let family_name = param_string(params, "family").unwrap_or_else(|| "gaussian".into());
                 let family = match family_name.to_ascii_lowercase().as_str() {
                     "gaussian" => GlrFamily::Gaussian,
+                    "binomial" => GlrFamily::Binomial,
                     "poisson" => GlrFamily::Poisson,
                     "gamma" => GlrFamily::Gamma,
                     "inversegaussian" => GlrFamily::InverseGaussian,
                     "tweedie" => GlrFamily::Tweedie(param_f64(params, "variancePower").unwrap_or(0.0)),
                     other => {
                         return Err(ConnectError::UnsupportedPlan(format!(
-                            "GeneralizedLinearRegression family {other:?} is not supported by the native engine yet"
+                            "GeneralizedLinearRegression family {other:?} is not supported"
                         )));
                     }
                 };
@@ -3257,16 +3322,18 @@ impl ConnectSession {
                     .with_label_col(label_col.clone())
                     .with_prediction_col(param_string(params, "predictionCol").unwrap_or_else(|| "prediction".into()));
                 if let Some(link) = param_string(params, "link") {
-                    let link = match link.as_str() {
+                    let link = match link.to_ascii_lowercase().as_str() {
                         "identity" => GlrLink::Identity,
                         "log" => GlrLink::Log,
                         "inverse" => GlrLink::Inverse,
+                        "inversesquare" => GlrLink::InverseSquare,
                         "logit" => GlrLink::Logit,
+                        "probit" => GlrLink::Probit,
                         "cloglog" => GlrLink::Cloglog,
                         "sqrt" => GlrLink::Sqrt,
                         other => {
                             return Err(ConnectError::UnsupportedPlan(format!(
-                                "GeneralizedLinearRegression link {other:?} is not supported by the native engine yet"
+                                "GeneralizedLinearRegression link {other:?} is not supported"
                             )));
                         }
                     };
@@ -8756,11 +8823,7 @@ impl ConnectSession {
                     }
                     FittedMlModel::FMClassifier(m) => m.linear().len(),
                     FittedMlModel::FMRegressor(m) => m.linear().len(),
-                    FittedMlModel::OneVsRest(m) => m
-                        .models()
-                        .first()
-                        .map(|sub| sub.coefficients().len())
-                        .unwrap_or(0),
+                    FittedMlModel::OneVsRest(m) => m.num_features(),
                     FittedMlModel::ALS(_)
                     | FittedMlModel::PowerIterationClustering(_)
                     | FittedMlModel::OneHotEncoder(_) => {

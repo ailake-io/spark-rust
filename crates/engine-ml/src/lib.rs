@@ -160,7 +160,9 @@ pub use normalizer::{Normalizer, NormalizerError};
 pub use one_hot_encoder::{
     OneHotEncoder, OneHotEncoderError, OneHotEncoderHandleInvalid, OneHotEncoderModel,
 };
-pub use one_vs_rest::{OneVsRest, OneVsRestError, OneVsRestModel};
+pub use one_vs_rest::{
+    OneVsRest, OneVsRestBaseClassifier, OneVsRestError, OneVsRestModel, OneVsRestSubModel,
+};
 pub use pca::{PCA, PCAError, PCAModel};
 pub use pic::{PicError, PicInitMode, PowerIterationClustering};
 pub use pipeline::{Pipeline, PipelineError, PipelineModel};
@@ -1793,6 +1795,30 @@ impl FittedStandardScaler {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum KMeansDistanceMeasure {
+    #[default]
+    Euclidean,
+    Cosine,
+}
+
+impl KMeansDistanceMeasure {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Euclidean => "euclidean",
+            Self::Cosine => "cosine",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.to_ascii_lowercase().as_str() {
+            "euclidean" => Some(Self::Euclidean),
+            "cosine" => Some(Self::Cosine),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct KMeansConfig {
     k: usize,
@@ -1805,6 +1831,7 @@ pub struct KMeansConfig {
     /// Partitions the data is split in for Spark's per-partition sampling
     /// (`sc.parallelize` of the rows; Spark's default parallelism).
     partitions: usize,
+    distance_measure: KMeansDistanceMeasure,
 }
 
 impl KMeansConfig {
@@ -1820,7 +1847,17 @@ impl KMeansConfig {
             init_random: false,
             init_steps: 2,
             partitions: 1,
+            distance_measure: KMeansDistanceMeasure::Euclidean,
         })
+    }
+
+    pub fn with_distance_measure(mut self, measure: KMeansDistanceMeasure) -> Self {
+        self.distance_measure = measure;
+        self
+    }
+
+    pub fn distance_measure(&self) -> KMeansDistanceMeasure {
+        self.distance_measure
     }
 
     /// Spark's `initMode` (`random` or `k-means||`) and `initSteps`.
@@ -1925,14 +1962,24 @@ impl KMeans {
 
         // k-means|| may find fewer distinct centers than k (as Spark).
         let k = centroids.len();
+        let measure = config.distance_measure;
         for iteration in 0..config.max_iterations {
             let mut sums = vec![vec![0.0; dimension]; k];
             let mut counts = vec![0usize; k];
             for point in &dense_points {
-                let cluster = closest_centroid(point, &centroids)?.0;
+                let cluster = closest_centroid_with(point, &centroids, measure)?.0;
                 counts[cluster] += 1;
-                for (sum, value) in sums[cluster].iter_mut().zip(point) {
-                    *sum += value;
+                if measure == KMeansDistanceMeasure::Cosine {
+                    let norm = l2_norm(point);
+                    if norm > 0.0 {
+                        for (sum, value) in sums[cluster].iter_mut().zip(point) {
+                            *sum += *value / norm;
+                        }
+                    }
+                } else {
+                    for (sum, value) in sums[cluster].iter_mut().zip(point) {
+                        *sum += value;
+                    }
                 }
             }
 
@@ -1945,20 +1992,27 @@ impl KMeans {
                 }
                 let scale = 1.0 / counts[cluster] as f64;
                 let center = sums[cluster].iter().map(|sum| sum * scale).collect::<Vec<_>>();
-                let movement = squared_distance_dense(&centroids[cluster], &center)?;
+                let movement = match measure {
+                    KMeansDistanceMeasure::Euclidean => {
+                        squared_distance_dense(&centroids[cluster], &center)?.sqrt()
+                    }
+                    KMeansDistanceMeasure::Cosine => {
+                        cosine_distance_dense(&centroids[cluster], &center)?
+                    }
+                };
                 largest_movement = largest_movement.max(movement);
                 updated.push(center);
             }
             centroids = updated;
             iterations = iteration + 1;
-            if largest_movement.sqrt() <= config.tolerance {
+            if largest_movement <= config.tolerance {
                 break;
             }
         }
 
         let mut training_cost = 0.0;
         for point in &dense_points {
-            training_cost += closest_centroid(point, &centroids)?.1;
+            training_cost += closest_centroid_with(point, &centroids, measure)?.1;
         }
         if !training_cost.is_finite() {
             return Err(KMeansError::NonFiniteDistance);
@@ -1969,6 +2023,7 @@ impl KMeans {
             features_col: "features".to_string(),
             prediction_col: "prediction".to_string(),
             seed: config.seed,
+            distance_measure: measure,
             centroids: centroids.into_iter().map(MlVector::Dense).collect(),
             iterations,
             training_cost,
@@ -1983,6 +2038,7 @@ pub struct KMeansModel {
     features_col: String,
     prediction_col: String,
     seed: u64,
+    distance_measure: KMeansDistanceMeasure,
     centroids: Vec<MlVector>,
     iterations: usize,
     training_cost: f64,
@@ -2049,6 +2105,12 @@ impl KMeansModel {
             serde_json::Value::String(self.prediction_col.clone()),
         );
         param_map.insert("seed".to_string(), serde_json::json!(self.seed as i64));
+        if self.distance_measure != KMeansDistanceMeasure::Euclidean {
+            param_map.insert(
+                "distanceMeasure".to_string(),
+                serde_json::Value::String(self.distance_measure.as_str().to_string()),
+            );
+        }
         let mut default_map = serde_json::Map::new();
         default_map.insert(
             "distanceMeasure".to_string(),
@@ -2364,10 +2426,18 @@ impl KMeansModel {
             features_col: text("featuresCol").unwrap_or_else(|| "features".to_string()),
             prediction_col: text("predictionCol").unwrap_or_else(|| "prediction".to_string()),
             seed: params.get("seed").and_then(|v| v.as_i64()).unwrap_or(0) as u64,
+            distance_measure: text("distanceMeasure")
+                .as_deref()
+                .and_then(KMeansDistanceMeasure::from_name)
+                .unwrap_or(KMeansDistanceMeasure::Euclidean),
             centroids,
             iterations: 0,
             training_cost: 0.0,
         })
+    }
+
+    pub fn distance_measure(&self) -> KMeansDistanceMeasure {
+        self.distance_measure
     }
 
     /// Return the closest center index; ties select the lowest index.
@@ -2384,13 +2454,14 @@ impl KMeansModel {
         if let Some(index) = dense.iter().position(|value| !value.is_finite()) {
             return Err(KMeansError::NonFiniteInput { sample: 0, index });
         }
-        Ok(closest_centroid(
+        Ok(closest_centroid_with(
             &dense,
             &self
                 .centroids
                 .iter()
                 .map(MlVector::to_dense)
                 .collect::<Vec<_>>(),
+            self.distance_measure,
         )?
         .0)
     }
@@ -2400,19 +2471,50 @@ impl KMeansModel {
     }
 }
 
-/// Configuration for the local Spark-style Multinomial Naive Bayes core.
-///
-/// This implements the multinomial event model with additive smoothing. It
-/// does not represent Spark's DataFrame estimator parameters, weighted rows,
-/// Bernoulli/Complement models, or model persistence format.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NaiveBayesModelType {
+    #[default]
+    Multinomial,
+    Bernoulli,
+    Complement,
+    Gaussian,
+}
+
+impl NaiveBayesModelType {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Multinomial => "multinomial",
+            Self::Bernoulli => "bernoulli",
+            Self::Complement => "complement",
+            Self::Gaussian => "gaussian",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.to_ascii_lowercase().as_str() {
+            "multinomial" => Some(Self::Multinomial),
+            "bernoulli" => Some(Self::Bernoulli),
+            "complement" => Some(Self::Complement),
+            "gaussian" => Some(Self::Gaussian),
+            _ => None,
+        }
+    }
+}
+
+/// Configuration for the local Spark-style Naive Bayes core
+/// (`multinomial`, `bernoulli`, `complement`, `gaussian`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct NaiveBayesConfig {
     smoothing: f64,
+    model_type: NaiveBayesModelType,
 }
 
 impl Default for NaiveBayesConfig {
     fn default() -> Self {
-        Self { smoothing: 1.0 }
+        Self {
+            smoothing: 1.0,
+            model_type: NaiveBayesModelType::Multinomial,
+        }
     }
 }
 
@@ -2429,8 +2531,17 @@ impl NaiveBayesConfig {
         Ok(self)
     }
 
+    pub fn with_model_type(mut self, model_type: NaiveBayesModelType) -> Self {
+        self.model_type = model_type;
+        self
+    }
+
     pub fn smoothing(&self) -> f64 {
         self.smoothing
+    }
+
+    pub fn model_type(&self) -> NaiveBayesModelType {
+        self.model_type
     }
 }
 
@@ -2552,7 +2663,17 @@ impl NaiveBayes {
                     actual: vector.size(),
                 });
             }
-            validate_multinomial_vector(vector, sample)?;
+            match config.model_type {
+                NaiveBayesModelType::Multinomial | NaiveBayesModelType::Complement => {
+                    validate_multinomial_vector(vector, sample)?;
+                }
+                NaiveBayesModelType::Bernoulli => {
+                    validate_bernoulli_vector(vector, sample)?;
+                }
+                NaiveBayesModelType::Gaussian => {
+                    validate_finite_vector(vector, sample)?;
+                }
+            }
             if !labels[sample].is_finite() {
                 return Err(NaiveBayesError::NonFiniteLabel { sample });
             }
@@ -2565,14 +2686,21 @@ impl NaiveBayes {
         let mut class_labels = normalized_labels.clone();
         class_labels.sort_by(f64::total_cmp);
         class_labels.dedup_by(|left, right| left == right);
-        let mut class_sample_counts = vec![0.0_f64; class_labels.len()];
-        let mut class_feature_counts = vec![vec![0.0; dimension]; class_labels.len()];
+        let num_classes = class_labels.len();
+        let mut class_sample_counts = vec![0.0_f64; num_classes];
+        let mut class_feature_counts = vec![vec![0.0; dimension]; num_classes];
+        let mut class_feature_sq = vec![vec![0.0; dimension]; num_classes];
         for (vector, &label) in samples.iter().zip(&normalized_labels) {
             let class_index = class_labels
                 .binary_search_by(|candidate| candidate.total_cmp(&label))
                 .expect("every validated label is in the sorted label list");
             class_sample_counts[class_index] += 1.0;
             accumulate_vector_counts(vector, &mut class_feature_counts[class_index])?;
+            if config.model_type == NaiveBayesModelType::Gaussian {
+                for_each_nonzero(vector, |index, value| {
+                    class_feature_sq[class_index][index] += value * value;
+                });
+            }
             if !class_sample_counts[class_index].is_finite()
                 || class_feature_counts[class_index]
                     .iter()
@@ -2587,52 +2715,139 @@ impl NaiveBayes {
             .iter()
             .map(|count| (count / total_samples).ln())
             .collect::<Vec<_>>();
-        let log_feature_probabilities = class_feature_counts
-            .iter()
-            .map(|counts| {
-                let total = counts.iter().sum::<f64>();
-                let denominator = total + config.smoothing * dimension as f64;
-                if !total.is_finite() || !denominator.is_finite() {
-                    return Err(NaiveBayesError::NonFiniteCounts);
-                }
-                Ok(counts
+
+        let (log_feature_probabilities, sigma) = match config.model_type {
+            NaiveBayesModelType::Multinomial => {
+                let theta = class_feature_counts
                     .iter()
-                    .map(|count| {
-                        let numerator = count + config.smoothing;
-                        if numerator == 0.0 || denominator == 0.0 {
-                            f64::NEG_INFINITY
-                        } else {
-                            (numerator / denominator).ln()
+                    .map(|counts| {
+                        let total = counts.iter().sum::<f64>();
+                        let denominator = total + config.smoothing * dimension as f64;
+                        if !total.is_finite() || !denominator.is_finite() {
+                            return Err(NaiveBayesError::NonFiniteCounts);
                         }
+                        Ok(counts
+                            .iter()
+                            .map(|count| {
+                                let numerator = count + config.smoothing;
+                                if numerator == 0.0 || denominator == 0.0 {
+                                    f64::NEG_INFINITY
+                                } else {
+                                    (numerator / denominator).ln()
+                                }
+                            })
+                            .collect::<Vec<_>>())
                     })
-                    .collect::<Vec<_>>())
-            })
-            .collect::<Result<Vec<_>, NaiveBayesError>>()?;
+                    .collect::<Result<Vec<_>, NaiveBayesError>>()?;
+                (theta, Vec::new())
+            }
+            NaiveBayesModelType::Bernoulli => {
+                let theta = class_feature_counts
+                    .iter()
+                    .zip(&class_sample_counts)
+                    .map(|(counts, &n_c)| {
+                        let denominator = n_c + 2.0 * config.smoothing;
+                        Ok(counts
+                            .iter()
+                            .map(|count| {
+                                let numerator = count + config.smoothing;
+                                if numerator == 0.0 || denominator == 0.0 {
+                                    f64::NEG_INFINITY
+                                } else {
+                                    (numerator / denominator).ln()
+                                }
+                            })
+                            .collect::<Vec<_>>())
+                    })
+                    .collect::<Result<Vec<_>, NaiveBayesError>>()?;
+                (theta, Vec::new())
+            }
+            NaiveBayesModelType::Complement => {
+                let mut total_feat = vec![0.0_f64; dimension];
+                for counts in &class_feature_counts {
+                    for (t, c) in total_feat.iter_mut().zip(counts) {
+                        *t += *c;
+                    }
+                }
+                let mut theta = Vec::with_capacity(num_classes);
+                for counts in &class_feature_counts {
+                    let comp: Vec<f64> = total_feat
+                        .iter()
+                        .zip(counts)
+                        .map(|(t, c)| (t - c).max(0.0))
+                        .collect();
+                    let comp_sum: f64 = comp.iter().sum();
+                    let denom = comp_sum + config.smoothing * dimension as f64;
+                    let raw_w: Vec<f64> = comp
+                        .iter()
+                        .map(|c| {
+                            let num = c + config.smoothing;
+                            if num == 0.0 || denom == 0.0 {
+                                0.0
+                            } else {
+                                -((num / denom).ln())
+                            }
+                        })
+                        .collect();
+                    let norm: f64 = raw_w.iter().map(|v| v.abs()).sum();
+                    let normalized = if norm > 0.0 {
+                        raw_w.into_iter().map(|v| v / norm).collect()
+                    } else {
+                        raw_w
+                    };
+                    theta.push(normalized);
+                }
+                (theta, Vec::new())
+            }
+            NaiveBayesModelType::Gaussian => {
+                let mut means = Vec::with_capacity(num_classes);
+                let mut vars = Vec::with_capacity(num_classes);
+                for c in 0..num_classes {
+                    let n_c = class_sample_counts[c].max(1.0);
+                    let mut m_row = Vec::with_capacity(dimension);
+                    let mut v_row = Vec::with_capacity(dimension);
+                    for j in 0..dimension {
+                        let mean = class_feature_counts[c][j] / n_c;
+                        let ex2 = class_feature_sq[c][j] / n_c;
+                        let var = (ex2 - mean * mean).max(1e-9);
+                        m_row.push(mean);
+                        v_row.push(var);
+                    }
+                    means.push(m_row);
+                    vars.push(v_row);
+                }
+                (means, vars)
+            }
+        };
 
         Ok(NaiveBayesModel {
             uid: string_indexer::generate_ml_uid("NaiveBayes"),
             features_col: "features".to_string(),
             label_col: "label".to_string(),
             prediction_col: "prediction".to_string(),
+            model_type: config.model_type,
             class_labels,
             log_priors,
             log_feature_probabilities,
+            sigma,
             feature_count: dimension,
             smoothing: config.smoothing,
         })
     }
 }
 
-/// Fitted multinomial Naive Bayes parameters and local prediction methods.
+/// Fitted Naive Bayes parameters and local prediction methods.
 #[derive(Clone, Debug, PartialEq)]
 pub struct NaiveBayesModel {
     uid: String,
     features_col: String,
     label_col: String,
     prediction_col: String,
+    model_type: NaiveBayesModelType,
     class_labels: Vec<f64>,
     log_priors: Vec<f64>,
     log_feature_probabilities: Vec<Vec<f64>>,
+    sigma: Vec<Vec<f64>>,
     feature_count: usize,
     smoothing: f64,
 }
@@ -2717,6 +2932,12 @@ impl NaiveBayesModel {
         );
         if self.smoothing != 1.0 {
             param_map.insert("smoothing".to_string(), serde_json::json!(self.smoothing));
+        }
+        if self.model_type != NaiveBayesModelType::Multinomial {
+            param_map.insert(
+                "modelType".to_string(),
+                serde_json::Value::String(self.model_type.as_str().to_string()),
+            );
         }
         let mut default_map = serde_json::Map::new();
         default_map.insert(
@@ -2897,16 +3118,31 @@ impl NaiveBayesModel {
             ],
             None,
         );
+        let (sigma_rows, sigma_cols, sigma_values, sigma_transposed) = if self.sigma.is_empty() {
+            (0_i32, 0_i32, Vec::<f64>::new(), false)
+        } else {
+            let vals: Vec<f64> = self
+                .sigma
+                .iter()
+                .flat_map(|row| row.iter().copied())
+                .collect();
+            (
+                self.class_labels.len() as i32,
+                self.feature_count as i32,
+                vals,
+                true,
+            )
+        };
         let sigma_array = StructArray::new(
             matrix_fields.clone().into(),
             vec![
                 Arc::new(Int8Array::from(vec![1_i8])) as ArrayRef,
-                Arc::new(Int32Array::from(vec![0_i32])) as ArrayRef,
-                Arc::new(Int32Array::from(vec![0_i32])) as ArrayRef,
+                Arc::new(Int32Array::from(vec![sigma_rows])) as ArrayRef,
+                Arc::new(Int32Array::from(vec![sigma_cols])) as ArrayRef,
                 Arc::new(null_i32_list()) as ArrayRef,
                 Arc::new(null_i32_list()) as ArrayRef,
-                Arc::new(f64_list(&[])) as ArrayRef,
-                Arc::new(BooleanArray::from(vec![false])) as ArrayRef,
+                Arc::new(f64_list(&sigma_values)) as ArrayRef,
+                Arc::new(BooleanArray::from(vec![sigma_transposed])) as ArrayRef,
             ],
             None,
         );
@@ -3148,6 +3384,51 @@ impl NaiveBayesModel {
             }
             rows
         };
+        let model_type = text("modelType")
+            .as_deref()
+            .and_then(NaiveBayesModelType::from_name)
+            .unwrap_or(NaiveBayesModelType::Multinomial);
+        let sigma = if let Ok(sigma_col) = column("sigma") {
+            if let Some(sigma_struct) = sigma_col.as_any().downcast_ref::<StructArray>() {
+                let s_rows = sigma_struct
+                    .column(1)
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .map(|a| a.value(0) as usize)
+                    .unwrap_or(0);
+                let s_cols = sigma_struct
+                    .column(2)
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .map(|a| a.value(0) as usize)
+                    .unwrap_or(0);
+                if s_rows > 0 && s_cols > 0 {
+                    let s_list = sigma_struct
+                        .column(5)
+                        .as_any()
+                        .downcast_ref::<ListArray>()
+                        .map(|l| l.value(0));
+                    let s_vals = s_list
+                        .as_ref()
+                        .and_then(|a| a.as_any().downcast_ref::<Float64Array>())
+                        .map(|a| a.values().to_vec())
+                        .unwrap_or_default();
+                    if s_vals.len() == s_rows * s_cols {
+                        (0..s_rows)
+                            .map(|r| s_vals[r * s_cols..(r + 1) * s_cols].to_vec())
+                            .collect()
+                    } else {
+                        Vec::new()
+                    }
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
         let num_classes = log_priors.len();
         Ok(Self {
             uid: if uid.is_empty() {
@@ -3158,9 +3439,11 @@ impl NaiveBayesModel {
             features_col: text("featuresCol").unwrap_or_else(|| "features".to_string()),
             label_col: text("labelCol").unwrap_or_else(|| "label".to_string()),
             prediction_col: text("predictionCol").unwrap_or_else(|| "prediction".to_string()),
+            model_type,
             class_labels: (0..num_classes).map(|value| value as f64).collect(),
             log_priors,
             log_feature_probabilities,
+            sigma,
             feature_count: num_cols,
             smoothing: params
                 .get("smoothing")
@@ -3169,7 +3452,11 @@ impl NaiveBayesModel {
         })
     }
 
-    /// Return unnormalized multinomial log scores in `class_labels` order.
+    pub fn model_type(&self) -> NaiveBayesModelType {
+        self.model_type
+    }
+
+    /// Return unnormalized log scores in `class_labels` order.
     pub fn predict_log_scores(&self, vector: &MlVector) -> Result<Vec<f64>, NaiveBayesError> {
         if vector.size() != self.feature_count {
             return Err(NaiveBayesError::DimensionMismatch {
@@ -3178,13 +3465,70 @@ impl NaiveBayesModel {
                 actual: vector.size(),
             });
         }
-        validate_multinomial_vector(vector, 0)?;
-        let mut scores = self.log_priors.clone();
-        for_each_nonzero(vector, |index, value| {
-            for (class, score) in scores.iter_mut().enumerate() {
-                *score += value * self.log_feature_probabilities[class][index];
+        let scores = match self.model_type {
+            NaiveBayesModelType::Multinomial => {
+                validate_multinomial_vector(vector, 0)?;
+                let mut scores = self.log_priors.clone();
+                for_each_nonzero(vector, |index, value| {
+                    for (class, score) in scores.iter_mut().enumerate() {
+                        *score += value * self.log_feature_probabilities[class][index];
+                    }
+                });
+                scores
             }
-        });
+            NaiveBayesModelType::Bernoulli => {
+                validate_bernoulli_vector(vector, 0)?;
+                let dense = vector.to_dense();
+                let mut scores = self.log_priors.clone();
+                for (class, score) in scores.iter_mut().enumerate() {
+                    for (index, &x) in dense.iter().enumerate() {
+                        let log_p = self.log_feature_probabilities[class][index];
+                        if x != 0.0 {
+                            *score += log_p;
+                        } else {
+                            let one_minus_p = (1.0 - log_p.exp()).max(0.0);
+                            *score += if one_minus_p == 0.0 {
+                                f64::NEG_INFINITY
+                            } else {
+                                one_minus_p.ln()
+                            };
+                        }
+                    }
+                }
+                scores
+            }
+            NaiveBayesModelType::Complement => {
+                validate_multinomial_vector(vector, 0)?;
+                let mut scores = vec![0.0_f64; self.class_labels.len()];
+                for_each_nonzero(vector, |index, value| {
+                    for (class, score) in scores.iter_mut().enumerate() {
+                        *score += value * self.log_feature_probabilities[class][index];
+                    }
+                });
+                scores
+            }
+            NaiveBayesModelType::Gaussian => {
+                validate_finite_vector(vector, 0)?;
+                let dense = vector.to_dense();
+                let mut scores = self.log_priors.clone();
+                let two_pi = 2.0 * std::f64::consts::PI;
+                for (class, score) in scores.iter_mut().enumerate() {
+                    for (index, &x) in dense.iter().enumerate() {
+                        let mean = self.log_feature_probabilities[class][index];
+                        let var = self
+                            .sigma
+                            .get(class)
+                            .and_then(|row| row.get(index))
+                            .copied()
+                            .unwrap_or(1.0)
+                            .max(1e-9);
+                        let diff = x - mean;
+                        *score += -0.5 * (two_pi * var).ln() - (diff * diff) / (2.0 * var);
+                    }
+                }
+                scores
+            }
+        };
         if scores
             .iter()
             .any(|score| score.is_nan() || *score == f64::INFINITY)
@@ -3231,6 +3575,38 @@ impl NaiveBayesModel {
     pub fn predict_all(&self, samples: &[MlVector]) -> Result<Vec<f64>, NaiveBayesError> {
         samples.iter().map(|sample| self.predict(sample)).collect()
     }
+}
+
+fn validate_finite_vector(vector: &MlVector, sample: usize) -> Result<(), NaiveBayesError> {
+    let mut error = None;
+    for_each_nonzero(vector, |index, value| {
+        if error.is_some() {
+            return;
+        }
+        if !value.is_finite() {
+            error = Some(NaiveBayesError::NonFiniteFeature { sample, index });
+        }
+    });
+    error.map_or(Ok(()), Err)
+}
+
+fn validate_bernoulli_vector(vector: &MlVector, sample: usize) -> Result<(), NaiveBayesError> {
+    let mut error = None;
+    for_each_nonzero(vector, |index, value| {
+        if error.is_some() {
+            return;
+        }
+        if !value.is_finite() {
+            error = Some(NaiveBayesError::NonFiniteFeature { sample, index });
+        } else if value != 0.0 && value != 1.0 {
+            error = Some(NaiveBayesError::NegativeFeature {
+                sample,
+                index,
+                value,
+            });
+        }
+    });
+    error.map_or(Ok(()), Err)
 }
 
 fn validate_multinomial_vector(vector: &MlVector, sample: usize) -> Result<(), NaiveBayesError> {
@@ -3284,15 +3660,42 @@ fn for_each_nonzero(vector: &MlVector, mut visit: impl FnMut(usize, f64)) {
     }
 }
 
-fn closest_centroid(point: &[f64], centroids: &[Vec<f64>]) -> Result<(usize, f64), KMeansError> {
+fn closest_centroid_with(
+    point: &[f64],
+    centroids: &[Vec<f64>],
+    measure: KMeansDistanceMeasure,
+) -> Result<(usize, f64), KMeansError> {
     let mut best = None;
     for (index, centroid) in centroids.iter().enumerate() {
-        let distance = squared_distance_dense(point, centroid)?;
+        let distance = match measure {
+            KMeansDistanceMeasure::Euclidean => squared_distance_dense(point, centroid)?,
+            KMeansDistanceMeasure::Cosine => cosine_distance_dense(point, centroid)?,
+        };
         if best.is_none_or(|(_, best_distance)| distance < best_distance) {
             best = Some((index, distance));
         }
     }
     best.ok_or(KMeansError::EmptyInput)
+}
+
+fn l2_norm(values: &[f64]) -> f64 {
+    values.iter().map(|v| v * v).sum::<f64>().sqrt()
+}
+
+fn cosine_distance_dense(left: &[f64], right: &[f64]) -> Result<f64, KMeansError> {
+    let norm_l = l2_norm(left);
+    let norm_r = l2_norm(right);
+    if norm_l == 0.0 || norm_r == 0.0 {
+        return Ok(1.0);
+    }
+    let dot: f64 = left.iter().zip(right).map(|(a, b)| a * b).sum();
+    let sim = (dot / (norm_l * norm_r)).clamp(-1.0, 1.0);
+    let dist = 1.0 - sim;
+    if dist.is_finite() {
+        Ok(dist)
+    } else {
+        Err(KMeansError::NonFiniteDistance)
+    }
 }
 
 fn squared_distance_dense(left: &[f64], right: &[f64]) -> Result<f64, KMeansError> {
@@ -3567,5 +3970,223 @@ impl MlVector {
             Self::Dense(values) => Box::new(values.iter().copied()),
             Self::Sparse(sparse) => Box::new(sparse.values.iter().copied()),
         }
+    }
+}
+
+#[cfg(test)]
+mod mllib_parity_tests {
+    use super::*;
+
+    #[test]
+    fn linear_svc_fit_intercept_false_fixes_intercept_zero() {
+        let samples = vec![
+            MlVector::Dense(vec![2.0, 0.0]),
+            MlVector::Dense(vec![3.0, 0.0]),
+            MlVector::Dense(vec![-2.0, 0.0]),
+            MlVector::Dense(vec![-3.0, 0.0]),
+        ];
+        let labels = vec![1.0, 1.0, 0.0, 0.0];
+        let model = LinearSVC::new()
+            .with_fit_intercept(false)
+            .with_max_iter(50)
+            .unwrap()
+            .fit(&samples, &labels)
+            .unwrap();
+        assert_eq!(model.intercept(), 0.0);
+        assert_eq!(model.predict(&MlVector::Dense(vec![1.5, 0.0])).unwrap(), 1.0);
+        assert_eq!(model.predict(&MlVector::Dense(vec![-1.5, 0.0])).unwrap(), 0.0);
+    }
+
+    #[test]
+    fn kmeans_cosine_clusters_by_direction_and_roundtrips_parquet() {
+        let points = vec![
+            MlVector::Dense(vec![1.0, 0.0]),
+            MlVector::Dense(vec![10.0, 0.1]),
+            MlVector::Dense(vec![0.0, 1.0]),
+            MlVector::Dense(vec![0.1, 10.0]),
+        ];
+        let cfg = KMeansConfig::new(2)
+            .unwrap()
+            .with_distance_measure(KMeansDistanceMeasure::Cosine)
+            .with_seed(42);
+        let model = KMeans::fit(&points, cfg).unwrap();
+        assert_eq!(model.distance_measure(), KMeansDistanceMeasure::Cosine);
+        assert_eq!(
+            model.predict(&MlVector::Dense(vec![1.0, 0.0])).unwrap(),
+            model.predict(&MlVector::Dense(vec![100.0, 0.5])).unwrap()
+        );
+        assert_ne!(
+            model.predict(&MlVector::Dense(vec![1.0, 0.0])).unwrap(),
+            model.predict(&MlVector::Dense(vec![0.0, 1.0])).unwrap()
+        );
+        let dir = std::env::temp_dir().join(format!("spark_ml_km_cos_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        model.save(&dir).unwrap();
+        let loaded = KMeansModel::load(&dir).unwrap();
+        assert_eq!(loaded.distance_measure(), KMeansDistanceMeasure::Cosine);
+        assert_eq!(
+            loaded.predict(&MlVector::Dense(vec![50.0, 0.1])).unwrap(),
+            model.predict(&MlVector::Dense(vec![50.0, 0.1])).unwrap()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn naive_bayes_bernoulli_complement_gaussian_and_parquet_roundtrip() {
+        // Bernoulli (0/1 features)
+        let b_samples = vec![
+            MlVector::Dense(vec![1.0, 0.0]),
+            MlVector::Dense(vec![1.0, 0.0]),
+            MlVector::Dense(vec![0.0, 1.0]),
+            MlVector::Dense(vec![0.0, 1.0]),
+        ];
+        let labels = vec![0.0, 0.0, 1.0, 1.0];
+        let b_model = NaiveBayes::fit(
+            &b_samples,
+            &labels,
+            NaiveBayesConfig::new().with_model_type(NaiveBayesModelType::Bernoulli),
+        )
+        .unwrap();
+        assert_eq!(b_model.predict(&MlVector::Dense(vec![1.0, 0.0])).unwrap(), 0.0);
+        assert_eq!(b_model.predict(&MlVector::Dense(vec![0.0, 1.0])).unwrap(), 1.0);
+
+        // Complement
+        let c_samples = vec![
+            MlVector::Dense(vec![5.0, 0.0]),
+            MlVector::Dense(vec![4.0, 1.0]),
+            MlVector::Dense(vec![0.0, 5.0]),
+            MlVector::Dense(vec![1.0, 4.0]),
+        ];
+        let c_model = NaiveBayes::fit(
+            &c_samples,
+            &labels,
+            NaiveBayesConfig::new().with_model_type(NaiveBayesModelType::Complement),
+        )
+        .unwrap();
+        assert_eq!(c_model.predict(&MlVector::Dense(vec![6.0, 0.0])).unwrap(), 0.0);
+        assert_eq!(c_model.predict(&MlVector::Dense(vec![0.0, 6.0])).unwrap(), 1.0);
+
+        // Gaussian (negative features allowed + sigma persisted in Spark Parquet layout)
+        let g_samples = vec![
+            MlVector::Dense(vec![-5.0, -4.0]),
+            MlVector::Dense(vec![-4.5, -5.0]),
+            MlVector::Dense(vec![5.0, 4.0]),
+            MlVector::Dense(vec![4.5, 5.0]),
+        ];
+        let g_model = NaiveBayes::fit(
+            &g_samples,
+            &labels,
+            NaiveBayesConfig::new().with_model_type(NaiveBayesModelType::Gaussian),
+        )
+        .unwrap();
+        assert_eq!(g_model.predict(&MlVector::Dense(vec![-4.8, -4.5])).unwrap(), 0.0);
+        assert_eq!(g_model.predict(&MlVector::Dense(vec![4.8, 4.5])).unwrap(), 1.0);
+        let dir = std::env::temp_dir().join(format!("spark_ml_nb_gauss_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        g_model.save(&dir).unwrap();
+        let loaded = NaiveBayesModel::load(&dir).unwrap();
+        assert_eq!(loaded.model_type(), NaiveBayesModelType::Gaussian);
+        assert_eq!(loaded.predict(&MlVector::Dense(vec![-4.8, -4.5])).unwrap(), 0.0);
+        assert_eq!(loaded.predict(&MlVector::Dense(vec![4.8, 4.5])).unwrap(), 1.0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mlp_gd_glr_binomial_probit_and_one_vs_rest_linear_svc() {
+        let samples = vec![
+            MlVector::Dense(vec![-2.0, -2.0]),
+            MlVector::Dense(vec![-1.5, -2.5]),
+            MlVector::Dense(vec![2.0, 2.0]),
+            MlVector::Dense(vec![2.5, 1.5]),
+        ];
+        let labels = vec![0.0, 0.0, 1.0, 1.0];
+
+        // MLP with gd solver
+        let mlp = MultilayerPerceptronClassifier::new()
+            .with_layers(vec![2, 3, 2])
+            .unwrap()
+            .with_solver("gd")
+            .with_step_size(0.5)
+            .with_max_iter(200)
+            .with_seed(7)
+            .fit(&samples, &labels)
+            .unwrap();
+        assert_eq!(mlp.predict(&MlVector::Dense(vec![-2.0, -2.0])).unwrap(), 0.0);
+        assert_eq!(mlp.predict(&MlVector::Dense(vec![2.0, 2.0])).unwrap(), 1.0);
+
+        // GLR Binomial + Probit
+        let glr = GeneralizedLinearRegression::new()
+            .with_family(GlrFamily::Binomial)
+            .with_link(GlrLink::Probit)
+            .with_reg_param(0.01)
+            .fit(&samples, &labels)
+            .unwrap();
+        assert!(glr.predict(&MlVector::Dense(vec![-2.0, -2.0])).unwrap() < 0.2);
+        assert!(glr.predict(&MlVector::Dense(vec![2.0, 2.0])).unwrap() > 0.8);
+
+        // OneVsRest with LinearSVC base classifier (3 classes) + save/load
+        let ovr_samples = vec![
+            MlVector::Dense(vec![3.0, 0.0, 0.0]),
+            MlVector::Dense(vec![2.5, 0.1, 0.0]),
+            MlVector::Dense(vec![0.0, 3.0, 0.0]),
+            MlVector::Dense(vec![0.1, 2.5, 0.0]),
+            MlVector::Dense(vec![0.0, 0.0, 3.0]),
+            MlVector::Dense(vec![0.0, 0.1, 2.5]),
+        ];
+        let ovr_labels = vec![0.0, 0.0, 1.0, 1.0, 2.0, 2.0];
+        let ovr = OneVsRest::new()
+            .with_base_classifier(OneVsRestBaseClassifier::LinearSVC(LinearSVC::new()))
+            .fit(&ovr_samples, &ovr_labels)
+            .unwrap();
+        assert_eq!(ovr.predict(&MlVector::Dense(vec![3.0, 0.0, 0.0])).unwrap(), 0.0);
+        assert_eq!(ovr.predict(&MlVector::Dense(vec![0.0, 3.0, 0.0])).unwrap(), 1.0);
+        assert_eq!(ovr.predict(&MlVector::Dense(vec![0.0, 0.0, 3.0])).unwrap(), 2.0);
+        let dir = std::env::temp_dir().join(format!("spark_ml_ovr_svc_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        ovr.save(&dir).unwrap();
+        let loaded_ovr = OneVsRestModel::load(&dir).unwrap();
+        assert_eq!(loaded_ovr.num_classes(), 3);
+        assert_eq!(loaded_ovr.predict(&MlVector::Dense(vec![0.0, 0.0, 3.0])).unwrap(), 2.0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cross_engine_spark_4_3_model_persistence_roundtrip() {
+        let spark_dir = std::path::Path::new("/tmp/spark43_ml_cross");
+        if !spark_dir.exists() {
+            return;
+        }
+        // Load all 5 models saved by Apache Spark 4.3.0
+        let lr = LinearRegressionModel::load(spark_dir.join("lr")).expect("load Spark LR");
+        assert!((lr.predict(&MlVector::Dense(vec![1.0, 1.0])).unwrap() - 3.0).abs() < 1e-3);
+
+        let km = KMeansModel::load(spark_dir.join("km_cos")).expect("load Spark KMeans cosine");
+        assert_eq!(km.distance_measure(), KMeansDistanceMeasure::Cosine);
+        assert_ne!(
+            km.predict(&MlVector::Dense(vec![1.0, 0.0])).unwrap(),
+            km.predict(&MlVector::Dense(vec![0.0, 1.0])).unwrap()
+        );
+
+        let nb = NaiveBayesModel::load(spark_dir.join("nb_gauss")).expect("load Spark NB gaussian");
+        assert_eq!(nb.model_type(), NaiveBayesModelType::Gaussian);
+        assert_eq!(nb.predict(&MlVector::Dense(vec![1.5, 0.0])).unwrap(), 0.0);
+        assert_eq!(nb.predict(&MlVector::Dense(vec![0.0, 1.5])).unwrap(), 1.0);
+
+        let svc = LinearSVCModel::load(spark_dir.join("svc_no_int")).expect("load Spark LinearSVC");
+        assert_eq!(svc.intercept(), 0.0);
+
+        let glr = GeneralizedLinearRegressionModel::load(spark_dir.join("glr_binom"))
+            .expect("load Spark GLR binomial+probit");
+        assert_eq!(glr.family(), GlrFamily::Binomial);
+        assert_eq!(glr.link(), GlrLink::Probit);
+
+        // Save models from spark-rust for Spark 4.3.0 to load back
+        let out_root = std::path::Path::new("/tmp/spark_rust_ml_cross");
+        let _ = std::fs::remove_dir_all(out_root);
+        lr.save(out_root.join("lr")).expect("save LR");
+        km.save(out_root.join("km_cos")).expect("save KMeans cosine");
+        nb.save(out_root.join("nb_gauss")).expect("save NB gaussian");
+        svc.save(out_root.join("svc_no_int")).expect("save LinearSVC");
+        glr.save(out_root.join("glr_binom")).expect("save GLR binomial");
     }
 }

@@ -10,10 +10,11 @@ use std::fmt;
 
 use crate::{MlVector, VectorError};
 
-/// GLM family (variance power p: V(mu) = mu^p).
+/// GLM family.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum GlrFamily {
     Gaussian,
+    Binomial,
     Poisson,
     Gamma,
     InverseGaussian,
@@ -24,6 +25,7 @@ impl GlrFamily {
     pub fn name(&self) -> &'static str {
         match self {
             GlrFamily::Gaussian => "gaussian",
+            GlrFamily::Binomial => "binomial",
             GlrFamily::Poisson => "poisson",
             GlrFamily::Gamma => "gamma",
             GlrFamily::InverseGaussian => "inverseGaussian",
@@ -34,6 +36,7 @@ impl GlrFamily {
     pub fn variance_power(&self) -> f64 {
         match self {
             GlrFamily::Gaussian => 0.0,
+            GlrFamily::Binomial => 0.0,
             GlrFamily::Poisson => 1.0,
             GlrFamily::Gamma => 2.0,
             GlrFamily::InverseGaussian => 3.0,
@@ -42,12 +45,19 @@ impl GlrFamily {
     }
 
     pub fn variance(&self, mu: f64) -> f64 {
-        mu.powf(self.variance_power())
+        match self {
+            GlrFamily::Binomial => {
+                let p = mu.clamp(1e-12, 1.0 - 1e-12);
+                p * (1.0 - p)
+            }
+            _ => mu.powf(self.variance_power()),
+        }
     }
 
     pub fn default_link(&self) -> GlrLink {
         match self {
             GlrFamily::Gaussian => GlrLink::Identity,
+            GlrFamily::Binomial => GlrLink::Logit,
             GlrFamily::Poisson => GlrLink::Log,
             GlrFamily::Gamma => GlrLink::Inverse,
             GlrFamily::InverseGaussian => GlrLink::InverseSquare,
@@ -64,6 +74,7 @@ pub enum GlrLink {
     Inverse,
     InverseSquare,
     Logit,
+    Probit,
     Cloglog,
     Sqrt,
 }
@@ -76,6 +87,7 @@ impl GlrLink {
             GlrLink::Inverse => "inverse",
             GlrLink::InverseSquare => "inverseSquare",
             GlrLink::Logit => "logit",
+            GlrLink::Probit => "probit",
             GlrLink::Cloglog => "cloglog",
             GlrLink::Sqrt => "sqrt",
         }
@@ -91,6 +103,10 @@ impl GlrLink {
             GlrLink::Logit => {
                 let p = mu.clamp(1e-12, 1.0 - 1e-12);
                 (p / (1.0 - p)).ln()
+            }
+            GlrLink::Probit => {
+                let p = mu.clamp(1e-12, 1.0 - 1e-12);
+                normal_inv_cdf(p)
             }
             GlrLink::Cloglog => {
                 let p = mu.clamp(1e-12, 1.0 - 1e-12);
@@ -108,6 +124,7 @@ impl GlrLink {
             GlrLink::Inverse => 1.0 / eta,
             GlrLink::InverseSquare => 1.0 / eta.sqrt().max(1e-12),
             GlrLink::Logit => 1.0 / (1.0 + (-eta).exp()),
+            GlrLink::Probit => normal_cdf(eta),
             GlrLink::Cloglog => 1.0 - (-eta.exp()).exp(),
             GlrLink::Sqrt => eta * eta,
         }
@@ -124,12 +141,80 @@ impl GlrLink {
                 let p = mu.clamp(1e-12, 1.0 - 1e-12);
                 1.0 / (p * (1.0 - p))
             }
+            GlrLink::Probit => {
+                let p = mu.clamp(1e-12, 1.0 - 1e-12);
+                let z = normal_inv_cdf(p);
+                let pdf = (-0.5 * z * z).exp() / (2.0 * std::f64::consts::PI).sqrt();
+                1.0 / pdf.max(1e-12)
+            }
             GlrLink::Cloglog => {
                 let p = mu.clamp(1e-12, 1.0 - 1e-12);
                 1.0 / ((1.0 - p).max(1e-300) * (-(1.0 - p).ln()).max(1e-300))
             }
             GlrLink::Sqrt => 1.0 / (2.0 * mu.max(1e-12).sqrt()),
         }
+    }
+}
+
+fn normal_cdf(x: f64) -> f64 {
+    // Abramowitz & Stegun 7.1.26 erf approximation (max error < 1.5e-7)
+    let z = x / std::f64::consts::SQRT_2;
+    let sign = if z < 0.0 { -1.0 } else { 1.0 };
+    let t = 1.0 / (1.0 + 0.3275911 * z.abs());
+    let poly = t
+        * (0.254829592
+            + t * (-0.284496736
+                + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))));
+    let erf = sign * (1.0 - poly * (-z * z).exp());
+    0.5 * (1.0 + erf)
+}
+
+fn normal_inv_cdf(p: f64) -> f64 {
+    // Peter Acklam's rational approximation for standard normal quantile
+    const A: [f64; 6] = [
+        -3.969683028665376e+01,
+        2.209460984245205e+02,
+        -2.759285104469687e+02,
+        1.383577518672690e+02,
+        -3.066479806614716e+01,
+        2.506628277459239e+00,
+    ];
+    const B: [f64; 5] = [
+        -5.447609879822406e+01,
+        1.615858368580409e+02,
+        -1.556989798598866e+02,
+        6.680131188771972e+01,
+        -1.328068155288572e+01,
+    ];
+    const C: [f64; 6] = [
+        -7.784894002430293e-03,
+        -3.223964580411365e-01,
+        -2.400758277161838e+00,
+        -2.549732539343734e+00,
+        4.374664141464968e+00,
+        2.938163982698783e+00,
+    ];
+    const D: [f64; 4] = [
+        7.784695709041462e-03,
+        3.224671290700398e-01,
+        2.445134137142996e+00,
+        3.754408661907416e+00,
+    ];
+    let p_low = 0.02425;
+    let p_high = 1.0 - p_low;
+    if p < p_low {
+        let q = (-2.0 * p.ln()).sqrt();
+        (((((C[0] * q + C[1]) * q + C[2]) * q + C[3]) * q + C[4]) * q + C[5])
+            / ((((D[0] * q + D[1]) * q + D[2]) * q + D[3]) * q + 1.0)
+    } else if p <= p_high {
+        let q = p - 0.5;
+        let r = q * q;
+        (((((A[0] * r + A[1]) * r + A[2]) * r + A[3]) * r + A[4]) * r + A[5]) * q
+            / (((((B[0] * r + B[1]) * r + B[2]) * r + B[3]) * r + B[4]) * r + 1.0)
+    } else {
+        let q = (-2.0 * (1.0 - p).ln()).sqrt();
+        -(((((C[0] * q + C[1]) * q + C[2]) * q + C[3]) * q + C[4]) * q + C[5])
+            / ((((D[0] * q + D[1]) * q + D[2]) * q + D[3]) * q + 1.0)
     }
 }
 
@@ -346,7 +431,11 @@ impl GeneralizedLinearRegression {
         let y_mean = labels.iter().sum::<f64>() / labels.len() as f64;
         let mut beta = vec![0.0_f64; width];
         if self.fit_intercept {
-            beta[0] = link.link(y_mean.max(1e-9));
+            let init_mu = match family {
+                GlrFamily::Binomial => y_mean.clamp(0.05, 0.95),
+                _ => y_mean.max(1e-9),
+            };
+            beta[0] = link.link(init_mu);
         }
         for _ in 0..self.max_iter.max(1) {
             // Build (X^T W X + reg I) and X^T W z.
@@ -828,6 +917,7 @@ impl GeneralizedLinearRegressionModel {
             dense
         };
         let family = match text("family").as_deref() {
+            Some("binomial") => GlrFamily::Binomial,
             Some("poisson") => GlrFamily::Poisson,
             Some("gamma") => GlrFamily::Gamma,
             Some("inverseGaussian") => GlrFamily::InverseGaussian,
@@ -844,6 +934,7 @@ impl GeneralizedLinearRegressionModel {
             Some("inverse") => GlrLink::Inverse,
             Some("inverseSquare") => GlrLink::InverseSquare,
             Some("logit") => GlrLink::Logit,
+            Some("probit") => GlrLink::Probit,
             Some("cloglog") => GlrLink::Cloglog,
             Some("sqrt") => GlrLink::Sqrt,
             _ => family.default_link(),

@@ -98,6 +98,7 @@ pub struct MultilayerPerceptronClassifier {
     max_iter: usize,
     seed: i64,
     step_size: f64,
+    solver: String,
 }
 
 impl Default for MultilayerPerceptronClassifier {
@@ -111,6 +112,7 @@ impl Default for MultilayerPerceptronClassifier {
             max_iter: 100,
             seed: 0,
             step_size: 0.03,
+            solver: "lbfgs".to_string(),
         }
     }
 }
@@ -156,6 +158,15 @@ impl MultilayerPerceptronClassifier {
     pub fn with_step_size(mut self, value: f64) -> Self {
         self.step_size = value;
         self
+    }
+
+    pub fn with_solver(mut self, solver: impl Into<String>) -> Self {
+        self.solver = solver.into();
+        self
+    }
+
+    pub fn solver(&self) -> &str {
+        &self.solver
     }
 
     pub fn layers(&self) -> &[usize] {
@@ -277,13 +288,20 @@ impl MultilayerPerceptronClassifier {
                 }
             }
             let t = (iteration + 1) as f64;
-            for index in 0..total {
-                adam_m[index] = 0.9 * adam_m[index] + 0.1 * grads[index];
-                adam_v[index] = 0.999 * adam_v[index] + 0.001 * grads[index] * grads[index];
-                let m_hat = adam_m[index] / (1.0 - 0.9_f64.powf(t));
-                let v_hat = adam_v[index] / (1.0 - 0.999_f64.powf(t));
-                velocity[index] = -learning_rate * m_hat / (v_hat.sqrt() + 1e-8);
-                weights[index] += velocity[index];
+            if self.solver.eq_ignore_ascii_case("gd") {
+                let gd_step = self.step_size / t.sqrt();
+                for index in 0..total {
+                    weights[index] -= gd_step * grads[index];
+                }
+            } else {
+                for index in 0..total {
+                    adam_m[index] = 0.9 * adam_m[index] + 0.1 * grads[index];
+                    adam_v[index] = 0.999 * adam_v[index] + 0.001 * grads[index] * grads[index];
+                    let m_hat = adam_m[index] / (1.0 - 0.9_f64.powf(t));
+                    let v_hat = adam_v[index] / (1.0 - 0.999_f64.powf(t));
+                    velocity[index] = -learning_rate * m_hat / (v_hat.sqrt() + 1e-8);
+                    weights[index] += velocity[index];
+                }
             }
         }
         Ok(MultilayerPerceptronClassificationModel {
