@@ -34,7 +34,12 @@ impl AnalyzerRule for SparkWindowRankTypesRule {
                 }
 
                 plan.map_expressions(|expression| {
-                    expression.transform_up(|expression| match expression {
+                    // A projected column keeps its name (and qualifier) once cast.
+                    let projected = match &expression {
+                        Expr::Column(column) if is_projection => Some(column.clone()),
+                        _ => None,
+                    };
+                    let result = expression.transform_up(|expression| match expression {
                         // Keep user casts and a previous analyzer pass intact.
                         // Skipping the subtree also makes this rewrite idempotent.
                         Expr::Cast(cast) => Ok(Transformed::new(
@@ -68,6 +73,12 @@ impl AnalyzerRule for SparkWindowRankTypesRule {
                             Transformed::yes(cast(Expr::Column(column), DataType::Int32)),
                         ),
                         other => Ok(Transformed::no(other)),
+                    })?;
+                    Ok(match projected {
+                        Some(column) if result.transformed => {
+                            result.update_data(|cast| cast.alias_qualified(column.relation, column.name))
+                        }
+                        _ => result,
                     })
                 })
             })?
