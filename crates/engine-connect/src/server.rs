@@ -535,6 +535,60 @@ fn decompress_plan(plan: &mut proto::Plan) -> Result<(), Status> {
     Ok(())
 }
 
+/// Replaces any client-compressed (ZSTD) plan carried inside an `AnalyzePlanRequest`.
+fn decompress_analyze_request(
+    analyze: &mut Option<proto::analyze_plan_request::Analyze>,
+) -> Result<(), Status> {
+    use proto::analyze_plan_request::Analyze;
+    match analyze.as_mut() {
+        Some(Analyze::Schema(query)) => {
+            if let Some(plan) = query.plan.as_mut() {
+                decompress_plan(plan)?;
+            }
+        }
+        Some(Analyze::Explain(query)) => {
+            if let Some(plan) = query.plan.as_mut() {
+                decompress_plan(plan)?;
+            }
+        }
+        Some(Analyze::TreeString(query)) => {
+            if let Some(plan) = query.plan.as_mut() {
+                decompress_plan(plan)?;
+            }
+        }
+        Some(Analyze::InputFiles(query)) => {
+            if let Some(plan) = query.plan.as_mut() {
+                decompress_plan(plan)?;
+            }
+        }
+        Some(Analyze::IsLocal(query)) => {
+            if let Some(plan) = query.plan.as_mut() {
+                decompress_plan(plan)?;
+            }
+        }
+        Some(Analyze::IsStreaming(query)) => {
+            if let Some(plan) = query.plan.as_mut() {
+                decompress_plan(plan)?;
+            }
+        }
+        Some(Analyze::SameSemantics(query)) => {
+            if let Some(plan) = query.target_plan.as_mut() {
+                decompress_plan(plan)?;
+            }
+            if let Some(plan) = query.other_plan.as_mut() {
+                decompress_plan(plan)?;
+            }
+        }
+        Some(Analyze::SemanticHash(query)) => {
+            if let Some(plan) = query.plan.as_mut() {
+                decompress_plan(plan)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 fn connect_status(error: ConnectError) -> Status {
     match error {
         ConnectError::UnsupportedPlan(message) => spark_status(tonic::Code::Unimplemented, message),
@@ -2159,8 +2213,11 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
 
     async fn execute_plan(
         &self,
-        request: Request<proto::ExecutePlanRequest>,
+        mut request: Request<proto::ExecutePlanRequest>,
     ) -> Result<Response<Self::ExecutePlanStream>, Status> {
+        if let Some(plan) = request.get_mut().plan.as_mut() {
+            decompress_plan(plan)?;
+        }
         if let Some(stream) = self.listener_bus_stream(&request)? {
             return Ok(Response::new(stream));
         }
@@ -2220,12 +2277,13 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
             .get::<Caller>()
             .cloned()
             .unwrap_or_default();
-        let request = request.into_inner();
+        let mut request = request.into_inner();
         let session = self.session(&caller, &request.session_id, request.user_context.as_ref())?;
         Self::validate_observed_session_id(
             &session,
             request.client_observed_server_side_session_id.as_deref(),
         )?;
+        decompress_analyze_request(&mut request.analyze)?;
         let result = match request.analyze {
             Some(proto::analyze_plan_request::Analyze::Schema(query)) => {
                 let plan = query
@@ -4041,6 +4099,204 @@ mod tests {
             };
             assert_eq!(local.is_local, expected, "{plan:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn analyze_and_execute_accept_zstd_compressed_plans() {
+        use prost::Message as _;
+        use proto::analyze_plan_request::{
+            Analyze, Explain, InputFiles, IsLocal, IsStreaming, SameSemantics, Schema,
+            SemanticHash, TreeString,
+        };
+        use proto::analyze_plan_response::Result;
+        use proto::spark_connect_service_server::SparkConnectService;
+        use tokio_stream::StreamExt;
+
+        let compress_relation = |relation: &proto::Relation| -> proto::Plan {
+            let encoded = relation.encode_to_vec();
+            let data = zstd::bulk::compress(&encoded, 1).expect("zstd compress");
+            proto::Plan {
+                op_type: Some(proto::plan::OpType::CompressedOperation(
+                    proto::plan::CompressedOperation {
+                        data,
+                        op_type: proto::plan::compressed_operation::OpType::Relation as i32,
+                        compression_codec: proto::CompressionCodec::Zstd as i32,
+                    },
+                )),
+            }
+        };
+
+        let server = SparkConnectServer::new();
+        let raw_relation = proto::Relation {
+            common: None,
+            rel_type: Some(proto::relation::RelType::Sql(proto::Sql {
+                query: "SELECT 14 AS age, CAST(NULL AS STRING) AS name".to_owned(),
+                ..Default::default()
+            })),
+        };
+        let compressed = compress_relation(&raw_relation);
+
+        let Result::Schema(schema) = analyze(
+            &server,
+            Analyze::Schema(Schema {
+                plan: Some(compressed.clone()),
+            }),
+        )
+        .await
+        else {
+            panic!("schema response expected");
+        };
+        assert!(schema.schema.is_some());
+
+        let Result::TreeString(tree) = analyze(
+            &server,
+            Analyze::TreeString(TreeString {
+                plan: Some(compressed.clone()),
+                level: None,
+            }),
+        )
+        .await
+        else {
+            panic!("treeString response expected");
+        };
+        assert!(tree.tree_string.contains("age: integer"));
+
+        let Result::Explain(explain) = analyze(
+            &server,
+            Analyze::Explain(Explain {
+                plan: Some(compressed.clone()),
+                explain_mode: 1,
+            }),
+        )
+        .await
+        else {
+            panic!("explain response expected");
+        };
+        assert!(!explain.explain_string.is_empty());
+
+        let Result::InputFiles(files) = analyze(
+            &server,
+            Analyze::InputFiles(InputFiles {
+                plan: Some(compressed.clone()),
+            }),
+        )
+        .await
+        else {
+            panic!("inputFiles response expected");
+        };
+        assert!(files.files.is_empty());
+
+        let Result::IsLocal(local) = analyze(
+            &server,
+            Analyze::IsLocal(IsLocal {
+                plan: Some(compressed.clone()),
+            }),
+        )
+        .await
+        else {
+            panic!("isLocal response expected");
+        };
+        assert!(!local.is_local);
+
+        let Result::IsStreaming(streaming) = analyze(
+            &server,
+            Analyze::IsStreaming(IsStreaming {
+                plan: Some(compressed.clone()),
+            }),
+        )
+        .await
+        else {
+            panic!("isStreaming response expected");
+        };
+        assert!(!streaming.is_streaming);
+
+        let raw_plan = proto::Plan {
+            op_type: Some(proto::plan::OpType::Root(raw_relation.clone())),
+        };
+        let Result::SameSemantics(same) = analyze(
+            &server,
+            Analyze::SameSemantics(SameSemantics {
+                target_plan: Some(compressed.clone()),
+                other_plan: Some(raw_plan.clone()),
+            }),
+        )
+        .await
+        else {
+            panic!("sameSemantics response expected");
+        };
+        assert!(same.result);
+
+        let Result::SemanticHash(hash_compressed) = analyze(
+            &server,
+            Analyze::SemanticHash(SemanticHash {
+                plan: Some(compressed.clone()),
+            }),
+        )
+        .await
+        else {
+            panic!("semanticHash response expected");
+        };
+        let Result::SemanticHash(hash_raw) = analyze(
+            &server,
+            Analyze::SemanticHash(SemanticHash {
+                plan: Some(raw_plan),
+            }),
+        )
+        .await
+        else {
+            panic!("semanticHash response expected");
+        };
+        assert_eq!(hash_compressed.result, hash_raw.result);
+
+        // Compressed ExecutePlan still preserves SQL error position formatting.
+        let bad_sql = proto::Relation {
+            common: None,
+            rel_type: Some(proto::relation::RelType::Sql(proto::Sql {
+                query: "SELECT missing_col FROM range(1)".to_owned(),
+                ..Default::default()
+            })),
+        };
+        let err = server
+            .execute_plan(Request::new(proto::ExecutePlanRequest {
+                session_id: "compressed-err".to_owned(),
+                plan: Some(compress_relation(&bad_sql)),
+                ..Default::default()
+            }))
+            .await
+            .err()
+            .expect("compressed bad SQL should fail");
+        assert!(
+            err.message().contains("UNRESOLVED_COLUMN"),
+            "unexpected error: {}",
+            err.message()
+        );
+        assert!(
+            err.message().contains("line 1 pos 7"),
+            "missing SQL error position for compressed plan: {}",
+            err.message()
+        );
+
+        // ExecutePlan succeeds on valid compressed plan.
+        let mut stream = server
+            .execute_plan(Request::new(proto::ExecutePlanRequest {
+                session_id: "compressed-ok".to_owned(),
+                plan: Some(compressed),
+                ..Default::default()
+            }))
+            .await
+            .expect("compressed plan execute")
+            .into_inner();
+        let mut saw_batch = false;
+        while let Some(item) = stream.next().await {
+            let resp = item.expect("response ok");
+            if matches!(
+                resp.response_type,
+                Some(proto::execute_plan_response::ResponseType::ArrowBatch(_))
+            ) {
+                saw_batch = true;
+            }
+        }
+        assert!(saw_batch);
     }
 }
 
