@@ -13,8 +13,13 @@ use std::hash::{BuildHasher, Hash, Hasher};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+pub mod distributed;
 pub mod generators;
 pub mod graph_loader;
+pub use distributed::{
+    BspExchangeStats, BspTransport, InProcessBspTransport, MessageCodec, TcpBspCluster,
+    TcpBspTransport,
+};
 pub use graph_loader::GraphLoader;
 mod shortest_paths;
 pub use shortest_paths::shortest_paths;
@@ -510,6 +515,7 @@ pub enum GraphError {
     },
     VertexRoutingTableUnavailable,
     Persistence(String),
+    DistributedTransport(String),
 }
 
 impl fmt::Display for GraphError {
@@ -602,6 +608,9 @@ impl fmt::Display for GraphError {
                 write!(f, "VertexRDD has no routing table; call with_edges first")
             }
             Self::Persistence(detail) => write!(f, "graph checkpoint failed: {detail}"),
+            Self::DistributedTransport(detail) => {
+                write!(f, "distributed graph transport failed: {detail}")
+            }
         }
     }
 }
@@ -691,6 +700,20 @@ impl<V, E> Graph<V, E> {
         }
         Self {
             vertices: vertex_map,
+            edges,
+            vertices_cached: cache_flag(true),
+            edges_cached: cache_flag(true),
+            checkpoint_files: Default::default(),
+            vertex_num_partitions: None,
+            vertex_routing_table: None,
+            edge_partition_ids: None,
+            edge_num_partitions: None,
+        }
+    }
+
+    pub(crate) fn from_raw_parts(vertices: BTreeMap<VertexId, V>, edges: Vec<Edge<E>>) -> Self {
+        Self {
+            vertices,
             edges,
             vertices_cached: cache_flag(true),
             edges_cached: cache_flag(true),
