@@ -5751,6 +5751,91 @@ mod tests {
         .await;
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
+
+    #[tokio::test]
+    async fn html_string_matches_spark_4_3_exact_output() {
+        use datafusion::arrow::array::AsArray;
+        use datafusion::arrow::ipc::reader::StreamReader;
+        use proto::spark_connect_service_server::SparkConnectService;
+        use tokio_stream::StreamExt;
+
+        let server = SparkConnectServer::new();
+        let session_id = "html-string-test".to_owned();
+
+        let run_html = |sql: &str, num_rows: i32, truncate: i32| {
+            let server = server.clone();
+            let session_id = session_id.clone();
+            let sql = sql.to_owned();
+            async move {
+                let mut stream = server
+                    .execute_plan(Request::new(proto::ExecutePlanRequest {
+                        session_id,
+                        plan: Some(relation_plan(proto::relation::RelType::HtmlString(
+                            Box::new(proto::HtmlString {
+                                input: Some(Box::new(proto::Relation {
+                                    common: None,
+                                    rel_type: Some(proto::relation::RelType::Sql(proto::Sql {
+                                        query: sql,
+                                        ..Default::default()
+                                    })),
+                                })),
+                                num_rows,
+                                truncate,
+                            }),
+                        ))),
+                        ..Default::default()
+                    }))
+                    .await
+                    .expect("HtmlString ok")
+                    .into_inner();
+                while let Some(item) = stream.next().await {
+                    let resp = item.expect("response ok");
+                    if let Some(proto::execute_plan_response::ResponseType::ArrowBatch(batch)) =
+                        resp.response_type
+                    {
+                        let mut reader = StreamReader::try_new(
+                            std::io::Cursor::new(&batch.data),
+                            None,
+                        )
+                        .expect("ipc reader");
+                        let schema = reader.schema();
+                        assert_eq!(schema.fields().len(), 1);
+                        assert_eq!(schema.field(0).name(), "html_string");
+                        assert!(!schema.field(0).is_nullable());
+                        let rec = reader.next().unwrap().expect("record batch");
+                        return rec.column(0).as_string::<i32>().value(0).to_owned();
+                    }
+                }
+                panic!("missing ArrowBatch for HtmlString");
+            }
+        };
+
+        let sample_sql = "SELECT * FROM VALUES (1, 'a<b>&\"''c'), (2, CAST(NULL AS STRING)), (3, '1234567890') AS t(id, `x<y>`)";
+        assert_eq!(
+            run_html(sample_sql, 20, 20).await,
+            "<table border='1'>\n<tr><th>id</th><th>x&lt;y&gt;</th></tr>\n<tr><td>1</td><td>a&lt;b&gt;&amp;&quot;'c</td></tr>\n<tr><td>2</td><td>NULL</td></tr>\n<tr><td>3</td><td>1234567890</td></tr>\n</table>\n"
+        );
+        assert_eq!(
+            run_html(sample_sql, 1, 20).await,
+            "<table border='1'>\n<tr><th>id</th><th>x&lt;y&gt;</th></tr>\n<tr><td>1</td><td>a&lt;b&gt;&amp;&quot;'c</td></tr>\n</table>\nonly showing top 1 row\n"
+        );
+        assert_eq!(
+            run_html(sample_sql, 2, 20).await,
+            "<table border='1'>\n<tr><th>id</th><th>x&lt;y&gt;</th></tr>\n<tr><td>1</td><td>a&lt;b&gt;&amp;&quot;'c</td></tr>\n<tr><td>2</td><td>NULL</td></tr>\n</table>\nonly showing top 2 rows\n"
+        );
+        assert_eq!(
+            run_html(sample_sql, 20, 5).await,
+            "<table border='1'>\n<tr><th>id</th><th>x&lt;y&gt;</th></tr>\n<tr><td>1</td><td>a&lt;...</td></tr>\n<tr><td>2</td><td>NULL</td></tr>\n<tr><td>3</td><td>12...</td></tr>\n</table>\n"
+        );
+        assert_eq!(
+            run_html(sample_sql, 20, 0).await,
+            "<table border='1'>\n<tr><th>id</th><th>x&lt;y&gt;</th></tr>\n<tr><td>1</td><td>a&lt;b&gt;&amp;&quot;'c</td></tr>\n<tr><td>2</td><td>NULL</td></tr>\n<tr><td>3</td><td>1234567890</td></tr>\n</table>\n"
+        );
+        assert_eq!(
+            run_html("SELECT id, `x<y>` FROM (SELECT 1 AS id, 'a' AS `x<y>`) WHERE id < 0", 20, 20).await,
+            "<table border='1'>\n<tr><th>id</th><th>x&lt;y&gt;</th></tr>\n</table>\n"
+        );
+    }
 }
 
 /// SQL text of a plan whose root is a SQL relation or SQL command.

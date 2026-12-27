@@ -829,6 +829,7 @@ fn restricted_relation_ok(relation: &proto::Relation) -> Result<(), ConnectError
             | R::ToDf(_)
             | R::WithColumnsRenamed(_)
             | R::ShowString(_)
+            | R::HtmlString(_)
             | R::Drop(_)
             | R::Tail(_)
             | R::WithColumns(_)
@@ -13830,6 +13831,39 @@ impl ConnectSession {
                     )?;
                     self.sql.read_batch(batch).map_err(ConnectError::Sql)
                 }
+                Some(proto::relation::RelType::HtmlString(html)) => {
+                    let max_rows = html.num_rows.max(0) as usize;
+                    let input = html.input.as_ref().ok_or_else(|| {
+                        ConnectError::UnsupportedPlan("HtmlString has no input".into())
+                    })?;
+                    let query = self.plan_relation(input).await?;
+                    let schema = query.arrow_schema();
+                    let fetch = max_rows.saturating_add(1);
+                    let batches = query.limit(0, Some(fetch))?.collect().await?;
+                    let batches = match self.sql.get_spark_config("spark.sql.session.timeZone") {
+                        Some(zone) => batches
+                            .iter()
+                            .map(|batch| with_display_zone(batch, &zone))
+                            .collect::<Result<Vec<_>, _>>()?,
+                        None => batches,
+                    };
+                    let output = format_html_string(
+                        schema.as_ref(),
+                        &batches,
+                        max_rows,
+                        html.truncate,
+                    )?;
+                    let schema = Arc::new(Schema::new(vec![Field::new(
+                        "html_string",
+                        ArrowDataType::Utf8,
+                        false,
+                    )]));
+                    let batch = RecordBatch::try_new(
+                        Arc::clone(&schema),
+                        vec![Arc::new(StringArray::from(vec![output]))],
+                    )?;
+                    self.sql.read_batch(batch).map_err(ConnectError::Sql)
+                }
                 Some(proto::relation::RelType::Describe(describe)) => {
                     let input = describe.input.as_ref().ok_or_else(|| {
                         ConnectError::UnsupportedPlan("StatDescribe has no input".into())
@@ -17691,6 +17725,89 @@ fn format_show_string(
     } else if has_more_data {
         let noun = if max_rows == 1 { "row" } else { "rows" };
         output.push_str(&format!("only showing top {max_rows} {noun}"));
+    }
+    Ok(output)
+}
+
+fn escape_html4(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn format_html_string(
+    schema: &Schema,
+    batches: &[RecordBatch],
+    max_rows: usize,
+    truncate: i32,
+) -> Result<String, ConnectError> {
+    let mut rows: Vec<Vec<String>> = vec![
+        schema
+            .fields()
+            .iter()
+            .map(|field| escape_meta_characters(field.name()))
+            .collect(),
+    ];
+    'batches: for batch in batches {
+        for row_index in 0..batch.num_rows() {
+            if rows.len() > max_rows.saturating_add(1) {
+                break 'batches;
+            }
+            let mut row = Vec::with_capacity(batch.num_columns());
+            for column in batch.columns() {
+                let text = escape_meta_characters(&spark_pretty_string(column, row_index)?);
+                let length = text.chars().count();
+                let text = if truncate > 0 && length > truncate as usize {
+                    if truncate < 4 {
+                        text.chars().take(truncate as usize).collect()
+                    } else {
+                        let mut prefix: String = text.chars().take(truncate as usize - 3).collect();
+                        prefix.push_str("...");
+                        prefix
+                    }
+                } else {
+                    text
+                };
+                row.push(text);
+            }
+            rows.push(row);
+        }
+    }
+    let has_more_data = rows.len() - 1 > max_rows;
+    rows.truncate(max_rows + 1);
+
+    let mut output = String::from("<table border='1'>\n");
+    output.push_str("<tr><th>");
+    output.push_str(
+        &rows[0]
+            .iter()
+            .map(|cell| escape_html4(cell))
+            .collect::<Vec<_>>()
+            .join("</th><th>"),
+    );
+    output.push_str("</th></tr>\n");
+    for row in &rows[1..] {
+        output.push_str("<tr><td>");
+        output.push_str(
+            &row.iter()
+                .map(|cell| escape_html4(cell))
+                .collect::<Vec<_>>()
+                .join("</td><td>"),
+        );
+        output.push_str("</td></tr>\n");
+    }
+    output.push_str("</table>\n");
+    if has_more_data {
+        let noun = if max_rows == 1 { "row" } else { "rows" };
+        output.push_str(&format!("only showing top {max_rows} {noun}\n"));
     }
     Ok(output)
 }
