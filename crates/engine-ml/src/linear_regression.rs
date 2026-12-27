@@ -19,6 +19,7 @@ pub(crate) const MAX_FEATURES: usize = 2048;
 pub struct LinearRegression {
     fit_intercept: bool,
     reg_param: f64,
+    standardization: bool,
 }
 
 impl Default for LinearRegression {
@@ -32,11 +33,19 @@ impl LinearRegression {
         Self {
             fit_intercept: true,
             reg_param: 0.0,
+            standardization: true,
         }
     }
 
     pub fn with_fit_intercept(mut self, fit_intercept: bool) -> Self {
         self.fit_intercept = fit_intercept;
+        self
+    }
+
+    /// Whether to standardize features before applying L2 regularization
+    /// (matches Spark MLlib `LinearRegression.standardization`, default `true`).
+    pub fn with_standardization(mut self, standardization: bool) -> Self {
+        self.standardization = standardization;
         self
     }
 
@@ -51,6 +60,10 @@ impl LinearRegression {
 
     pub fn fit_intercept(&self) -> bool {
         self.fit_intercept
+    }
+
+    pub fn standardization(&self) -> bool {
+        self.standardization
     }
 
     pub fn reg_param(&self) -> f64 {
@@ -100,6 +113,10 @@ impl LinearRegression {
         let intercept_index = self.fit_intercept.then_some(feature_count);
         let mut total_weight = 0.0;
         let mut usable_rows = 0usize;
+        let mut x_mean = vec![0.0_f64; feature_count];
+        let mut x_m2 = vec![0.0_f64; feature_count];
+        let mut y_mean = 0.0_f64;
+        let mut y_m2 = 0.0_f64;
 
         for row in 0..features.len() {
             let vector = &features[row];
@@ -136,23 +153,25 @@ impl LinearRegression {
                     index: Some(index),
                 });
             }
+            let prev_weight = total_weight;
             total_weight += weight;
             if weight == 0.0 {
                 continue;
             }
+            let dy = labels[row] - y_mean;
+            y_mean += (weight / total_weight) * dy;
+            y_m2 += weight * dy * (labels[row] - y_mean);
+            let dense_vals = vector.to_dense();
+            for j in 0..feature_count {
+                let dx = dense_vals[j] - x_mean[j];
+                x_mean[j] += (weight / total_weight) * dx;
+                x_m2[j] += weight * dx * (dense_vals[j] - x_mean[j]);
+            }
+            let _ = prev_weight;
             let scale = weight.sqrt();
             let mut design_row = vec![0.0; dimension];
-            match vector {
-                MlVector::Dense(values) => {
-                    for (index, value) in values.iter().enumerate() {
-                        design_row[index] = value * scale;
-                    }
-                }
-                MlVector::Sparse(sparse) => {
-                    for (&index, &value) in sparse.indices().iter().zip(sparse.values()) {
-                        design_row[index] = value * scale;
-                    }
-                }
+            for (index, value) in dense_vals.iter().enumerate() {
+                design_row[index] = value * scale;
             }
             if let Some(intercept) = intercept_index {
                 design_row[intercept] = scale;
@@ -173,11 +192,25 @@ impl LinearRegression {
         }
 
         if self.reg_param > 0.0 {
-            let penalty = self.reg_param.sqrt();
+            let y_std = (y_m2 / total_weight).max(0.0).sqrt();
+            let effective_reg = if y_std > 0.0 {
+                self.reg_param / y_std
+            } else {
+                self.reg_param
+            };
+            let base_penalty = (total_weight * effective_reg).sqrt();
             for feature in 0..feature_count {
-                let mut row = vec![0.0; dimension];
-                row[feature] = penalty;
-                qr.push_row(&mut row, 0.0);
+                let feat_scale = if self.standardization {
+                    (x_m2[feature] / total_weight).max(0.0).sqrt()
+                } else {
+                    1.0
+                };
+                let penalty = base_penalty * feat_scale;
+                if penalty > 0.0 {
+                    let mut row = vec![0.0; dimension];
+                    row[feature] = penalty;
+                    qr.push_row(&mut row, 0.0);
+                }
             }
         }
 

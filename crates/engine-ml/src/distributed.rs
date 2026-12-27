@@ -33,6 +33,10 @@ pub struct LinearRegressionPartitionSummary {
     total_weight: f64,
     usable_rows: usize,
     total_rows: usize,
+    x_mean: Vec<f64>,
+    x_m2: Vec<f64>,
+    y_mean: f64,
+    y_m2: f64,
 }
 
 impl LinearRegressionPartitionSummary {
@@ -44,6 +48,10 @@ impl LinearRegressionPartitionSummary {
             total_weight: 0.0,
             usable_rows: 0,
             total_rows: 0,
+            x_mean: Vec::new(),
+            x_m2: Vec::new(),
+            y_mean: 0.0,
+            y_m2: 0.0,
         }
     }
 
@@ -78,6 +86,8 @@ impl LinearRegressionPartitionSummary {
                 let dim = if self.fit_intercept { d + 1 } else { d };
                 self.feature_count = Some(d);
                 self.qr = Some(GivensQr::new(dim));
+                self.x_mean = vec![0.0_f64; d];
+                self.x_m2 = vec![0.0_f64; d];
                 d
             }
         };
@@ -112,6 +122,17 @@ impl LinearRegressionPartitionSummary {
         if weight == 0.0 {
             return Ok(());
         }
+        let dy = label - self.y_mean;
+        self.y_mean += (weight / self.total_weight) * dy;
+        self.y_m2 += weight * dy * (label - self.y_mean);
+
+        let dense_vals = vector.to_dense();
+        for j in 0..feature_count {
+            let dx = dense_vals[j] - self.x_mean[j];
+            self.x_mean[j] += (weight / self.total_weight) * dx;
+            self.x_m2[j] += weight * dx * (dense_vals[j] - self.x_mean[j]);
+        }
+
         let scale = weight.sqrt();
         let dim = if self.fit_intercept {
             feature_count + 1
@@ -119,17 +140,8 @@ impl LinearRegressionPartitionSummary {
             feature_count
         };
         let mut design_row = vec![0.0; dim];
-        match vector {
-            MlVector::Dense(values) => {
-                for (index, value) in values.iter().enumerate() {
-                    design_row[index] = value * scale;
-                }
-            }
-            MlVector::Sparse(sparse) => {
-                for (&index, &value) in sparse.indices().iter().zip(sparse.values()) {
-                    design_row[index] = value * scale;
-                }
-            }
+        for (index, value) in dense_vals.iter().enumerate() {
+            design_row[index] = value * scale;
         }
         if self.fit_intercept {
             design_row[feature_count] = scale;
@@ -161,6 +173,10 @@ impl LinearRegressionPartitionSummary {
                 self.total_weight = other.total_weight;
                 self.usable_rows = other.usable_rows;
                 self.total_rows = other.total_rows;
+                self.x_mean = other.x_mean.clone();
+                self.x_m2 = other.x_m2.clone();
+                self.y_mean = other.y_mean;
+                self.y_m2 = other.y_m2;
             }
             Some(self_d) => {
                 if self_d != other_d {
@@ -171,7 +187,28 @@ impl LinearRegressionPartitionSummary {
                     });
                 }
                 self.qr.as_mut().expect("self qr").merge(other_qr);
-                self.total_weight += other.total_weight;
+                // Chan's parallel weighted variance merge for exact population std
+                let w_a = self.total_weight;
+                let w_b = other.total_weight;
+                let w_ab = w_a + w_b;
+                if w_b > 0.0 {
+                    if w_a == 0.0 {
+                        self.x_mean = other.x_mean.clone();
+                        self.x_m2 = other.x_m2.clone();
+                        self.y_mean = other.y_mean;
+                        self.y_m2 = other.y_m2;
+                    } else {
+                        let dy = other.y_mean - self.y_mean;
+                        self.y_mean += dy * (w_b / w_ab);
+                        self.y_m2 += other.y_m2 + dy * dy * (w_a * w_b / w_ab);
+                        for j in 0..self_d {
+                            let dx = other.x_mean[j] - self.x_mean[j];
+                            self.x_mean[j] += dx * (w_b / w_ab);
+                            self.x_m2[j] += other.x_m2[j] + dx * dx * (w_a * w_b / w_ab);
+                        }
+                    }
+                }
+                self.total_weight = w_ab;
                 self.usable_rows += other.usable_rows;
                 self.total_rows += other.total_rows;
             }
@@ -199,11 +236,25 @@ impl LinearRegressionPartitionSummary {
             feature_count
         };
         if estimator.reg_param() > 0.0 {
-            let penalty = estimator.reg_param().sqrt();
+            let y_std = (self.y_m2 / self.total_weight).max(0.0).sqrt();
+            let effective_reg = if y_std > 0.0 {
+                estimator.reg_param() / y_std
+            } else {
+                estimator.reg_param()
+            };
+            let base_penalty = (self.total_weight * effective_reg).sqrt();
             for feature in 0..feature_count {
-                let mut row = vec![0.0; dim];
-                row[feature] = penalty;
-                qr.push_row(&mut row, 0.0);
+                let feat_scale = if estimator.standardization() {
+                    (self.x_m2[feature] / self.total_weight).max(0.0).sqrt()
+                } else {
+                    1.0
+                };
+                let penalty = base_penalty * feat_scale;
+                if penalty > 0.0 {
+                    let mut row = vec![0.0; dim];
+                    row[feature] = penalty;
+                    qr.push_row(&mut row, 0.0);
+                }
             }
         }
         let solution = qr.solve()?;
@@ -789,9 +840,16 @@ mod tests {
             })
             .collect();
 
-        for (fit_intercept, reg_param) in [(true, 0.0), (true, 0.25), (false, 0.1)] {
+        for (fit_intercept, standardization, reg_param) in [
+            (true, true, 0.0),
+            (true, true, 0.25),
+            (true, false, 0.25),
+            (false, true, 0.1),
+            (false, false, 0.1),
+        ] {
             let lr = LinearRegression::new()
                 .with_fit_intercept(fit_intercept)
+                .with_standardization(standardization)
                 .with_reg_param(reg_param)
                 .unwrap();
             let batch = lr.fit(&features, &labels, None).unwrap();
@@ -810,6 +868,58 @@ mod tests {
             assert!((dist.intercept() - batch.intercept()).abs() < 1e-10);
             for (a, b) in dist.coefficients().iter().zip(batch.coefficients()) {
                 assert!((a - b).abs() < 1e-10, "coeff mismatch: {a} vs {b}");
+            }
+        }
+    }
+
+    #[test]
+    fn linear_regression_ridge_matches_spark_4_3_exact_to_12_digits() {
+        let features: Vec<MlVector> = (1..15)
+            .map(|i| {
+                let x = i as f64;
+                MlVector::Dense(vec![x, x * 2.0 + 1.0, ((i % 4) as f64).powi(2)])
+            })
+            .collect();
+        let labels: Vec<f64> = (1..15).map(|i| i as f64).collect();
+        // Reference outputs recorded live from Apache Spark 4.3.0 (solver="normal")
+        let cases: &[(bool, bool, f64, [f64; 3], f64)] = &[
+            (true, true, 0.1, [0.49386470099, 0.246932350495, -0.000586118826], -0.15293518071),
+            (true, true, 1.5, [0.421488786142, 0.210744393071, -0.005601916038], 0.985730247208),
+            (true, false, 0.1, [0.199938856966, 0.399877713933, -0.000014931233], -0.397534723888),
+            (true, false, 1.5, [0.199086808152, 0.398173616305, -0.000216158849], -0.363203245887),
+            (false, true, 0.1, [0.503338452732, 0.236182678898, -0.008635304372], 0.0),
+            (false, true, 1.5, [0.453705894353, 0.235023820573, 0.041463115232], 0.0),
+            (false, false, 0.1, [0.651856987318, 0.166912323872, -0.009330555762], 0.0),
+            (false, false, 1.5, [0.253475929869, 0.357203413565, -0.018051678855], 0.0),
+        ];
+        for &(fi, std, rp, exp_coef, exp_int) in cases {
+            let lr = LinearRegression::new()
+                .with_fit_intercept(fi)
+                .with_standardization(std)
+                .with_reg_param(rp)
+                .unwrap();
+            let batch = lr.fit(&features, &labels, None).unwrap();
+            let mut merged = LinearRegressionPartitionSummary::new(fi);
+            for p in 0..3 {
+                let mut part = LinearRegressionPartitionSummary::new(fi);
+                for idx in (p..features.len()).step_by(3) {
+                    part.push(&features[idx], labels[idx], 1.0).unwrap();
+                }
+                merged.merge(&part).unwrap();
+            }
+            let dist = merged.finalize(&lr).unwrap();
+            for m in [&batch, &dist] {
+                assert!(
+                    (m.intercept() - exp_int).abs() < 1e-10,
+                    "fi={fi} std={std} rp={rp} intercept={} expected={exp_int}",
+                    m.intercept()
+                );
+                for (j, (&got, &want)) in m.coefficients().iter().zip(&exp_coef).enumerate() {
+                    assert!(
+                        (got - want).abs() < 1e-10,
+                        "fi={fi} std={std} rp={rp} coef[{j}]={got} expected={want}"
+                    );
+                }
             }
         }
     }

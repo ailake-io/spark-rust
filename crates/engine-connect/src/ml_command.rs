@@ -738,6 +738,9 @@ async fn distributed_fit_linear_regression(
     if let Some(fit_intercept) = param_bool(params, "fitIntercept") {
         lr = lr.with_fit_intercept(fit_intercept);
     }
+    if let Some(standardization) = param_bool(params, "standardization") {
+        lr = lr.with_standardization(standardization);
+    }
     let schema = query.arrow_schema();
     let feat_idx = schema.index_of(features_col)?;
     let label_idx = schema.index_of(label_col)?;
@@ -2760,6 +2763,9 @@ impl ConnectSession {
                 }
                 if let Some(fit_intercept) = param_bool(params, "fitIntercept") {
                     lr = lr.with_fit_intercept(fit_intercept);
+                }
+                if let Some(standardization) = param_bool(params, "standardization") {
+                    lr = lr.with_standardization(standardization);
                 }
                 FittedMlModel::LinearRegression(lr.fit(&features, &labels, None).map_err(|e| {
                     ConnectError::Sql(datafusion::common::DataFusionError::Execution(
