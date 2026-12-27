@@ -2491,18 +2491,18 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
                     .await
                     .map_err(connect_status)?;
                 let same_semantics = match (
-                    canonicalize_semantics_plan(target_plan),
-                    canonicalize_semantics_plan(other_plan),
+                    semantics_fingerprint(target_plan, target.logical_plan()),
+                    semantics_fingerprint(other_plan, other.logical_plan()),
                 ) {
-                    (Some(target), Some(other)) => target == other,
+                    (SemanticsFingerprint::Canonical(a), SemanticsFingerprint::Canonical(b)) => {
+                        a == b
+                    }
+                    (SemanticsFingerprint::NonDeterministic, _)
+                    | (_, SemanticsFingerprint::NonDeterministic) => false,
                     _ => target.logical_plan() == other.logical_plan() && target_plan == other_plan,
                 };
                 proto::analyze_plan_response::Result::SameSemantics(
                     proto::analyze_plan_response::SameSemantics {
-                        // For a deliberately small subset, normalize Catalyst's cosmetic
-                        // relation IDs, origins, projection aliases, and simple join inputs.
-                        // Unknown plans keep the conservative structural check because
-                        // DataFusion's TableScan equality can ignore its provider.
                         result: same_semantics,
                     },
                 )
@@ -2518,15 +2518,21 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
                     .await
                     .map_err(connect_status)?;
                 let mut hasher = std::collections::hash_map::DefaultHasher::new();
-                if let Some(canonical) = canonicalize_semantics_plan(plan) {
-                    std::hash::Hash::hash(&canonical.encode_to_vec(), &mut hasher);
-                } else {
-                    std::hash::Hash::hash(query.logical_plan(), &mut hasher);
+                match semantics_fingerprint(plan, query.logical_plan()) {
+                    SemanticsFingerprint::Canonical(bytes) => {
+                        std::hash::Hash::hash(&bytes, &mut hasher);
+                    }
+                    SemanticsFingerprint::NonDeterministic => {
+                        std::hash::Hash::hash(Uuid::new_v4().as_bytes(), &mut hasher);
+                    }
+                    SemanticsFingerprint::Fallback => {
+                        std::hash::Hash::hash(query.logical_plan(), &mut hasher);
+                    }
                 }
                 proto::analyze_plan_response::Result::SemanticHash(
                     proto::analyze_plan_response::SemanticHash {
                         // Spark's Catalyst hashCode is not reproduced here;
-                        // this value is consistent with native structural equality.
+                        // this value is consistent with native semantic equality.
                         result: std::hash::Hasher::finish(&hasher) as i32,
                     },
                 )
@@ -3151,19 +3157,78 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
     }
 }
 
-/// Canonicalizes a safe subset of Connect plans for Catalyst-like semantic
-/// comparison. Unknown relation or expression forms return `None` so callers
-/// retain the conservative exact-plan behavior.
-fn canonicalize_semantics_plan(plan: &proto::Plan) -> Option<proto::Plan> {
-    let mut normalized = plan.clone();
-    match normalized.op_type.as_mut()? {
-        proto::plan::OpType::Root(root) => normalize_semantics_relation(root)?,
-        _ => return None,
-    }
-    Some(normalized)
+enum SemanticsFingerprint {
+    Canonical(Vec<u8>),
+    NonDeterministic,
+    Fallback,
 }
 
-fn normalize_semantics_relation(relation: &mut proto::Relation) -> Option<()> {
+fn semantics_fingerprint(
+    plan: &proto::Plan,
+    logical_plan: &datafusion::logical_expr::LogicalPlan,
+) -> SemanticsFingerprint {
+    match canonicalize_semantics_plan(plan) {
+        Some(SemanticsProtoKey::Canonical(normalized)) => {
+            let mut bytes = b"proto:".to_vec();
+            bytes.extend_from_slice(&normalized.encode_to_vec());
+            SemanticsFingerprint::Canonical(bytes)
+        }
+        Some(SemanticsProtoKey::NonDeterministic) => SemanticsFingerprint::NonDeterministic,
+        None => {
+            if is_sql_root_plan(plan) {
+                match canonical_logical_plan_key(logical_plan) {
+                    LogicalPlanKey::Canonical(key) => {
+                        let mut bytes = b"sql-lp:".to_vec();
+                        bytes.extend_from_slice(key.as_bytes());
+                        SemanticsFingerprint::Canonical(bytes)
+                    }
+                    LogicalPlanKey::NonDeterministic => SemanticsFingerprint::NonDeterministic,
+                    LogicalPlanKey::Unsupported => SemanticsFingerprint::Fallback,
+                }
+            } else {
+                SemanticsFingerprint::Fallback
+            }
+        }
+    }
+}
+
+fn is_sql_root_plan(plan: &proto::Plan) -> bool {
+    matches!(
+        plan.op_type.as_ref(),
+        Some(proto::plan::OpType::Root(proto::Relation {
+            rel_type: Some(proto::relation::RelType::Sql(_)),
+            ..
+        }))
+    )
+}
+
+enum SemanticsProtoKey {
+    Canonical(proto::Plan),
+    NonDeterministic,
+}
+
+/// Canonicalizes Connect plans for Catalyst-like semantic comparison:
+/// strips cosmetic IDs/aliases, normalizes join qualifier aliases by side,
+/// flattens/sorts commutative expressions (`and`, `or`, `+`, `*`, `&`, `|`, `^`),
+/// normalizes symmetric/flipped comparisons (`=`, `!=`, `<=>`, `>`/`<`, `>=`/`<=`),
+/// and marks unseeded random expressions as non-deterministic.
+fn canonicalize_semantics_plan(plan: &proto::Plan) -> Option<SemanticsProtoKey> {
+    let mut normalized = plan.clone();
+    match normalized.op_type.as_mut()? {
+        proto::plan::OpType::Root(root) => {
+            let (deterministic, _) = normalize_semantics_relation(root)?;
+            if !deterministic {
+                return Some(SemanticsProtoKey::NonDeterministic);
+            }
+        }
+        _ => return None,
+    }
+    Some(SemanticsProtoKey::Canonical(normalized))
+}
+
+fn normalize_semantics_relation(
+    relation: &mut proto::Relation,
+) -> Option<(bool, HashMap<String, String>)> {
     use proto::relation::RelType as RelationType;
 
     relation.common = None;
@@ -3173,122 +3238,263 @@ fn normalize_semantics_relation(relation: &mut proto::Relation) -> Option<()> {
         | RelationType::LocalRelation(_)
         | RelationType::CachedLocalRelation(_)
         | RelationType::CachedRemoteRelation(_)
-        | RelationType::Read(_) => Some(()),
-        RelationType::SubqueryAlias(alias) => normalize_semantics_relation(alias.input.as_mut()?),
-        RelationType::ToDf(to_df) => normalize_semantics_relation(to_df.input.as_mut()?),
-        RelationType::Limit(limit) => normalize_semantics_relation(limit.input.as_mut()?),
-        RelationType::Sort(sort) => {
-            normalize_semantics_relation(sort.input.as_mut()?)?;
-            for order in &mut sort.order {
-                normalize_semantics_expression(order.child.as_mut()?)?;
+        | RelationType::Read(_) => Some((true, HashMap::new())),
+        RelationType::SubqueryAlias(alias) => {
+            let alias_name = alias.alias.to_ascii_lowercase();
+            let mut inner = *alias.input.take()?;
+            let (det, mut aliases) = normalize_semantics_relation(&mut inner)?;
+            aliases.insert(alias_name, String::new());
+            *relation = inner;
+            Some((det, aliases))
+        }
+        RelationType::ToDf(to_df) => {
+            let (det, aliases) = normalize_semantics_relation(to_df.input.as_mut()?)?;
+            // Renaming output columns via toDF is cosmetic in Catalyst canonicalization.
+            for name in &mut to_df.column_names {
+                name.clear();
             }
-            Some(())
+            Some((det, aliases))
+        }
+        RelationType::Deduplicate(dedup) => {
+            let (det, aliases) = normalize_semantics_relation(dedup.input.as_mut()?)?;
+            if dedup.column_names.is_empty() && dedup.within_watermark != Some(true) {
+                dedup.all_columns_as_keys = Some(true);
+            }
+            Some((det, aliases))
+        }
+        RelationType::Limit(limit) => normalize_semantics_relation(limit.input.as_mut()?),
+        RelationType::Offset(offset) => normalize_semantics_relation(offset.input.as_mut()?),
+        RelationType::Sort(sort) => {
+            let (mut det, aliases) = normalize_semantics_relation(sort.input.as_mut()?)?;
+            for order in &mut sort.order {
+                det &= normalize_semantics_expression(order.child.as_mut()?, &aliases)?;
+            }
+            Some((det, aliases))
         }
         RelationType::Aggregate(aggregate) => {
-            normalize_semantics_relation(aggregate.input.as_mut()?)?;
+            let (mut det, aliases) = normalize_semantics_relation(aggregate.input.as_mut()?)?;
             for expression in aggregate
                 .grouping_expressions
                 .iter_mut()
                 .chain(aggregate.aggregate_expressions.iter_mut())
             {
-                normalize_semantics_expression(expression)?;
+                det &= normalize_semantics_expression(expression, &aliases)?;
             }
-            Some(())
+            Some((det, HashMap::new()))
         }
         RelationType::Project(project) => {
-            if let Some(input) = project.input.as_mut() {
-                normalize_semantics_relation(input)?;
-            }
+            let (mut det, aliases) = match project.input.as_mut() {
+                Some(input) => normalize_semantics_relation(input)?,
+                None => (true, HashMap::new()),
+            };
             for expression in &mut project.expressions {
-                normalize_semantics_expression(expression)?;
+                det &= normalize_semantics_expression(expression, &aliases)?;
             }
-            Some(())
+            Some((det, HashMap::new()))
         }
         RelationType::Filter(filter) => {
-            normalize_semantics_relation(filter.input.as_mut()?)?;
-            normalize_semantics_expression(filter.condition.as_mut()?)?;
-            Some(())
+            let (mut det, aliases) = normalize_semantics_relation(filter.input.as_mut()?)?;
+            det &= normalize_semantics_expression(filter.condition.as_mut()?, &aliases)?;
+            Some((det, aliases))
         }
         RelationType::Join(join) => {
-            normalize_semantics_relation(join.left.as_mut()?)?;
-            normalize_semantics_relation(join.right.as_mut()?)?;
-            if let Some(condition) = join.join_condition.as_mut() {
-                normalize_semantics_expression(condition)?;
+            let (det_left, left_aliases) = normalize_semantics_relation(join.left.as_mut()?)?;
+            let (det_right, right_aliases) = normalize_semantics_relation(join.right.as_mut()?)?;
+            let mut join_aliases = HashMap::new();
+            for (alias, target) in left_aliases {
+                let mapped = if target.is_empty() {
+                    "#0".to_owned()
+                } else {
+                    format!("#0.{target}")
+                };
+                join_aliases.insert(alias, mapped);
             }
-            Some(())
+            for (alias, target) in right_aliases {
+                let mapped = if target.is_empty() {
+                    "#1".to_owned()
+                } else {
+                    format!("#1.{target}")
+                };
+                join_aliases.insert(alias, mapped);
+            }
+            let mut det = det_left && det_right;
+            if let Some(condition) = join.join_condition.as_mut() {
+                det &= normalize_semantics_expression(condition, &join_aliases)?;
+            }
+            Some((det, join_aliases))
+        }
+        RelationType::SetOp(set_op) => {
+            let (det_left, _) = normalize_semantics_relation(set_op.left_input.as_mut()?)?;
+            let (det_right, _) = normalize_semantics_relation(set_op.right_input.as_mut()?)?;
+            Some((det_left && det_right, HashMap::new()))
         }
         _ => None,
     }
 }
 
-fn normalize_semantics_expression(expression: &mut proto::Expression) -> Option<()> {
+/// Normalizes a Connect expression in place.
+/// Returns `Some(true)` if deterministic, `Some(false)` if unseeded non-deterministic,
+/// or `None` if unsupported for canonicalization.
+fn normalize_semantics_expression(
+    expression: &mut proto::Expression,
+    aliases: &HashMap<String, String>,
+) -> Option<bool> {
     use proto::expression::ExprType as ExpressionType;
 
     expression.common = None;
     match expression.expr_type.as_mut()? {
-        ExpressionType::Literal(_) => Some(()),
+        ExpressionType::Literal(_) => Some(true),
         ExpressionType::UnresolvedAttribute(attribute) => {
             attribute.plan_id = None;
-            Some(())
+            attribute.unparsed_identifier =
+                rewrite_qualified_identifier(&attribute.unparsed_identifier, aliases);
+            Some(true)
         }
         ExpressionType::Alias(alias) => {
-            normalize_semantics_expression(alias.expr.as_mut()?)?;
-            // Catalyst's Alias.doCanonicalize removes display name and metadata.
-            alias.name.clear();
-            alias.metadata = None;
-            Some(())
+            let mut inner = *alias.expr.take()?;
+            let det = normalize_semantics_expression(&mut inner, aliases)?;
+            // Catalyst's Alias.doCanonicalize drops cosmetic names and metadata;
+            // unwrapping aligns aliased and unaliased expressions.
+            *expression = inner;
+            Some(det)
         }
         ExpressionType::UnresolvedFunction(function) => {
+            if is_unseeded_random_proto(function) {
+                return Some(false);
+            }
+            let mut det = true;
             for argument in &mut function.arguments {
-                normalize_semantics_expression(argument)?;
+                det &= normalize_semantics_expression(argument, aliases)?;
             }
-            if let Some(arguments) = canonicalize_commutative_arguments(function) {
-                function.arguments = arguments;
+            if !det {
+                return Some(false);
             }
-            Some(())
+            canonicalize_proto_function(function);
+            Some(true)
         }
         ExpressionType::Cast(cast) => {
-            normalize_semantics_expression(cast.expr.as_mut()?)?;
-            Some(())
+            normalize_semantics_expression(cast.expr.as_mut()?, aliases)
         }
         _ => None,
     }
 }
 
-/// Catalyst canonicalizes deterministic AND/OR trees and symmetric equality
-/// comparisons. Connect preserves source argument order, so reproduce that
-/// behavior only for a small deterministic expression subset. Unknown
-/// functions (including random/UDFs) keep their original order.
-fn canonicalize_commutative_arguments(
-    function: &proto::expression::UnresolvedFunction,
-) -> Option<Vec<proto::Expression>> {
-    let operator = function.function_name.to_ascii_lowercase();
-    if function.is_user_defined_function || function.is_distinct || function.arguments.len() != 2 {
-        return None;
+fn rewrite_qualified_identifier(identifier: &str, aliases: &HashMap<String, String>) -> String {
+    let trimmed = identifier.trim();
+    if let Some((qual, rest)) = trimmed.split_once('.') {
+        let bare_qual = qual.trim_matches('`').to_ascii_lowercase();
+        if let Some(mapped) = aliases.get(&bare_qual) {
+            if mapped.is_empty() {
+                return rest.to_owned();
+            }
+            return format!("{mapped}.{rest}");
+        }
+    }
+    trimmed.to_owned()
+}
+
+fn is_unseeded_random_proto(function: &proto::expression::UnresolvedFunction) -> bool {
+    if function.is_user_defined_function {
+        return false;
+    }
+    let name = function.function_name.to_ascii_lowercase();
+    match name.as_str() {
+        "rand" | "randn" | "random" | "uuid" => function.arguments.is_empty(),
+        "randstr" => function.arguments.len() < 2,
+        "uniform" => function.arguments.len() < 3,
+        _ => false,
+    }
+}
+
+fn is_unseeded_random_name(name: &str, arg_count: usize) -> bool {
+    match name.to_ascii_lowercase().as_str() {
+        "rand" | "randn" | "random" | "uuid" => arg_count == 0,
+        "randstr" => arg_count < 2,
+        "uniform" => arg_count < 3,
+        _ => false,
+    }
+}
+
+fn is_nondeterministic_for_reorder(name: &str, arg_count: usize) -> bool {
+    if is_unseeded_random_name(name, arg_count) {
+        return true;
+    }
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "monotonically_increasing_id"
+            | "spark_partition_id"
+            | "input_file_name"
+            | "input_file_block_start"
+            | "input_file_block_length"
+            | "shuffle"
+    )
+}
+
+fn canonical_proto_op_name(name: &str) -> String {
+    match name.to_ascii_lowercase().as_str() {
+        "==" => "=".to_owned(),
+        "<>" => "!=".to_owned(),
+        "eqnullsafe" => "<=>".to_owned(),
+        "bitwiseand" => "&".to_owned(),
+        "bitwiseor" => "|".to_owned(),
+        "bitwisexor" => "^".to_owned(),
+        "random" => "rand".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+/// Catalyst canonicalizes deterministic commutative/associative trees
+/// (`and`, `or`, `+`, `*`, `&`, `|`, `^`), symmetric comparisons (`=`, `!=`, `<=>`),
+/// and flips `>`/`>=` into `<`/`<=`.
+fn canonicalize_proto_function(function: &mut proto::expression::UnresolvedFunction) {
+    if function.is_user_defined_function || function.is_distinct {
+        return;
+    }
+    let op = canonical_proto_op_name(&function.function_name);
+    function.function_name = op.clone();
+    if function.arguments.len() != 2 {
+        return;
     }
 
-    if matches!(operator.as_str(), "=" | "==" | "<=>" | "eqnullsafe")
-        && function
-            .arguments
-            .iter()
-            .all(semantics_expression_is_deterministic)
+    if !function
+        .arguments
+        .iter()
+        .all(semantics_expression_is_reorderable)
     {
-        let mut arguments = function.arguments.clone();
-        arguments.sort_by_key(|argument| argument.encode_to_vec());
-        return Some(arguments);
+        return;
     }
-    if !matches!(operator.as_str(), "and" | "or") {
-        return None;
+
+    match op.as_str() {
+        ">" => {
+            function.function_name = "<".to_owned();
+            function.arguments.swap(0, 1);
+            return;
+        }
+        ">=" => {
+            function.function_name = "<=".to_owned();
+            function.arguments.swap(0, 1);
+            return;
+        }
+        "=" | "!=" | "<=>" => {
+            function
+                .arguments
+                .sort_by_key(|argument| argument.encode_to_vec());
+            return;
+        }
+        "and" | "or" | "+" | "*" | "&" | "|" | "^" => {}
+        _ => return,
     }
 
     let mut operands = Vec::new();
-    if !collect_commutative_operands(function, &operator, &mut operands) || operands.len() < 2 {
-        return None;
+    if !collect_commutative_operands(function, &op, &mut operands) || operands.len() < 2 {
+        return;
     }
     operands.sort_by_key(|operand| operand.encode_to_vec());
 
     let mut operands = operands.into_iter();
-    let mut expression = operands.next()?;
+    let Some(mut expression) = operands.next() else {
+        return;
+    };
     for right in operands {
         let mut node = function.clone();
         node.arguments = vec![expression, right];
@@ -3297,9 +3503,8 @@ fn canonicalize_commutative_arguments(
             expr_type: Some(proto::expression::ExprType::UnresolvedFunction(node)),
         };
     }
-    match expression.expr_type? {
-        proto::expression::ExprType::UnresolvedFunction(node) => Some(node.arguments),
-        _ => None,
+    if let Some(proto::expression::ExprType::UnresolvedFunction(node)) = expression.expr_type {
+        function.arguments = node.arguments;
     }
 }
 
@@ -3308,7 +3513,7 @@ fn collect_commutative_operands(
     operator: &str,
     operands: &mut Vec<proto::Expression>,
 ) -> bool {
-    if function.function_name.eq_ignore_ascii_case(operator)
+    if canonical_proto_op_name(&function.function_name) == operator
         && !function.is_user_defined_function
         && !function.is_distinct
         && function.arguments.len() == 2
@@ -3318,11 +3523,14 @@ fn collect_commutative_operands(
             .iter()
             .all(|argument| match argument.expr_type.as_ref() {
                 Some(proto::expression::ExprType::UnresolvedFunction(child))
-                    if child.function_name.eq_ignore_ascii_case(operator) =>
+                    if !child.is_user_defined_function
+                        && !child.is_distinct
+                        && child.arguments.len() == 2
+                        && canonical_proto_op_name(&child.function_name) == operator =>
                 {
                     collect_commutative_operands(child, operator, operands)
                 }
-                _ if semantics_expression_is_deterministic(argument) => {
+                _ if semantics_expression_is_reorderable(argument) => {
                     operands.push(argument.clone());
                     true
                 }
@@ -3332,7 +3540,7 @@ fn collect_commutative_operands(
     false
 }
 
-fn semantics_expression_is_deterministic(expression: &proto::Expression) -> bool {
+fn semantics_expression_is_reorderable(expression: &proto::Expression) -> bool {
     use proto::expression::ExprType as ExpressionType;
 
     match expression.expr_type.as_ref() {
@@ -3340,42 +3548,434 @@ fn semantics_expression_is_deterministic(expression: &proto::Expression) -> bool
         Some(ExpressionType::Alias(alias)) => alias
             .expr
             .as_deref()
-            .is_some_and(semantics_expression_is_deterministic),
+            .is_some_and(semantics_expression_is_reorderable),
         Some(ExpressionType::Cast(cast)) => cast
             .expr
             .as_deref()
-            .is_some_and(semantics_expression_is_deterministic),
+            .is_some_and(semantics_expression_is_reorderable),
         Some(ExpressionType::UnresolvedFunction(function)) => {
-            const DETERMINISTIC_FUNCTIONS: &[&str] = &[
-                "=",
-                "==",
-                "!=",
-                "<>",
-                "<",
-                "<=",
-                ">",
-                ">=",
-                "<=>",
-                "eqnullsafe",
-                "not",
-                "isnull",
-                "isnotnull",
-                "is_null",
-                "is_not_null",
-                "and",
-                "or",
-            ];
             !function.is_user_defined_function
                 && !function.is_distinct
-                && DETERMINISTIC_FUNCTIONS
-                    .iter()
-                    .any(|name| function.function_name.eq_ignore_ascii_case(name))
+                && !is_nondeterministic_for_reorder(
+                    &function.function_name,
+                    function.arguments.len(),
+                )
                 && function
                     .arguments
                     .iter()
-                    .all(semantics_expression_is_deterministic)
+                    .all(semantics_expression_is_reorderable)
         }
         _ => false,
+    }
+}
+
+enum LogicalPlanKey {
+    Canonical(String),
+    NonDeterministic,
+    Unsupported,
+}
+
+fn canonical_logical_plan_key(plan: &datafusion::logical_expr::LogicalPlan) -> LogicalPlanKey {
+    match canonicalize_lp(plan) {
+        Some((true, key, _)) => LogicalPlanKey::Canonical(key),
+        Some((false, _, _)) => LogicalPlanKey::NonDeterministic,
+        None => LogicalPlanKey::Unsupported,
+    }
+}
+
+fn canonicalize_lp(
+    plan: &datafusion::logical_expr::LogicalPlan,
+) -> Option<(bool, String, HashMap<String, String>)> {
+    use datafusion::logical_expr::LogicalPlan;
+
+    match plan {
+        LogicalPlan::SubqueryAlias(sa) => {
+            let (det, key, mut aliases) = canonicalize_lp(&sa.input)?;
+            aliases.insert(sa.alias.table().to_ascii_lowercase(), String::new());
+            Some((det, key, aliases))
+        }
+        LogicalPlan::Projection(proj) => {
+            let (mut det, child_key, aliases) = canonicalize_lp(&proj.input)?;
+            let mut exprs = Vec::with_capacity(proj.expr.len());
+            for expr in &proj.expr {
+                let (e_det, e_key) = canonicalize_df_expr(expr, &aliases, true)?;
+                det &= e_det;
+                exprs.push(e_key);
+            }
+            Some((det, format!("Proj([{}], {child_key})", exprs.join(",")), HashMap::new()))
+        }
+        LogicalPlan::Filter(filter) => {
+            let (mut det, child_key, aliases) = canonicalize_lp(&filter.input)?;
+            let (e_det, pred) = canonicalize_df_expr(&filter.predicate, &aliases, false)?;
+            det &= e_det;
+            Some((det, format!("Filter({pred}, {child_key})"), aliases))
+        }
+        LogicalPlan::Aggregate(agg) => {
+            let (mut det, child_key, aliases) = canonicalize_lp(&agg.input)?;
+            let mut groups = Vec::with_capacity(agg.group_expr.len());
+            for expr in &agg.group_expr {
+                let (e_det, e_key) = canonicalize_df_expr(expr, &aliases, true)?;
+                det &= e_det;
+                groups.push(e_key);
+            }
+            let mut aggrs = Vec::with_capacity(agg.aggr_expr.len());
+            for expr in &agg.aggr_expr {
+                let (e_det, e_key) = canonicalize_df_expr(expr, &aliases, true)?;
+                det &= e_det;
+                aggrs.push(e_key);
+            }
+            Some((
+                det,
+                format!("Agg([{}], [{}], {child_key})", groups.join(","), aggrs.join(",")),
+                HashMap::new(),
+            ))
+        }
+        LogicalPlan::Sort(sort) => {
+            let (mut det, child_key, aliases) = canonicalize_lp(&sort.input)?;
+            let mut items = Vec::with_capacity(sort.expr.len());
+            for item in &sort.expr {
+                let (e_det, e_key) = canonicalize_df_expr(&item.expr, &aliases, false)?;
+                det &= e_det;
+                items.push(format!("{e_key}:{}:{}", item.asc, item.nulls_first));
+            }
+            Some((det, format!("Sort([{}], {:?}, {child_key})", items.join(","), sort.fetch), aliases))
+        }
+        LogicalPlan::Limit(limit) => {
+            let (det, child_key, aliases) = canonicalize_lp(&limit.input)?;
+            Some((det, format!("Limit({:?}, {:?}, {child_key})", limit.skip, limit.fetch), aliases))
+        }
+        LogicalPlan::Distinct(distinct) => match distinct {
+            datafusion::logical_expr::Distinct::All(input) => {
+                let (det, child_key, aliases) = canonicalize_lp(input)?;
+                Some((det, format!("DistinctAll({child_key})"), aliases))
+            }
+            datafusion::logical_expr::Distinct::On(on) => {
+                let (mut det, child_key, aliases) = canonicalize_lp(&on.input)?;
+                let mut keys = Vec::with_capacity(on.on_expr.len());
+                for expr in &on.on_expr {
+                    let (e_det, e_key) = canonicalize_df_expr(expr, &aliases, false)?;
+                    det &= e_det;
+                    keys.push(e_key);
+                }
+                Some((det, format!("DistinctOn([{}], {child_key})", keys.join(",")), aliases))
+            }
+        },
+        LogicalPlan::Join(join) => {
+            let (det_l, key_l, left_aliases) = canonicalize_lp(&join.left)?;
+            let (det_r, key_r, right_aliases) = canonicalize_lp(&join.right)?;
+            let mut join_aliases = HashMap::new();
+            for (alias, target) in left_aliases {
+                join_aliases.insert(
+                    alias,
+                    if target.is_empty() { "#0".to_owned() } else { format!("#0.{target}") },
+                );
+            }
+            for (alias, target) in right_aliases {
+                join_aliases.insert(
+                    alias,
+                    if target.is_empty() { "#1".to_owned() } else { format!("#1.{target}") },
+                );
+            }
+            let mut det = det_l && det_r;
+            let mut on_keys = Vec::with_capacity(join.on.len());
+            for (l, r) in &join.on {
+                let (dl, kl) = canonicalize_df_expr(l, &join_aliases, false)?;
+                let (dr, kr) = canonicalize_df_expr(r, &join_aliases, false)?;
+                det &= dl && dr;
+                on_keys.push(format!("{kl}={kr}"));
+            }
+            on_keys.sort();
+            let filter_key = match &join.filter {
+                Some(expr) => {
+                    let (df, kf) = canonicalize_df_expr(expr, &join_aliases, false)?;
+                    det &= df;
+                    kf
+                }
+                None => String::new(),
+            };
+            Some((
+                det,
+                format!(
+                    "Join({:?}, {:?}, [{}], {filter_key}, {key_l}, {key_r})",
+                    join.join_type,
+                    join.null_equality,
+                    on_keys.join(",")
+                ),
+                join_aliases,
+            ))
+        }
+        LogicalPlan::Union(union) => {
+            let mut det = true;
+            let mut parts = Vec::with_capacity(union.inputs.len());
+            for input in &union.inputs {
+                let (di, ki, _) = canonicalize_lp(input)?;
+                det &= di;
+                parts.push(ki);
+            }
+            Some((det, format!("Union([{}])", parts.join(",")), HashMap::new()))
+        }
+        LogicalPlan::EmptyRelation(empty) => Some((
+            true,
+            format!("Empty({}, {})", empty.produce_one_row, empty.schema.fields().len()),
+            HashMap::new(),
+        )),
+        LogicalPlan::Values(values) => {
+            let mut det = true;
+            let mut rows = Vec::with_capacity(values.values.len());
+            let empty_aliases = HashMap::new();
+            for row in &values.values {
+                let mut cols = Vec::with_capacity(row.len());
+                for expr in row {
+                    let (de, ke) = canonicalize_df_expr(expr, &empty_aliases, false)?;
+                    det &= de;
+                    cols.push(ke);
+                }
+                rows.push(format!("[{}]", cols.join(",")));
+            }
+            Some((det, format!("Values([{}])", rows.join(",")), HashMap::new()))
+        }
+        LogicalPlan::Extension(ext) => {
+            let mut det = true;
+            let mut inputs = Vec::new();
+            for input in ext.node.inputs() {
+                let (di, ki, _) = canonicalize_lp(input)?;
+                det &= di;
+                inputs.push(ki);
+            }
+            let desc = format!("{:?}", ext.node);
+            Some((det, format!("Ext({desc}, [{}])", inputs.join(",")), HashMap::new()))
+        }
+        LogicalPlan::TableScan(scan) => {
+            // Avoid equating distinct anonymous in-memory tables if the provider has no stable name.
+            let name = scan.table_name.to_string();
+            if name.is_empty() {
+                return None;
+            }
+            let mut det = true;
+            let empty_aliases = HashMap::new();
+            let mut filters = Vec::with_capacity(scan.filters.len());
+            for expr in &scan.filters {
+                let (de, ke) = canonicalize_df_expr(expr, &empty_aliases, false)?;
+                det &= de;
+                filters.push(ke);
+            }
+            filters.sort();
+            Some((
+                det,
+                format!(
+                    "Scan({name}, {:?}, [{}], {:?})",
+                    scan.projection,
+                    filters.join(","),
+                    scan.fetch
+                ),
+                HashMap::new(),
+            ))
+        }
+        _ => None,
+    }
+}
+
+fn canonicalize_df_expr(
+    expr: &datafusion::logical_expr::Expr,
+    aliases: &HashMap<String, String>,
+    strip_top_alias: bool,
+) -> Option<(bool, String)> {
+    use datafusion::logical_expr::{Expr, Operator};
+
+    match expr {
+        Expr::Alias(alias) => {
+            if strip_top_alias {
+                canonicalize_df_expr(&alias.expr, aliases, true)
+            } else {
+                // Cosmetic alias inside an expression tree is also ignored in Catalyst.
+                canonicalize_df_expr(&alias.expr, aliases, false)
+            }
+        }
+        Expr::Column(col) => {
+            let qual = col
+                .relation
+                .as_ref()
+                .map(|r| {
+                    let lower = r.table().to_ascii_lowercase();
+                    aliases.get(&lower).cloned().unwrap_or(lower)
+                })
+                .unwrap_or_default();
+            let name = col.name.to_ascii_lowercase();
+            let full = if qual.is_empty() {
+                name
+            } else {
+                format!("{qual}.{name}")
+            };
+            Some((true, format!("Col({full})")))
+        }
+        Expr::Literal(val, _) => Some((true, format!("Lit({val:?})"))),
+        Expr::Cast(cast) => {
+            let (det, inner) = canonicalize_df_expr(&cast.expr, aliases, false)?;
+            Some((det, format!("Cast({inner}, {:?})", cast.field.data_type())))
+        }
+        Expr::TryCast(cast) => {
+            let (det, inner) = canonicalize_df_expr(&cast.expr, aliases, false)?;
+            Some((det, format!("TryCast({inner}, {:?})", cast.field.data_type())))
+        }
+        Expr::Not(inner) => {
+            let (det, k) = canonicalize_df_expr(inner, aliases, false)?;
+            Some((det, format!("Not({k})")))
+        }
+        Expr::Negative(inner) => {
+            let (det, k) = canonicalize_df_expr(inner, aliases, false)?;
+            Some((det, format!("Neg({k})")))
+        }
+        Expr::IsNull(inner) => {
+            let (det, k) = canonicalize_df_expr(inner, aliases, false)?;
+            Some((det, format!("IsNull({k})")))
+        }
+        Expr::IsNotNull(inner) => {
+            let (det, k) = canonicalize_df_expr(inner, aliases, false)?;
+            Some((det, format!("IsNotNull({k})")))
+        }
+        Expr::BinaryExpr(bin) => {
+            let (dl, kl) = canonicalize_df_expr(&bin.left, aliases, false)?;
+            let (dr, kr) = canonicalize_df_expr(&bin.right, aliases, false)?;
+            if !dl || !dr {
+                return Some((false, String::new()));
+            }
+            match bin.op {
+                Operator::Gt => Some((true, format!("Bin(Lt, {kr}, {kl})"))),
+                Operator::GtEq => Some((true, format!("Bin(LtEq, {kr}, {kl})"))),
+                Operator::Eq
+                | Operator::NotEq
+                | Operator::IsDistinctFrom
+                | Operator::IsNotDistinctFrom => {
+                    let (a, b) = if kl <= kr { (kl, kr) } else { (kr, kl) };
+                    Some((true, format!("Bin({:?}, {a}, {b})", bin.op)))
+                }
+                Operator::And
+                | Operator::Or
+                | Operator::Plus
+                | Operator::Multiply
+                | Operator::BitwiseAnd
+                | Operator::BitwiseOr
+                | Operator::BitwiseXor => {
+                    let mut operands = Vec::new();
+                    if !collect_df_commutative_operands(expr, bin.op, aliases, &mut operands)? {
+                        return Some((false, String::new()));
+                    }
+                    operands.sort();
+                    Some((true, format!("Comm({:?}, [{}])", bin.op, operands.join(","))))
+                }
+                op => Some((true, format!("Bin({op:?}, {kl}, {kr})"))),
+            }
+        }
+        Expr::ScalarFunction(func) => {
+            let name = func.name().to_ascii_lowercase();
+            if is_unseeded_random_name(&name, func.args.len()) {
+                return Some((false, String::new()));
+            }
+            let mut det = true;
+            let mut args = Vec::with_capacity(func.args.len());
+            for arg in &func.args {
+                let (da, ka) = canonicalize_df_expr(arg, aliases, false)?;
+                det &= da;
+                args.push(ka);
+            }
+            Some((det, format!("Fn({name}, [{}])", args.join(","))))
+        }
+        Expr::AggregateFunction(agg) => {
+            let name = agg.func.name().to_ascii_lowercase();
+            let mut det = true;
+            let mut args = Vec::with_capacity(agg.params.args.len());
+            for arg in &agg.params.args {
+                let (da, ka) = canonicalize_df_expr(arg, aliases, false)?;
+                det &= da;
+                args.push(ka);
+            }
+            let filter_key = match &agg.params.filter {
+                Some(f) => {
+                    let (df, kf) = canonicalize_df_expr(f, aliases, false)?;
+                    det &= df;
+                    kf
+                }
+                None => String::new(),
+            };
+            Some((
+                det,
+                format!(
+                    "Aggr({name}, {}, [{}], {filter_key})",
+                    agg.params.distinct,
+                    args.join(",")
+                ),
+            ))
+        }
+        Expr::Case(case) => {
+            let mut det = true;
+            let base = match &case.expr {
+                Some(e) => {
+                    let (de, ke) = canonicalize_df_expr(e, aliases, false)?;
+                    det &= de;
+                    ke
+                }
+                None => String::new(),
+            };
+            let mut branches = Vec::with_capacity(case.when_then_expr.len());
+            for (w, t) in &case.when_then_expr {
+                let (dw, kw) = canonicalize_df_expr(w, aliases, false)?;
+                let (dt, kt) = canonicalize_df_expr(t, aliases, false)?;
+                det &= dw && dt;
+                branches.push(format!("{kw}=>{kt}"));
+            }
+            let else_k = match &case.else_expr {
+                Some(e) => {
+                    let (de, ke) = canonicalize_df_expr(e, aliases, false)?;
+                    det &= de;
+                    ke
+                }
+                None => String::new(),
+            };
+            Some((det, format!("Case({base}, [{}], {else_k})", branches.join(","))))
+        }
+        Expr::InList(in_list) => {
+            let (mut det, target) = canonicalize_df_expr(&in_list.expr, aliases, false)?;
+            let mut list = Vec::with_capacity(in_list.list.len());
+            for item in &in_list.list {
+                let (di, ki) = canonicalize_df_expr(item, aliases, false)?;
+                det &= di;
+                list.push(ki);
+            }
+            list.sort();
+            Some((det, format!("InList({}, {target}, [{}])", in_list.negated, list.join(","))))
+        }
+        Expr::Between(between) => {
+            let (de, ke) = canonicalize_df_expr(&between.expr, aliases, false)?;
+            let (dl, kl) = canonicalize_df_expr(&between.low, aliases, false)?;
+            let (dh, kh) = canonicalize_df_expr(&between.high, aliases, false)?;
+            Some((de && dl && dh, format!("Between({}, {ke}, {kl}, {kh})", between.negated)))
+        }
+        _ => None,
+    }
+}
+
+fn collect_df_commutative_operands(
+    expr: &datafusion::logical_expr::Expr,
+    op: datafusion::logical_expr::Operator,
+    aliases: &HashMap<String, String>,
+    operands: &mut Vec<String>,
+) -> Option<bool> {
+    use datafusion::logical_expr::Expr;
+    match expr {
+        Expr::BinaryExpr(bin) if bin.op == op => {
+            let l = collect_df_commutative_operands(&bin.left, op, aliases, operands)?;
+            let r = collect_df_commutative_operands(&bin.right, op, aliases, operands)?;
+            Some(l && r)
+        }
+        Expr::Alias(alias) => collect_df_commutative_operands(&alias.expr, op, aliases, operands),
+        _ => {
+            let (det, key) = canonicalize_df_expr(expr, aliases, false)?;
+            if !det {
+                return Some(false);
+            }
+            operands.push(key);
+            Some(true)
+        }
     }
 }
 
@@ -4297,6 +4897,313 @@ mod tests {
             }
         }
         assert!(saw_batch);
+    }
+
+    #[tokio::test]
+    async fn same_semantics_matches_spark_4_3_matrix() {
+        use proto::analyze_plan_request::{Analyze, SameSemantics, SemanticHash};
+        use proto::analyze_plan_response::Result;
+
+        let server = SparkConnectServer::new();
+        let fn_expr = |name: &str, arguments: Vec<proto::Expression>| proto::Expression {
+            common: None,
+            expr_type: Some(proto::expression::ExprType::UnresolvedFunction(
+                proto::expression::UnresolvedFunction {
+                    function_name: name.into(),
+                    arguments,
+                    ..Default::default()
+                },
+            )),
+        };
+        let col = |name: &str| proto::Expression {
+            common: None,
+            expr_type: Some(proto::expression::ExprType::UnresolvedAttribute(
+                proto::expression::UnresolvedAttribute {
+                    unparsed_identifier: name.into(),
+                    ..Default::default()
+                },
+            )),
+        };
+        let lit_i32 = |v: i32| proto::Expression {
+            common: None,
+            expr_type: Some(proto::expression::ExprType::Literal(
+                proto::expression::Literal {
+                    literal_type: Some(proto::expression::literal::LiteralType::Integer(v)),
+                    ..Default::default()
+                },
+            )),
+        };
+        let lit_str = |s: &str| proto::Expression {
+            common: None,
+            expr_type: Some(proto::expression::ExprType::Literal(
+                proto::expression::Literal {
+                    literal_type: Some(proto::expression::literal::LiteralType::String(s.into())),
+                    ..Default::default()
+                },
+            )),
+        };
+        let range_rel = |end: i64| proto::Relation {
+            common: None,
+            rel_type: Some(proto::relation::RelType::Range(proto::Range {
+                start: Some(0),
+                end,
+                step: 1,
+                num_partitions: Some(1),
+            })),
+        };
+        let project_range = |expr: proto::Expression| {
+            relation_plan(proto::relation::RelType::Project(Box::new(proto::Project {
+                input: Some(Box::new(range_rel(5))),
+                expressions: vec![expr],
+            })))
+        };
+        let filter_range = |cond: proto::Expression| {
+            relation_plan(proto::relation::RelType::Filter(Box::new(proto::Filter {
+                input: Some(Box::new(range_rel(5))),
+                condition: Some(cond),
+            })))
+        };
+        let aliased = |rel: proto::Relation, alias: &str| proto::Relation {
+            common: None,
+            rel_type: Some(proto::relation::RelType::SubqueryAlias(Box::new(
+                proto::SubqueryAlias {
+                    input: Some(Box::new(rel)),
+                    alias: alias.into(),
+                    qualifier: Vec::new(),
+                },
+            ))),
+        };
+
+        async fn check(
+            server: &SparkConnectServer,
+            label: &str,
+            a: proto::Plan,
+            b: proto::Plan,
+            expected: bool,
+        ) {
+            let Result::SameSemantics(same) = analyze(
+                server,
+                Analyze::SameSemantics(SameSemantics {
+                    target_plan: Some(a.clone()),
+                    other_plan: Some(b.clone()),
+                }),
+            )
+            .await
+            else {
+                panic!("sameSemantics response expected");
+            };
+            assert_eq!(same.result, expected, "sameSemantics mismatch for {label}");
+            let Result::SemanticHash(ha) =
+                analyze(server, Analyze::SemanticHash(SemanticHash { plan: Some(a) })).await
+            else {
+                panic!("semanticHash expected");
+            };
+            let Result::SemanticHash(hb) =
+                analyze(server, Analyze::SemanticHash(SemanticHash { plan: Some(b) })).await
+            else {
+                panic!("semanticHash expected");
+            };
+            if expected {
+                assert_eq!(ha.result, hb.result, "semanticHash must match for {label}");
+            }
+        }
+
+        // Commutative arithmetic & bitwise
+        check(
+            &server,
+            "add_commuted",
+            project_range(fn_expr("+", vec![col("id"), lit_i32(1)])),
+            project_range(fn_expr("+", vec![lit_i32(1), col("id")])),
+            true,
+        )
+        .await;
+        check(
+            &server,
+            "mul_commuted",
+            project_range(fn_expr("*", vec![col("id"), lit_i32(2)])),
+            project_range(fn_expr("*", vec![lit_i32(2), col("id")])),
+            true,
+        )
+        .await;
+        check(
+            &server,
+            "bitand_comm",
+            project_range(fn_expr("&", vec![col("id"), lit_i32(3)])),
+            project_range(fn_expr("&", vec![lit_i32(3), col("id")])),
+            true,
+        )
+        .await;
+        check(
+            &server,
+            "sub_not_comm",
+            project_range(fn_expr("-", vec![col("id"), lit_i32(1)])),
+            project_range(fn_expr("-", vec![lit_i32(1), col("id")])),
+            false,
+        )
+        .await;
+
+        // Comparison flipping & symmetry
+        check(
+            &server,
+            "lt_gt_swap",
+            filter_range(fn_expr("<", vec![col("id"), lit_i32(3)])),
+            filter_range(fn_expr(">", vec![lit_i32(3), col("id")])),
+            true,
+        )
+        .await;
+        check(
+            &server,
+            "le_ge_swap",
+            filter_range(fn_expr("<=", vec![col("id"), lit_i32(3)])),
+            filter_range(fn_expr(">=", vec![lit_i32(3), col("id")])),
+            true,
+        )
+        .await;
+        check(
+            &server,
+            "neq_swap",
+            filter_range(fn_expr("!=", vec![col("id"), lit_i32(3)])),
+            filter_range(fn_expr("<>", vec![lit_i32(3), col("id")])),
+            true,
+        )
+        .await;
+
+        // Deterministic function (`upper`) and seeded `rand(7)` reordered under AND
+        let upper_eq = fn_expr(
+            "=",
+            vec![fn_expr("upper", vec![col("id")]), lit_str("1")],
+        );
+        let id_gt = fn_expr(">", vec![col("id"), lit_i32(1)]);
+        check(
+            &server,
+            "and_upper_reordered",
+            filter_range(fn_expr("and", vec![upper_eq.clone(), id_gt.clone()])),
+            filter_range(fn_expr("and", vec![id_gt.clone(), upper_eq])),
+            true,
+        )
+        .await;
+
+        let rand7 = fn_expr(">", vec![fn_expr("rand", vec![lit_i32(7)]), lit_i32(0)]);
+        let rand8 = fn_expr(">", vec![fn_expr("rand", vec![lit_i32(8)]), lit_i32(0)]);
+        check(
+            &server,
+            "rand_seeded_reordered",
+            filter_range(fn_expr("and", vec![rand7.clone(), id_gt.clone()])),
+            filter_range(fn_expr("and", vec![id_gt.clone(), rand7.clone()])),
+            true,
+        )
+        .await;
+        check(
+            &server,
+            "rand_diff_seed",
+            filter_range(fn_expr("and", vec![rand7, id_gt.clone()])),
+            filter_range(fn_expr("and", vec![rand8, id_gt])),
+            false,
+        )
+        .await;
+        let rand_unseeded = fn_expr(">", vec![fn_expr("rand", Vec::new()), lit_i32(0)]);
+        check(
+            &server,
+            "rand_unseeded_same_order",
+            filter_range(rand_unseeded.clone()),
+            filter_range(rand_unseeded),
+            false,
+        )
+        .await;
+
+        // Join alias rename & swap vs self-join condition
+        let join_plan = |l_alias: &str, r_alias: &str, lhs: &str, rhs: &str| {
+            relation_plan(proto::relation::RelType::Join(Box::new(proto::Join {
+                left: Some(Box::new(aliased(range_rel(5), l_alias))),
+                right: Some(Box::new(aliased(range_rel(5), r_alias))),
+                join_condition: Some(fn_expr("=", vec![col(lhs), col(rhs)])),
+                join_type: proto::join::JoinType::Inner as i32,
+                ..Default::default()
+            })))
+        };
+        check(
+            &server,
+            "join_alias_rename",
+            join_plan("a", "b", "a.id", "b.id"),
+            join_plan("x", "y", "x.id", "y.id"),
+            true,
+        )
+        .await;
+        check(
+            &server,
+            "join_swap_identical",
+            join_plan("a", "b", "a.id", "b.id"),
+            join_plan("a", "b", "b.id", "a.id"),
+            true,
+        )
+        .await;
+        check(
+            &server,
+            "join_alias_self_vs_cross",
+            join_plan("a", "b", "a.id", "b.id"),
+            join_plan("a", "b", "a.id", "a.id"),
+            false,
+        )
+        .await;
+
+        // SQL equivalence: whitespace, alias, predicate reorder, commutative arithmetic
+        check(
+            &server,
+            "sql_whitespace",
+            sql_plan("SELECT id FROM range(5)"),
+            sql_plan("select   id   from   range(5)"),
+            true,
+        )
+        .await;
+        check(
+            &server,
+            "sql_alias",
+            sql_plan("SELECT id AS a FROM range(5)"),
+            sql_plan("SELECT id AS b FROM range(5)"),
+            true,
+        )
+        .await;
+        check(
+            &server,
+            "sql_predicate_reorder",
+            sql_plan("SELECT id FROM range(5) WHERE id > 1 AND id < 4"),
+            sql_plan("SELECT id FROM range(5) WHERE id < 4 AND id > 1"),
+            true,
+        )
+        .await;
+        check(
+            &server,
+            "sql_comm_add",
+            sql_plan("SELECT id + 1 AS a FROM range(5)"),
+            sql_plan("SELECT 1 + id AS b FROM range(5)"),
+            true,
+        )
+        .await;
+
+        // toDF cosmetic rename & distinct vs dropDuplicates
+        let to_df = |name: &str| {
+            relation_plan(proto::relation::RelType::ToDf(Box::new(proto::ToDf {
+                input: Some(Box::new(range_rel(5))),
+                column_names: vec![name.into()],
+            })))
+        };
+        check(&server, "toDF_alias", to_df("a"), to_df("b"), true).await;
+
+        let distinct = relation_plan(proto::relation::RelType::Deduplicate(Box::new(
+            proto::Deduplicate {
+                input: Some(Box::new(range_rel(5))),
+                all_columns_as_keys: Some(true),
+                ..Default::default()
+            },
+        )));
+        let drop_dups = relation_plan(proto::relation::RelType::Deduplicate(Box::new(
+            proto::Deduplicate {
+                input: Some(Box::new(range_rel(5))),
+                all_columns_as_keys: None,
+                ..Default::default()
+            },
+        )));
+        check(&server, "distinct_same", distinct, drop_dups, true).await;
     }
 }
 
