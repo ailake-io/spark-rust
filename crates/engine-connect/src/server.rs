@@ -1136,11 +1136,18 @@ fn collect_input_files(relation: &proto::Relation, output: &mut Vec<String>) -> 
                 for path in &source.paths {
                     append_local_input_files(path, output)?;
                 }
+                for (key, value) in &source.options {
+                    if key.eq_ignore_ascii_case("path") && !value.is_empty() {
+                        append_local_input_files(value, output)?;
+                    }
+                }
             }
             Ok(())
         }
-        Some(RelType::RelationChanges(_)) => Ok(()),
-        Some(RelType::Project(project)) => visit(project.input.as_ref(), output),
+        Some(RelType::Project(project)) => match project.input.as_ref() {
+            Some(input) => collect_input_files(input, output),
+            None => Ok(()),
+        },
         Some(RelType::Filter(filter)) => visit(filter.input.as_ref(), output),
         Some(RelType::Sort(sort)) => visit(sort.input.as_ref(), output),
         Some(RelType::Limit(limit)) => visit(limit.input.as_ref(), output),
@@ -1162,6 +1169,24 @@ fn collect_input_files(relation: &proto::Relation, output: &mut Vec<String>) -> 
         Some(RelType::RepartitionByExpression(repartition)) => {
             visit(repartition.input.as_ref(), output)
         }
+        Some(RelType::MapPartitions(map)) => visit(map.input.as_ref(), output),
+        Some(RelType::CollectMetrics(metrics)) => visit(metrics.input.as_ref(), output),
+        Some(RelType::Parse(parse)) => visit(parse.input.as_ref(), output),
+        Some(RelType::GroupMap(group_map)) => {
+            visit(group_map.input.as_ref(), output)?;
+            if let Some(initial) = group_map.initial_input.as_ref() {
+                collect_input_files(initial, output)?;
+            }
+            Ok(())
+        }
+        Some(RelType::CoGroupMap(cogroup)) => {
+            visit(cogroup.input.as_ref(), output)?;
+            visit(cogroup.other.as_ref(), output)
+        }
+        Some(RelType::WithWatermark(watermark)) => visit(watermark.input.as_ref(), output),
+        Some(RelType::ApplyInPandasWithState(state)) => visit(state.input.as_ref(), output),
+        Some(RelType::HtmlString(html)) => visit(html.input.as_ref(), output),
+        Some(RelType::Transpose(transpose)) => visit(transpose.input.as_ref(), output),
         Some(RelType::FillNa(fill)) => visit(fill.input.as_ref(), output),
         Some(RelType::DropNa(drop)) => visit(drop.input.as_ref(), output),
         Some(RelType::Replace(replace)) => visit(replace.input.as_ref(), output),
@@ -1174,6 +1199,18 @@ fn collect_input_files(relation: &proto::Relation, output: &mut Vec<String>) -> 
             visit(join.left.as_ref(), output)?;
             visit(join.right.as_ref(), output)
         }
+        Some(RelType::AsOfJoin(join)) => {
+            visit(join.left.as_ref(), output)?;
+            visit(join.right.as_ref(), output)
+        }
+        Some(RelType::LateralJoin(join)) => {
+            visit(join.left.as_ref(), output)?;
+            visit(join.right.as_ref(), output)
+        }
+        Some(RelType::NearestByJoin(join)) => {
+            visit(join.left.as_ref(), output)?;
+            visit(join.right.as_ref(), output)
+        }
         Some(RelType::SetOp(set_op)) => {
             visit(set_op.left_input.as_ref(), output)?;
             visit(set_op.right_input.as_ref(), output)
@@ -1181,6 +1218,26 @@ fn collect_input_files(relation: &proto::Relation, output: &mut Vec<String>) -> 
         Some(RelType::Zip(zip)) => {
             visit(zip.left.as_ref(), output)?;
             visit(zip.right.as_ref(), output)
+        }
+        Some(RelType::WithRelations(with)) => {
+            if let Some(root) = with.root.as_ref() {
+                collect_input_files(root, output)?;
+            }
+            for reference in &with.references {
+                collect_input_files(reference, output)?;
+            }
+            Ok(())
+        }
+        Some(RelType::MlRelation(ml)) => {
+            if let Some(proto::ml_relation::MlType::Transform(transform)) = ml.ml_type.as_ref() {
+                if let Some(input) = transform.input.as_ref() {
+                    collect_input_files(input, output)?;
+                }
+            }
+            if let Some(dataset) = ml.model_summary_dataset.as_ref() {
+                collect_input_files(dataset, output)?;
+            }
+            Ok(())
         }
         Some(RelType::Crosstab(crosstab)) => visit(crosstab.input.as_ref(), output),
         Some(RelType::FreqItems(freq_items)) => visit(freq_items.input.as_ref(), output),
@@ -1191,11 +1248,15 @@ fn collect_input_files(relation: &proto::Relation, output: &mut Vec<String>) -> 
             | RelType::Range(_)
             | RelType::CachedLocalRelation(_)
             | RelType::CachedRemoteRelation(_)
-            | RelType::ChunkedCachedLocalRelation(_),
+            | RelType::ChunkedCachedLocalRelation(_)
+            | RelType::RelationChanges(_)
+            | RelType::CommonInlineUserDefinedTableFunction(_)
+            | RelType::CommonInlineUserDefinedDataSource(_)
+            | RelType::UnresolvedTableValuedFunction(_)
+            | RelType::Catalog(_)
+            | RelType::Extension(_)
+            | RelType::Unknown(_),
         ) => Ok(()),
-        Some(other) => Err(Status::unimplemented(format!(
-            "input files analysis does not support relation {other:?}"
-        ))),
         None => Err(Status::invalid_argument("relation type is unset")),
     }
 }
@@ -5204,6 +5265,129 @@ mod tests {
             },
         )));
         check(&server, "distinct_same", distinct, drop_dups, true).await;
+    }
+
+    #[tokio::test]
+    async fn analyze_input_files_traverses_all_spark_4_3_relations() {
+        use proto::analyze_plan_request::{Analyze, InputFiles};
+        use proto::analyze_plan_response::Result;
+
+        let server = SparkConnectServer::new();
+        let temp_dir = std::env::temp_dir()
+            .join(format!("spark-rust-input-files-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let file_a = temp_dir.join("a.csv");
+        let file_b = temp_dir.join("b.csv");
+        std::fs::write(&file_a, "id\n1\n").unwrap();
+        std::fs::write(&file_b, "id\n2\n").unwrap();
+
+        let read_path = |path: &std::path::Path| proto::Relation {
+            common: None,
+            rel_type: Some(proto::relation::RelType::Read(proto::Read {
+                is_streaming: false,
+                read_type: Some(proto::read::ReadType::DataSource(
+                    proto::read::DataSource {
+                        format: Some("csv".into()),
+                        paths: vec![path.to_string_lossy().into_owned()],
+                        ..Default::default()
+                    },
+                )),
+            })),
+        };
+        let read_option_path = proto::Relation {
+            common: None,
+            rel_type: Some(proto::relation::RelType::Read(proto::Read {
+                is_streaming: false,
+                read_type: Some(proto::read::ReadType::DataSource(
+                    proto::read::DataSource {
+                        format: Some("csv".into()),
+                        options: HashMap::from([(
+                            "path".into(),
+                            file_b.to_string_lossy().into_owned(),
+                        )]),
+                        ..Default::default()
+                    },
+                )),
+            })),
+        };
+
+        // Transpose over Range returns empty list (no Unimplemented error).
+        let transpose = relation_plan(proto::relation::RelType::Transpose(Box::new(
+            proto::Transpose {
+                input: Some(Box::new(proto::Relation {
+                    common: None,
+                    rel_type: Some(proto::relation::RelType::Range(proto::Range {
+                        end: 3,
+                        step: 1,
+                        ..Default::default()
+                    })),
+                })),
+                index_columns: Vec::new(),
+            },
+        )));
+        let Result::InputFiles(files) =
+            analyze(&server, Analyze::InputFiles(InputFiles { plan: Some(transpose) })).await
+        else {
+            panic!("inputFiles expected");
+        };
+        assert!(files.files.is_empty());
+
+        // Project without input (e.g. SELECT 1) returns empty list.
+        let bare_project = relation_plan(proto::relation::RelType::Project(Box::new(
+            proto::Project {
+                input: None,
+                expressions: Vec::new(),
+            },
+        )));
+        let Result::InputFiles(files) = analyze(
+            &server,
+            Analyze::InputFiles(InputFiles {
+                plan: Some(bare_project),
+            }),
+        )
+        .await
+        else {
+            panic!("inputFiles expected");
+        };
+        assert!(files.files.is_empty());
+
+        // LateralJoin wrapping Parse(read_a) and HtmlString(read_option_b) collects both files.
+        let lateral = relation_plan(proto::relation::RelType::LateralJoin(Box::new(
+            proto::LateralJoin {
+                left: Some(Box::new(proto::Relation {
+                    common: None,
+                    rel_type: Some(proto::relation::RelType::Parse(Box::new(proto::Parse {
+                        input: Some(Box::new(read_path(&file_a))),
+                        format: proto::parse::ParseFormat::Csv as i32,
+                        ..Default::default()
+                    }))),
+                })),
+                right: Some(Box::new(proto::Relation {
+                    common: None,
+                    rel_type: Some(proto::relation::RelType::HtmlString(Box::new(
+                        proto::HtmlString {
+                            input: Some(Box::new(read_option_path)),
+                            num_rows: 5,
+                            truncate: 20,
+                        },
+                    ))),
+                })),
+                ..Default::default()
+            },
+        )));
+        let Result::InputFiles(files) =
+            analyze(&server, Analyze::InputFiles(InputFiles { plan: Some(lateral) })).await
+        else {
+            panic!("inputFiles expected");
+        };
+        assert_eq!(
+            files.files,
+            vec![
+                file_a.to_string_lossy().into_owned(),
+                file_b.to_string_lossy().into_owned(),
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }
 
