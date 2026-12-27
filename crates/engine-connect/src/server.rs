@@ -1703,7 +1703,11 @@ impl SparkConnectServer {
             if let Some(relation) = sql_command_relation {
                 // As in Spark: a query comes back as its (lazy) relation; a
                 // command runs now and comes back as its local result rows.
-                let result = if sql_relation_is_command(&relation) {
+                // Inside PipelineAnalysisContext, keep queries lazy so they can
+                // reference pipeline-local views/datasets before StartRun.
+                let in_pipeline_ctx =
+                    crate::pipelines::has_pipeline_analysis_context(request.user_context.as_ref());
+                let result = if !in_pipeline_ctx && sql_relation_is_command(&relation) {
                     let root_plan = proto::Plan {
                         op_type: Some(proto::plan::OpType::Root(relation)),
                     };
@@ -1848,6 +1852,41 @@ impl SparkConnectServer {
                     Ok(response),
                     Ok(complete),
                 ])));
+            }
+            if let Some(proto::command::CommandType::PipelineCommand(pipeline_command)) =
+                command.command_type.as_ref()
+            {
+                let responses = session
+                    .connect
+                    .execute_pipeline_command(pipeline_command)
+                    .await
+                    .map_err(connect_status)?;
+                let operation_id = request
+                    .operation_id
+                    .clone()
+                    .unwrap_or_else(|| Uuid::new_v4().to_string());
+                let mut stream_items: Vec<Result<proto::ExecutePlanResponse, Status>> = responses
+                    .items
+                    .into_iter()
+                    .map(|response_type| {
+                        Ok(proto::ExecutePlanResponse {
+                            session_id: request.session_id.clone(),
+                            server_side_session_id: session.server_side_session_id.clone(),
+                            operation_id: operation_id.clone(),
+                            response_id: Uuid::new_v4().to_string(),
+                            metrics: None,
+                            observed_metrics: Vec::new(),
+                            schema: None,
+                            response_type: Some(response_type),
+                        })
+                    })
+                    .collect();
+                stream_items.push(Ok(result_complete_response(
+                    &request.session_id,
+                    &session.server_side_session_id,
+                    &operation_id,
+                )));
+                return Ok(Response::new(tokio_stream::iter(stream_items)));
             }
             if let Some(proto::command::CommandType::MlCommand(ml_command)) =
                 command.command_type.as_ref()
@@ -5964,6 +6003,475 @@ mod tests {
         )
         .await;
         assert!(bad.is_err(), "Parse should reject non-single-string input");
+    }
+
+    #[tokio::test]
+    async fn pipeline_command_covers_graph_lifecycle_sql_cdc_and_output_flows() {
+        use datafusion::arrow::array::AsArray;
+        use proto::spark_connect_service_server::SparkConnectService;
+        use tokio_stream::StreamExt as _;
+        use tonic::Status;
+        use uuid::Uuid;
+
+        let server = SparkConnectServer::new();
+        let session_id = Uuid::new_v4().to_string();
+        let storage_dir = std::env::temp_dir().join(format!(
+            "spark_rust_pipeline_test_{}",
+            Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&storage_dir).expect("create storage dir");
+        let storage_uri = format!("file://{}", storage_dir.display());
+        let suffix = Uuid::new_v4().simple().to_string();
+        let tv_name = format!("p_tv_{suffix}");
+        let mv1_name = format!("p_mv1_{suffix}");
+        let mv2_name = format!("p_mv2_{suffix}");
+        let cdc_src = format!("p_cdc_src_{suffix}");
+        let cdc_tgt = format!("p_cdc_tgt_{suffix}");
+        let out_mv = format!("p_out_mv_{suffix}");
+
+        let exec_pipe = |cmd: proto::PipelineCommand| {
+            let server = server.clone();
+            let session_id = session_id.clone();
+            async move {
+                let mut stream = server
+                    .execute_plan(Request::new(proto::ExecutePlanRequest {
+                        session_id,
+                        plan: Some(proto::Plan {
+                            op_type: Some(proto::plan::OpType::Command(proto::Command {
+                                command_type: Some(proto::command::CommandType::PipelineCommand(
+                                    cmd,
+                                )),
+                            })),
+                        }),
+                        ..Default::default()
+                    }))
+                    .await?
+                    .into_inner();
+                let mut items = Vec::new();
+                while let Some(item) = stream.next().await {
+                    items.push(item?);
+                }
+                Ok::<Vec<proto::ExecutePlanResponse>, Status>(items)
+            }
+        };
+
+        // 1. CreateDataflowGraph
+        let create_resp = exec_pipe(proto::PipelineCommand {
+            command_type: Some(proto::pipeline_command::CommandType::CreateDataflowGraph(
+                proto::pipeline_command::CreateDataflowGraph {
+                    default_catalog: None,
+                    default_database: Some("default".into()),
+                    sql_conf: HashMap::from([("spark.sql.shuffle.partitions".into(), "2".into())]),
+                },
+            )),
+        })
+        .await
+        .expect("create graph");
+        let graph_id = create_resp
+            .iter()
+            .find_map(|r| match r.response_type.as_ref() {
+                Some(proto::execute_plan_response::ResponseType::PipelineCommandResult(res)) => {
+                    match res.result_type.as_ref() {
+                        Some(
+                            proto::pipeline_command_result::ResultType::CreateDataflowGraphResult(
+                                g,
+                            ),
+                        ) => g.dataflow_graph_id.clone(),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            })
+            .expect("graph_id returned");
+
+        // 2. DefineOutput: TemporaryView (unqualified) & MaterializedView (qualified)
+        let tv_out = exec_pipe(proto::PipelineCommand {
+            command_type: Some(proto::pipeline_command::CommandType::DefineOutput(
+                proto::pipeline_command::DefineOutput {
+                    dataflow_graph_id: Some(graph_id.clone()),
+                    output_name: Some(tv_name.clone()),
+                    output_type: Some(proto::OutputType::TemporaryView as i32),
+                    ..Default::default()
+                },
+            )),
+        })
+        .await
+        .expect("define tv");
+        let tv_id = tv_out
+            .iter()
+            .find_map(|r| match r.response_type.as_ref() {
+                Some(proto::execute_plan_response::ResponseType::PipelineCommandResult(res)) => {
+                    match res.result_type.as_ref() {
+                        Some(proto::pipeline_command_result::ResultType::DefineOutputResult(o)) => {
+                            o.resolved_identifier.clone()
+                        }
+                        _ => None,
+                    }
+                }
+                _ => None,
+            })
+            .expect("tv resolved_identifier");
+        assert!(tv_id.catalog_name.is_empty() && tv_id.namespace.is_empty());
+        assert_eq!(tv_id.table_name, tv_name);
+
+        let mv1_out = exec_pipe(proto::PipelineCommand {
+            command_type: Some(proto::pipeline_command::CommandType::DefineOutput(
+                proto::pipeline_command::DefineOutput {
+                    dataflow_graph_id: Some(graph_id.clone()),
+                    output_name: Some(mv1_name.clone()),
+                    output_type: Some(proto::OutputType::MaterializedView as i32),
+                    details: Some(
+                        proto::pipeline_command::define_output::Details::TableDetails(
+                            proto::pipeline_command::define_output::TableDetails::default(),
+                        ),
+                    ),
+                    ..Default::default()
+                },
+            )),
+        })
+        .await
+        .expect("define mv1");
+        let mv1_id = mv1_out
+            .iter()
+            .find_map(|r| match r.response_type.as_ref() {
+                Some(proto::execute_plan_response::ResponseType::PipelineCommandResult(res)) => {
+                    match res.result_type.as_ref() {
+                        Some(proto::pipeline_command_result::ResultType::DefineOutputResult(o)) => {
+                            o.resolved_identifier.clone()
+                        }
+                        _ => None,
+                    }
+                }
+                _ => None,
+            })
+            .expect("mv1 resolved_identifier");
+        assert_eq!(mv1_id.catalog_name, "spark_catalog");
+        assert_eq!(mv1_id.namespace, vec!["default".to_owned()]);
+        assert_eq!(mv1_id.table_name, mv1_name);
+
+        // 3. DefineFlow (including lazy flow resolved via GetQueryFunctionExecutionSignalStream + DefineFlowQueryFunctionResult)
+        exec_pipe(proto::PipelineCommand {
+            command_type: Some(proto::pipeline_command::CommandType::DefineFlow(
+                proto::pipeline_command::DefineFlow {
+                    dataflow_graph_id: Some(graph_id.clone()),
+                    flow_name: Some(tv_name.clone()),
+                    target_dataset_name: Some(tv_name.clone()),
+                    client_id: Some("client-1".into()),
+                    details: Some(
+                        proto::pipeline_command::define_flow::Details::RelationFlowDetails(
+                            proto::pipeline_command::define_flow::WriteRelationFlowDetails {
+                                relation: None,
+                            },
+                        ),
+                    ),
+                    ..Default::default()
+                },
+            )),
+        })
+        .await
+        .expect("define deferred tv flow");
+
+        let sigs = exec_pipe(proto::PipelineCommand {
+            command_type: Some(
+                proto::pipeline_command::CommandType::GetQueryFunctionExecutionSignalStream(
+                    proto::pipeline_command::GetQueryFunctionExecutionSignalStream {
+                        dataflow_graph_id: Some(graph_id.clone()),
+                        client_id: Some("client-1".into()),
+                    },
+                ),
+            ),
+        })
+        .await
+        .expect("signal stream");
+        let signaled_ids: Vec<proto::ResolvedIdentifier> = sigs
+            .iter()
+            .filter_map(|r| match r.response_type.as_ref() {
+                Some(
+                    proto::execute_plan_response::ResponseType::PipelineQueryFunctionExecutionSignal(
+                        s,
+                    ),
+                ) => Some(s.flow_identifiers.clone()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        assert_eq!(signaled_ids.len(), 1);
+        assert_eq!(signaled_ids[0].table_name, tv_name);
+
+        exec_pipe(proto::PipelineCommand {
+            command_type: Some(
+                proto::pipeline_command::CommandType::DefineFlowQueryFunctionResult(
+                    proto::pipeline_command::DefineFlowQueryFunctionResult {
+                        dataflow_graph_id: Some(graph_id.clone()),
+                        flow_identifier: Some(tv_id.clone()),
+                        relation: Some(proto::Relation {
+                            common: None,
+                            rel_type: Some(proto::relation::RelType::Sql(proto::Sql {
+                                query: "SELECT 1 AS id, 'a' AS val UNION ALL SELECT 2 AS id, 'b' AS val".into(),
+                                ..Default::default()
+                            })),
+                        }),
+                        ..Default::default()
+                    },
+                ),
+            ),
+        })
+        .await
+        .expect("resolve tv flow relation");
+
+        exec_pipe(proto::PipelineCommand {
+            command_type: Some(proto::pipeline_command::CommandType::DefineFlow(
+                proto::pipeline_command::DefineFlow {
+                    dataflow_graph_id: Some(graph_id.clone()),
+                    flow_name: Some(mv1_name.clone()),
+                    target_dataset_name: Some(mv1_name.clone()),
+                    details: Some(
+                        proto::pipeline_command::define_flow::Details::RelationFlowDetails(
+                            proto::pipeline_command::define_flow::WriteRelationFlowDetails {
+                                relation: Some(proto::Relation {
+                                    common: None,
+                                    rel_type: Some(proto::relation::RelType::Sql(proto::Sql {
+                                        query: format!(
+                                            "SELECT id, upper(val) AS uval FROM {tv_name}"
+                                        ),
+                                        ..Default::default()
+                                    })),
+                                }),
+                            },
+                        ),
+                    ),
+                    ..Default::default()
+                },
+            )),
+        })
+        .await
+        .expect("define mv1 flow");
+
+        // 4. DefineSqlGraphElements (MV2 depending on MV1 + AutoCDC SCD1)
+        exec_pipe(proto::PipelineCommand {
+            command_type: Some(
+                proto::pipeline_command::CommandType::DefineSqlGraphElements(
+                    proto::pipeline_command::DefineSqlGraphElements {
+                        dataflow_graph_id: Some(graph_id.clone()),
+                        sql_file_path: Some("pipe.sql".into()),
+                        sql_text: Some(format!(
+                            "CREATE MATERIALIZED VIEW {mv2_name} AS SELECT id, uval FROM {mv1_name} WHERE id = 2;\n\
+                             CREATE TEMPORARY VIEW {cdc_src} AS SELECT 1 AS k, 'v1' AS v, 1 AS seq, false AS is_del \
+                             UNION ALL SELECT 1 AS k, 'v2' AS v, 2 AS seq, false AS is_del \
+                             UNION ALL SELECT 2 AS k, 'x' AS v, 1 AS seq, true AS is_del;\n\
+                             CREATE STREAMING TABLE {cdc_tgt};\n\
+                             AUTO CDC INTO {cdc_tgt} FROM STREAM({cdc_src}) KEYS (k) APPLY AS DELETE WHEN is_del SEQUENCE BY seq COLUMNS * EXCEPT (is_del) STORED AS SCD TYPE 1;"
+                        )),
+                    },
+                ),
+            ),
+        })
+        .await
+        .expect("define sql elements");
+
+        // 5. Storage validation errors match Spark 4.3.0
+        let empty_err = exec_pipe(proto::PipelineCommand {
+            command_type: Some(proto::pipeline_command::CommandType::StartRun(
+                proto::pipeline_command::StartRun {
+                    dataflow_graph_id: Some(graph_id.clone()),
+                    dry: Some(true),
+                    storage: Some(String::new()),
+                    ..Default::default()
+                },
+            )),
+        })
+        .await
+        .expect_err("empty storage should fail");
+        assert!(empty_err.message().contains("Storage must be specified"));
+
+        let bad_uri_err = exec_pipe(proto::PipelineCommand {
+            command_type: Some(proto::pipeline_command::CommandType::StartRun(
+                proto::pipeline_command::StartRun {
+                    dataflow_graph_id: Some(graph_id.clone()),
+                    dry: Some(true),
+                    storage: Some("/tmp/no_scheme".into()),
+                    ..Default::default()
+                },
+            )),
+        })
+        .await
+        .expect_err("missing URI scheme should fail");
+        assert!(bad_uri_err.message().contains("PIPELINE_STORAGE_ROOT_INVALID"));
+
+        // 6. Dry run
+        let dry_res = exec_pipe(proto::PipelineCommand {
+            command_type: Some(proto::pipeline_command::CommandType::StartRun(
+                proto::pipeline_command::StartRun {
+                    dataflow_graph_id: Some(graph_id.clone()),
+                    dry: Some(true),
+                    storage: Some(storage_uri.clone()),
+                    ..Default::default()
+                },
+            )),
+        })
+        .await
+        .expect("dry run ok");
+        let dry_msgs: Vec<String> = dry_res
+            .iter()
+            .filter_map(|r| match r.response_type.as_ref() {
+                Some(proto::execute_plan_response::ResponseType::PipelineEventResult(e)) => {
+                    e.event.as_ref().and_then(|ev| ev.message.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(dry_msgs, vec!["Run is COMPLETED.".to_owned()]);
+
+        // 7. Real StartRun
+        let run_res = exec_pipe(proto::PipelineCommand {
+            command_type: Some(proto::pipeline_command::CommandType::StartRun(
+                proto::pipeline_command::StartRun {
+                    dataflow_graph_id: Some(graph_id.clone()),
+                    dry: Some(false),
+                    storage: Some(storage_uri.clone()),
+                    ..Default::default()
+                },
+            )),
+        })
+        .await
+        .expect("start run ok");
+        let run_msgs: Vec<String> = run_res
+            .iter()
+            .filter_map(|r| match r.response_type.as_ref() {
+                Some(proto::execute_plan_response::ResponseType::PipelineEventResult(e)) => {
+                    e.event.as_ref().and_then(|ev| ev.message.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(run_msgs.iter().any(|m| m.contains(&format!("Flow spark_catalog.default.{mv1_name} has COMPLETED."))));
+        assert!(run_msgs.iter().any(|m| m.contains(&format!("Flow spark_catalog.default.{mv2_name} has COMPLETED."))));
+        assert_eq!(run_msgs.last().map(String::as_str), Some("Run is COMPLETED."));
+
+        // Verify materialized tables via SQL
+        let query_rows = |sql: String| {
+            let server = server.clone();
+            let session_id = session_id.clone();
+            async move {
+                let mut stream = server
+                    .execute_plan(Request::new(proto::ExecutePlanRequest {
+                        session_id,
+                        plan: Some(proto::Plan {
+                            op_type: Some(proto::plan::OpType::Root(proto::Relation {
+                                common: None,
+                                rel_type: Some(proto::relation::RelType::Sql(proto::Sql {
+                                    query: sql,
+                                    ..Default::default()
+                                })),
+                            })),
+                        }),
+                        ..Default::default()
+                    }))
+                    .await
+                    .expect("sql ok")
+                    .into_inner();
+                let mut batches = Vec::new();
+                while let Some(item) = stream.next().await {
+                    let resp = item.expect("frame ok");
+                    if let Some(proto::execute_plan_response::ResponseType::ArrowBatch(ab)) =
+                        resp.response_type
+                    {
+                        let reader = datafusion::arrow::ipc::reader::StreamReader::try_new(
+                            std::io::Cursor::new(&ab.data),
+                            None,
+                        )
+                        .expect("ipc");
+                        for b in reader {
+                            batches.push(b.expect("batch"));
+                        }
+                    }
+                }
+                batches
+            }
+        };
+
+        let mv2_batches = query_rows(format!("SELECT id, uval FROM {mv2_name}")).await;
+        assert_eq!(mv2_batches.iter().map(|b| b.num_rows()).sum::<usize>(), 1);
+        assert_eq!(mv2_batches[0].column(1).as_string::<i32>().value(0), "B");
+
+        let cdc_batches = query_rows(format!("SELECT k, v, seq FROM {cdc_tgt}")).await;
+        assert_eq!(cdc_batches.iter().map(|b| b.num_rows()).sum::<usize>(), 1);
+        assert_eq!(cdc_batches[0].column(1).as_string::<i32>().value(0), "v2");
+
+        // 8. ExecuteOutputFlows standalone
+        exec_pipe(proto::PipelineCommand {
+            command_type: Some(proto::pipeline_command::CommandType::ExecuteOutputFlows(
+                proto::pipeline_command::ExecuteOutputFlows {
+                    define_output: Some(proto::pipeline_command::DefineOutput {
+                        output_name: Some(out_mv.clone()),
+                        output_type: Some(proto::OutputType::MaterializedView as i32),
+                        details: Some(
+                            proto::pipeline_command::define_output::Details::TableDetails(
+                                proto::pipeline_command::define_output::TableDetails::default(),
+                            ),
+                        ),
+                        ..Default::default()
+                    }),
+                    define_flows: vec![proto::pipeline_command::DefineFlow {
+                        flow_name: Some(out_mv.clone()),
+                        target_dataset_name: Some(out_mv.clone()),
+                        details: Some(
+                            proto::pipeline_command::define_flow::Details::RelationFlowDetails(
+                                proto::pipeline_command::define_flow::WriteRelationFlowDetails {
+                                    relation: Some(proto::Relation {
+                                        common: None,
+                                        rel_type: Some(proto::relation::RelType::Sql(proto::Sql {
+                                            query: "SELECT 42 AS answer".into(),
+                                            ..Default::default()
+                                        })),
+                                    }),
+                                },
+                            ),
+                        ),
+                        ..Default::default()
+                    }],
+                    full_refresh: Some(true),
+                    storage: Some(storage_uri.clone()),
+                    ..Default::default()
+                },
+            )),
+        })
+        .await
+        .expect("execute output flows");
+        let out_batches = query_rows(format!("SELECT answer FROM {out_mv}")).await;
+        assert_eq!(out_batches.iter().map(|b| b.num_rows()).sum::<usize>(), 1);
+
+        // 9. DropDataflowGraph (idempotent) + DATAFLOW_GRAPH_NOT_FOUND afterwards
+        for _ in 0..2 {
+            exec_pipe(proto::PipelineCommand {
+                command_type: Some(proto::pipeline_command::CommandType::DropDataflowGraph(
+                    proto::pipeline_command::DropDataflowGraph {
+                        dataflow_graph_id: Some(graph_id.clone()),
+                    },
+                )),
+            })
+            .await
+            .expect("drop graph idempotent");
+        }
+        let not_found = exec_pipe(proto::PipelineCommand {
+            command_type: Some(proto::pipeline_command::CommandType::StartRun(
+                proto::pipeline_command::StartRun {
+                    dataflow_graph_id: Some(graph_id.clone()),
+                    dry: Some(true),
+                    storage: Some(storage_uri),
+                    ..Default::default()
+                },
+            )),
+        })
+        .await
+        .expect_err("dropped graph should return DATAFLOW_GRAPH_NOT_FOUND");
+        assert!(not_found.message().contains("DATAFLOW_GRAPH_NOT_FOUND"));
+
+        // Cleanup catalog tables & storage dir
+        for tbl in [&mv1_name, &mv2_name, &cdc_tgt, &out_mv] {
+            let _ = query_rows(format!("DROP TABLE IF EXISTS {tbl}")).await;
+        }
+        let _ = std::fs::remove_dir_all(&storage_dir);
     }
 }
 

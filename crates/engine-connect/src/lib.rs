@@ -101,6 +101,7 @@ fn has_visible_subdirectory(path: &str) -> bool {
     })
 }
 mod input_file;
+mod pipelines;
 mod xml_source;
 mod json_source;
 mod csv_source;
@@ -556,6 +557,8 @@ pub struct ConnectSession {
     ml_models: Arc<RwLock<HashMap<String, ml_command::FittedMlModel>>>,
     /// ML summaries by ObjectRef id (Spark Connect MLCommand cache).
     ml_summaries: Arc<RwLock<HashMap<String, ml_command::MlSummaryData>>>,
+    /// Declarative Pipeline dataflow graphs registered in this session.
+    pipeline_graphs: Arc<RwLock<HashMap<String, pipelines::DataflowGraph>>>,
     /// Active structured-streaming queries by instance id.
     streaming_queries: Arc<RwLock<HashMap<String, Arc<streaming::StreamingQueryHandle>>>>,
     /// TransformWithState per-query state snapshots:
@@ -1012,6 +1015,7 @@ impl ConnectSession {
             python_udf_names: Arc::default(),
             ml_models: Arc::default(),
             ml_summaries: Arc::default(),
+            pipeline_graphs: Arc::default(),
             streaming_queries: Arc::default(),
             tws_snapshots: Arc::default(),
             tws_initialized: Arc::default(),
@@ -1045,6 +1049,7 @@ impl ConnectSession {
             python_udf_names: Arc::default(),
             ml_models: Arc::default(),
             ml_summaries: Arc::default(),
+            pipeline_graphs: Arc::default(),
             streaming_queries: Arc::default(),
             tws_snapshots: Arc::default(),
             tws_initialized: Arc::default(),
