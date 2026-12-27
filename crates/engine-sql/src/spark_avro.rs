@@ -552,9 +552,30 @@ pub fn avro_data_schema(files: &[String], options: &AvroFileOptions) -> Result<S
                 .ok_or_else(|| DataFusionError::Execution(format!("{first}: not an Avro data file")))?
         }
     };
+    avro_schema_data_type(&json, options)
+}
+
+/// The schema for a remote Avro file whose bytes have already been fetched
+/// from an object store. When `avroSchema` is absent, infer from its OCF
+/// header just as [`avro_data_schema`] does for a local file.
+pub fn avro_data_schema_from_bytes(
+    path: &str,
+    bytes: &[u8],
+    options: &AvroFileOptions,
+) -> Result<Schema> {
+    let json = match &options.avro_schema {
+        Some(json) => json.clone(),
+        None => crate::avro_writer::header_metadata(bytes)
+            .and_then(|meta| meta.get("avro.schema").and_then(|s| String::from_utf8(s.clone()).ok()))
+            .ok_or_else(|| DataFusionError::Execution(format!("{path}: not an Avro data file")))?,
+    };
+    avro_schema_data_type(&json, options)
+}
+
+fn avro_schema_data_type(json: &str, options: &AvroFileOptions) -> Result<Schema> {
     let field = output_field(&json, None)?;
     let data_type = match &options.union_prefix {
-        Some(prefix) => stable_union_names(field.data_type(), &avro_json(&json)?, prefix)?,
+        Some(prefix) => stable_union_names(field.data_type(), &avro_json(json)?, prefix)?,
         None => field.data_type().clone(),
     };
     let DataType::Struct(fields) = data_type else {
@@ -563,18 +584,84 @@ pub fn avro_data_schema(files: &[String], options: &AvroFileOptions) -> Result<S
     Ok(Schema::new(fields.iter().map(|f| f.as_ref().clone().with_nullable(true)).collect::<Vec<_>>()))
 }
 
+/// Spark's file reader resolves the top-level record by fields even when the
+/// writer and reader record names differ. Add the writer's full name as a
+/// reader alias so Arrow's Avro resolver accepts the same schema evolution.
+fn reader_schema_with_writer_alias(reader_json: &str, writer_json: &str) -> Result<String> {
+    let mut reader: serde_json::Value = serde_json::from_str(reader_json)
+        .map_err(|error| plan_error(format!("[INVALID_AVRO_SCHEMA] {error}: {reader_json}")))?;
+    let writer: serde_json::Value = serde_json::from_str(writer_json)
+        .map_err(|error| plan_error(format!("invalid writer Avro schema: {error}")))?;
+    if reader.get("type").and_then(serde_json::Value::as_str) != Some("record")
+        || writer.get("type").and_then(serde_json::Value::as_str) != Some("record")
+    {
+        return Ok(reader_json.to_owned());
+    }
+    let full_name = |schema: &serde_json::Value| {
+        let name = schema.get("name")?.as_str()?;
+        if name.contains('.') {
+            Some(name.to_owned())
+        } else {
+            schema
+                .get("namespace")
+                .and_then(serde_json::Value::as_str)
+                .map(|namespace| format!("{namespace}.{name}"))
+                .or_else(|| Some(name.to_owned()))
+        }
+    };
+    let Some(writer_name) = full_name(&writer) else {
+        return Ok(reader_json.to_owned());
+    };
+    if full_name(&reader).as_deref() == Some(writer_name.as_str()) {
+        return Ok(reader_json.to_owned());
+    }
+    let Some(record) = reader.as_object_mut() else {
+        return Ok(reader_json.to_owned());
+    };
+    let aliases = record
+        .entry("aliases")
+        .or_insert_with(|| serde_json::Value::Array(Vec::new()));
+    let Some(aliases) = aliases.as_array_mut() else {
+        return Err(plan_error("Avro record aliases must be a JSON array"));
+    };
+    if !aliases
+        .iter()
+        .any(|alias| alias.as_str() == Some(writer_name.as_str()))
+    {
+        aliases.push(serde_json::Value::String(writer_name));
+    }
+    serde_json::to_string(&reader).map_err(|error| {
+        plan_error(format!(
+            "cannot encode Avro reader schema with writer alias: {error}"
+        ))
+    })
+}
+
 /// One Avro data file read as Spark's `AvroFileFormat` reads it, its rows
 /// shaped as `target` (by name, or by position with
 /// `positionalFieldMatching`; missing columns are NULL).
 pub fn read_avro_file(path: &str, target: &Schema, options: &AvroFileOptions) -> Result<Vec<RecordBatch>> {
     let bytes = file_bytes(path)?;
+    read_avro_file_from_bytes(path, &bytes, target, options)
+}
+
+/// Read an Avro object whose bytes were obtained from an object store.
+pub fn read_avro_file_from_bytes(
+    path: &str,
+    bytes: &[u8],
+    target: &Schema,
+    options: &AvroFileOptions,
+) -> Result<Vec<RecordBatch>> {
     let meta = crate::avro_writer::header_metadata(&bytes)
         .ok_or_else(|| DataFusionError::Execution(format!("{path}: not an Avro data file")))?;
     let mode = file_rebase_mode(&meta, &options.rebase_mode)?;
     let writer_json = meta.get("avro.schema").and_then(|s| String::from_utf8(s.clone()).ok()).unwrap_or_default();
     let mut builder = ReaderBuilder::new().with_tz(Tz::Utc).with_batch_size(8192);
     if let Some(json) = &options.avro_schema {
-        builder = builder.with_reader_schema(AvroSchema::new(json.clone()));
+        builder = builder.with_reader_schema(AvroSchema::new(reader_schema_with_writer_alias(
+            json,
+            &writer_json,
+        )?));
     }
     let reader = builder
         .build(std::io::BufReader::new(std::io::Cursor::new(bytes)))

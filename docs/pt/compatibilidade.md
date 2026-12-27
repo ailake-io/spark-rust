@@ -81,12 +81,32 @@ binário (`protoc --include_imports --descriptor_set_out=...`); classes Java
 de mensagem não estão disponíveis. Diferenças: `to_avro` sem schema marca
 como nuláveis valores montados com literais (no Spark não são), o que
 acrescenta o byte do ramo `["T","null"]`; colunas nuláveis saem iguais ao
-Spark, e um schema explícito dá os bytes exatos. Schemas de leitura Avro
-(opção `avroSchema`) não são suportados. Mensagens Protobuf recursivas falham
+Spark, e um schema explícito dá os bytes exatos. Leitores de arquivo aceitam
+`avroSchema`; o Spark Connect também resolve `avroSchemaUrl`. Uma URL HTTP de
+schema foi comparada com Spark 4.3.0, incluindo nomes diferentes de record
+writer/reader, promoção de `INT` para `BIGINT` e default de campo no reader.
+No teste focal do motor Rust, o Connect também lê Avro em object store (`s3://`)
+com `basePath` explícito e partição `day=2026`, tanto usando `avroSchemaUrl`
+quanto inferindo o schema writer. A leitura de partição remota ainda não foi
+comparada diferencialmente com Spark; HTTPS, `file:` e a matriz completa de
+opções também precisam dessa comparação. Valores Protobuf
+`Any` cujo type URL não está no descriptor set fornecido falham com
+`MALFORMED_PROTOBUF_MESSAGE` nos dois motores, como no Spark; registry externo
+não faz parte desse comportamento do Spark. Mensagens Protobuf recursivas falham
 com `RECURSIVE_PROTOBUF_SCHEMA`, como no padrão do Spark. Arquivos de
 descriptor precisam ser arquivos comuns de até 16 MiB; descriptors com
 referências que não resolvem são recusados, e uma mensagem pode expandir para
 no máximo 100.000 campos.
+
+## Collations Unicode
+
+O motor usa ICU4X para as chaves de ordenação Unicode e os tailorings de locale.
+Os testes focais reproduzem `ﬁ = fi` em `UNICODE_CI`, `ß != ss` em `de_CI`, os
+casos turcos de `tr_CI`, `contains` sem distinção de acento, `replace` sob
+`UNICODE_CI`, `startswith` em dinamarquês, `instr` em turco, a sugestão
+`en_USA` e o erro Spark de `locate` com argumento collated. A suíte diferencial verifica sv/da/is/zh para as entradas cobertas; a lista ampla p127 do Spark retornou ordem diferente de consultas com subconjuntos e segue como ressalva para declarar paridade universal. O Spark usa ICU4J e o projeto usa
+ICU4X; versões de dados distintas ainda impedem declarar equivalência para
+todas as 1.164 collations do Spark.
 
 ## Diferenças conhecidas
 
@@ -101,7 +121,9 @@ no máximo 100.000 campos.
   partição própria e `sortBy` distribuído por faixas. O adaptador Python e o
   motor RDD nativo Rust se sobrepõem, mas não são certificados em toda a
   superfície: o catálogo RDD marca 102 de 106 entradas como subconjunto local
-  testado. O motor Rust já inclui `mapPartitionsWithIndex`, `zipWithIndex`,
+  testado; quatro writers Hadoop genéricos têm subset testado somente pelo
+  plugin JVM e não fazem parte do suporte nativo de `engine-rdd`. O motor Rust
+  já inclui `mapPartitionsWithIndex`, `zipWithIndex`,
   `saveAsTextFile` e caminhos locais específicos para SequenceFile/Pickle. Os
   formatos Hadoop do adaptador Python (`saveAsHadoopFile`,
   `saveAsNewAPIHadoopFile`, `saveAsSequenceFile`, `saveAs*HadoopDataset`,

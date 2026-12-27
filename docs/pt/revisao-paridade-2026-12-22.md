@@ -38,7 +38,7 @@ Atualizado em 2026-12-25: as sondas de [auditoria-paridade-2026-12-25.md](audito
 | P2 | RDD | `subtractByKey` corrigido (portable_hash, 2026-12-25). Sem diferença no diferencial RDD (88 + 17 + 16 casos contra `local[2]`); `saveAsHadoop*`/`saveAsSequenceFile`/`hadoopFile` dependem do plugin JVM. |
 | P3 | Lateral correlacionado: limites | Fallback por valor de fora: padrão 10 mil valores distintos e 10 milhões de linhas por lado (DataFrame e SQL), ajustáveis por `SPARK_RUST_LATERAL_MAX_BINDINGS`/`_ROWS`/`_BYTES`/`_ARROW_BYTES`; acima disso erro (Spark não tem limite). Decorrelar em join tira o limite. |
 | Plugin JVM (fica para o fim) | Hadoop/Scala | `saveAsHadoopFile`/`saveAsHadoopDataset` e demais `saveAsHadoop*`; invocar função de `CREATE FUNCTION ... AS 'classe'` (precisa de bridge e tipo de retorno); `CREATE TEMPORARY FUNCTION` com classe; Scala `foreach`/`foreachBatch` do streaming; listeners/callbacks Scala. |
-| Dependente da JVM | JPEG YCCK | O Spark lê pelo ImageIO do JDK, que converte YCCK/CMYK com a gestão de cor do próprio JDK; a decodificação nativa fica a poucos níveis por canal (mediana 1–4) e igualdade exata exigiria reproduzir essa conversão do JDK. |
+| Dependente da JVM | JPEG YCCK | Atualização 2026-12-26: o decoder nativo fica com diferença mediana de 0–2 níveis por canal nos fixtures Spark, incluindo probe CMYK/YCCK saturado; não há igualdade byte a byte universal. Com o plugin, `ImageSchema.decode` do Spark fornece pixels byte a byte. |
 
 ## Inventários (`compat/spark-4.3.0/*.csv`)
 

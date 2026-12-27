@@ -1,7 +1,7 @@
 //! Spark's generic file-source options (`pathGlobFilter`,
 //! `recursiveFileLookup`, `modifiedBefore`/`modifiedAfter`, `basePath`) for
-//! local paths: which files a read covers and the partition values each one
-//! carries.
+//! local and object-store paths: which files a read covers and the partition
+//! values each one carries.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -224,6 +224,67 @@ fn percent_decode(value: &str) -> String {
         index += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Apply Spark's generic file-selection options to object-store metadata and
+/// derive Hive partition values relative to `basePath` (or the read path).
+pub(crate) fn select_remote_files(
+    root: &str,
+    entries: Vec<(String, u64, i64)>,
+    options: &HashMap<String, &str>,
+) -> Result<Vec<SelectedFile>, String> {
+    let recursive = match options.get("recursivefilelookup") {
+        Some(value) => parse_bool("recursiveFileLookup", value)?,
+        None => false,
+    };
+    let glob = options.get("pathglobfilter").copied();
+    let after = options
+        .get("modifiedafter")
+        .map(|value| parse_timestamp("modifiedAfter", value))
+        .transpose()?;
+    let before = options
+        .get("modifiedbefore")
+        .map(|value| parse_timestamp("modifiedBefore", value))
+        .transpose()?;
+    let base = options
+        .get("basepath")
+        .copied()
+        .unwrap_or(root)
+        .trim_end_matches('/');
+    let root = root.trim_end_matches('/');
+    if root != base && !root.starts_with(&format!("{base}/")) {
+        return Err(format!("Wrong basePath {base} for the root path: {root}"));
+    }
+
+    let base_prefix = format!("{base}/");
+    let mut selected = Vec::new();
+    for (path, _size, modified) in entries {
+        let name = path.rsplit('/').next().unwrap_or(&path);
+        if glob.is_some_and(|pattern| !glob_matches(pattern, name))
+            || after.is_some_and(|after| modified <= after)
+            || before.is_some_and(|before| modified >= before)
+        {
+            continue;
+        }
+        let partitions = if recursive {
+            Vec::new()
+        } else {
+            path.strip_prefix(&base_prefix)
+                .and_then(|relative| relative.rsplit_once('/').map(|(dirs, _)| dirs))
+                .unwrap_or("")
+                .split('/')
+                .filter_map(|segment| segment.split_once('='))
+                .map(|(key, value)| {
+                    let value =
+                        (value != "__HIVE_DEFAULT_PARTITION__").then(|| percent_decode(value));
+                    (percent_decode(key), value)
+                })
+                .collect()
+        };
+        selected.push(SelectedFile { path, partitions });
+    }
+    selected.sort_by(|left, right| left.path.cmp(&right.path));
+    Ok(selected)
 }
 
 /// Hadoop GlobFilter subset: `*`, `?`, `[abc]`/`[a-z]`/`[^a]`, `{a,b}`.

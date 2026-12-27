@@ -19247,6 +19247,7 @@ impl NativeSession {
             context.register_udf(ScalarUDF::new_from_impl(spark_collation::CollationFunction::new(name)));
         }
         context.register_udf(ScalarUDF::new_from_impl(spark_collation::CollationSubstringIndex::new()));
+        context.register_udf(ScalarUDF::new_from_impl(spark_collation::CollationReplace::new()));
         for name in ["chr", "char"] {
             context.register_udf(ScalarUDF::new_from_impl(spark_misc::SparkChr::new(name)));
         }
@@ -20891,6 +20892,19 @@ impl NativeSession {
     /// Write one object (object stores replace an object atomically).
     pub async fn object_store_put(&self, path: &str, bytes: Vec<u8>) -> Result<()> {
         spark_object_store::put(&self.context.runtime_env(), path, bytes).await
+    }
+
+    /// Register an object store for this session (primarily useful for
+    /// embedded stores and deterministic tests).
+    pub fn register_object_store(
+        &self,
+        url: &str,
+        store: Arc<dyn object_store::ObjectStore>,
+    ) -> Result<()> {
+        let url = url::Url::parse(url)
+            .map_err(|error| DataFusionError::Plan(format!("invalid object-store URL: {error}")))?;
+        self.context.register_object_store(&url, store);
+        Ok(())
     }
 
     /// One object's bytes, `None` when it does not exist.

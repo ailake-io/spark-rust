@@ -29,6 +29,10 @@ engine-ml = { path = "../engine-ml" }
 strsim.workspace = true
 fancy-regex.workspace = true
 flate2.workspace = true
+icu_casemap.workspace = true
+icu_collator.workspace = true
+icu_locale_core.workspace = true
+icu_normalizer.workspace = true
 lz4_flex = "=0.11.7"
 snap = "=1.1.2"
 bzip2 = "=0.6.1"

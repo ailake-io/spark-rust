@@ -149,8 +149,9 @@ paridade completa de diagnósticos continuam pendentes.
 [`pyspark_rdd_api.csv`](pyspark_rdd_api.csv) lista os 106 métodos documentados
 em `pyspark.RDD` no Spark 4.3.0 e compara seus nomes com a API atual de
 `engine-rdd`. O catálogo atual tem 106 métodos: 102 estão classificados como
-subconjuntos locais testados e quatro APIs Hadoop genéricas não têm runtime ou
-suporte nativo. Esse rótulo não certifica assinatura, todos os overloads,
+subconjuntos locais testados; as quatro saídas Hadoop genéricas estão
+implementadas e testadas pelo plugin JVM, mas não pelo motor nativo Rust. Esse
+rótulo não certifica assinatura, todos os overloads,
 fronteiras de tipos/erros nem execução distribuída. As diferenças comprovadas e
 os limites por método estão descritos nas linhas do CSV. Até agora foram
 validados em Spark 4.3.0 os hashes portáteis de agregações por chave,
@@ -166,7 +167,11 @@ serialização intercambiável com Spark e materialização lazy ainda faltam.
 `barrier().mapPartitions` tem sincronização e
 `allGather` local entre partições; coordenação distribuída entre workers ainda
 falta. `saveAsSequenceFile` escreve SequenceFile V6 sem compressão no filesystem
-local para tipos Rust que implementem `HadoopWritable`. `saveAsPickleFile` grava
+local para tipos Rust que implementem `HadoopWritable`. As APIs genéricas
+`saveAsHadoopFile`, `saveAsHadoopDataset`, `saveAsNewAPIHadoopFile` e
+`saveAsNewAPIHadoopDataset` rodam apenas pelo plugin JVM, com as classes Hadoop
+que o Spark fornece; não são suporte nativo de `engine-rdd`. O subset testado
+está em `docs/pt/auditoria-paridade-2026-12-25.md`. `saveAsPickleFile` grava
 SequenceFile V6 com valores Pickle protocol 3 em lotes Java-serializados sem
 JVM; exige `Serialize` e não reproduz bytes do CPython nem tipos Python
 arbitrários. Codecs de compressão, filesystems Hadoop e `OutputFormat`
@@ -182,12 +187,16 @@ vazias, depths 1/4 e rejeição de depth 0; layouts de árvore e shuffle distrib
 continuam sem verificação.
 `coalesce` agora distribui ranges contínuos com limites `floor(i*n/m)` como Spark,
 e testa entradas vazias, aumento sem shuffle e `shuffle=true`; a execução continua
-local. `subtractByKey` testa chaves repetidas, valores preservados, entradas vazias
-e a contagem de partições do lado esquerdo; particionadores customizados, shuffle
-distribuído e hashing Python continuam pendentes.
+local. `subtractByKey` testa chaves repetidas, valores preservados, entradas vazias,
+partições e layout por `portable_hash` de PySpark 3.10; o shuffle local é reutilizado
+entre actions. A variante explícita `subtract_with_siphash13` teve placements
+comparados ao Spark 4.3.0/CPython 3.11.3. A API padrão não seleciona o perfil
+automaticamente pela versão do Python. Retries, spill e shuffle distribuído
+continuam pendentes.
 `combineByKey` testa `createCombiner`, `mergeValue` e `mergeCombiners` distintos,
-chaves em múltiplas partições e entradas vazias; callbacks Python, `partitionFunc`,
-`portable_hash` e ordenação do merge distribuído não estão verificados.
+chaves em múltiplas partições, entradas vazias e layout `portable_hash` para
+strings. Callbacks Python, retries e ordenação do merge distribuído permanecem
+fora do subset validado.
 
 Fonte: <https://spark.apache.org/docs/4.3.0/api/python/reference/api/pyspark.RDD.html>
 

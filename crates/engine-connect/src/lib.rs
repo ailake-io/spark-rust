@@ -13,6 +13,7 @@ pub mod plugin_proto {
     tonic::include_proto!("spark.rust.plugin.v1");
 }
 
+mod avro_schema_url;
 mod catalog;
 mod duckdb_plugin;
 mod jvm_plugin;
@@ -11807,6 +11808,24 @@ impl ConnectSession {
                 "[UNABLE_TO_INFER_SCHEMA] Unable to infer schema for {format_name}. It must be specified manually. SQLSTATE: 42KD9"
             )));
         }
+        let mut avro_remote_bytes = HashMap::new();
+        if avro.is_some() {
+            for file in files
+                .iter()
+                .filter(|file| engine_sql::is_object_store_path(&file.path))
+            {
+                let bytes = self
+                    .sql
+                    .object_store_get(&file.path, u64::MAX)
+                    .await?
+                    .ok_or_else(|| {
+                        ConnectError::Sql(datafusion::error::DataFusionError::Execution(
+                            format!("{}: not an Avro data file", file.path),
+                        ))
+                    })?;
+                avro_remote_bytes.insert(file.path.clone(), bytes);
+            }
+        }
         let mut columns: Vec<String> = Vec::new();
         for file in &files {
             for (key, _) in &file.partitions {
@@ -11838,8 +11857,20 @@ impl ConnectSession {
             Some(options) => Some(Arc::new(match &file_schema {
                 Some(schema) => schema.as_ref().clone(),
                 None => {
-                    let paths: Vec<String> = files.iter().map(|file| file.path.clone()).collect();
-                    engine_sql::spark_avro::avro_data_schema(&paths, options)?
+                    let first_remote = files
+                        .first()
+                        .and_then(|first| avro_remote_bytes.get(&first.path).map(|bytes| (first, bytes)));
+                    if let Some((first, bytes)) = first_remote {
+                        engine_sql::spark_avro::avro_data_schema_from_bytes(
+                            &first.path,
+                            bytes,
+                            options,
+                        )?
+                    } else {
+                        let paths: Vec<String> =
+                            files.iter().map(|file| file.path.clone()).collect();
+                        engine_sql::spark_avro::avro_data_schema(&paths, options)?
+                    }
                 }
             })),
             None => None,
@@ -11847,7 +11878,15 @@ impl ConnectSession {
         let mut result: Option<NativeQuery> = None;
         for file in files {
             let mut query = if let (Some(options), Some(target)) = (avro, &avro_target) {
-                let batches = engine_sql::spark_avro::read_avro_file(&file.path, target, options)?;
+                let batches = match avro_remote_bytes.get(&file.path) {
+                    Some(bytes) => engine_sql::spark_avro::read_avro_file_from_bytes(
+                        &file.path,
+                        bytes,
+                        target,
+                        options,
+                    )?,
+                    None => engine_sql::spark_avro::read_avro_file(&file.path, target, options)?,
+                };
                 self.sql.read_batches(target.clone(), vec![batches]).map_err(ConnectError::Sql)?
             } else if format_name == "ORC" {
                 self.sql.read_orc(&file.path)?
@@ -12273,13 +12312,20 @@ impl ConnectSession {
                     conf("spark.sql.caseSensitive", "false").trim().eq_ignore_ascii_case("true"),
                 );
                 if avro.avro_schema.is_none() {
-                    if let Some(url) = pairs.iter().find(|(k, _)| k.eq_ignore_ascii_case("avroSchemaUrl")).map(|(_, v)| v) {
-                        let file = url.strip_prefix("file://").or_else(|| url.strip_prefix("file:")).unwrap_or(url);
-                        avro.avro_schema = Some(std::fs::read_to_string(file).map_err(|error| {
-                            ConnectError::UnsupportedPlan(format!(
-                                "{JVM_EXCEPTION_PREFIX}java.io.FileNotFoundException] File {url} does not exist ({error})"
-                            ))
-                        })?);
+                    if let Some(url) = pairs
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("avroSchemaUrl"))
+                        .map(|(_, v)| v)
+                    {
+                        avro.avro_schema = Some(
+                            avro_schema_url::read(url)
+                                .await
+                                .map_err(|error| {
+                                    ConnectError::UnsupportedPlan(format!(
+                                        "{JVM_EXCEPTION_PREFIX}java.io.FileNotFoundException] File {url} does not exist ({error})"
+                                    ))
+                                })?,
+                        );
                     }
                 }
                 // Spark ignores options it does not know; the file-selection
@@ -12297,6 +12343,23 @@ impl ConnectSession {
                         && (paths.iter().any(|path| !path.ends_with(".avro"))
                             || engine_sql::spark_avro::avro_needs_file_reader(&paths, &avro))
                     {
+                        return self.read_avro_files(files, schema, &avro).await;
+                    }
+                }
+                // Use the per-file reader for object-store Avro so reader
+                // schemas, rebasing, union names and Hive partitions follow
+                // the same path as local files.
+                if engine_sql::is_object_store_path(path) {
+                    let entries = self.sql.object_store_files(path).await?;
+                    let mut files = file_selection::select_remote_files(path, entries, &lowered)
+                        .map_err(ConnectError::UnsupportedPlan)?;
+                    if lowered
+                        .get("ignoreextension")
+                        .is_some_and(|value| value.trim().eq_ignore_ascii_case("false"))
+                    {
+                        files.retain(|file| file.path.ends_with(".avro"));
+                    }
+                    if !files.is_empty() {
                         return self.read_avro_files(files, schema, &avro).await;
                     }
                 }

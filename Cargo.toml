@@ -38,6 +38,10 @@ arrow-avro = { version = "60.2.0", default-features = false }
 strsim = "0.11.1"
 fancy-regex = "0.11.0"
 flate2 = "1.1.11"
+icu_collator = { version = "=2.4.1", features = ["unstable"] }
+icu_casemap = "=2.4.0"
+icu_locale_core = { version = "=2.4.0", features = ["alloc"] }
+icu_normalizer = "=2.4.0"
 
 # Patched copies: cluster mutual TLS for the scheduler/executor gRPC ports
 # (search for "spark-rust patch" / "ClusterTls").
