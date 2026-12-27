@@ -25,6 +25,7 @@ mod count_vectorizer;
 mod dataframe_ml;
 mod dct;
 mod decision_tree;
+pub mod distributed;
 mod elementwise_product;
 mod feature_hasher;
 mod fm;
@@ -104,6 +105,10 @@ pub use dataframe_ml::{
     LinearRegressionEstimator, LogisticRegressionEstimator, MinMaxScalerEstimator, MlColumn,
     MlDataFrame, NormalizerStage, PipelineStage, RFormulaEstimator, StandardScalerEstimator,
     StringIndexerEstimator, VectorAssemblerStage,
+};
+pub use distributed::{
+    KMeansInitPartitionSample, KMeansPartitionStats, LinearRegressionPartitionSummary,
+    NaiveBayesPartitionStats,
 };
 pub use dct::{DCT, DCTError};
 pub use decision_tree::{
@@ -1906,6 +1911,18 @@ impl KMeansConfig {
     pub fn seed(&self) -> u64 {
         self.seed
     }
+
+    pub fn partitions_or_one(&self) -> usize {
+        self.partitions.max(1)
+    }
+
+    pub fn is_init_random(&self) -> bool {
+        self.init_random
+    }
+
+    pub fn init_steps_count(&self) -> usize {
+        self.init_steps.max(1)
+    }
 }
 
 /// Deterministic local KMeans implementation over native Rust vectors.
@@ -2045,6 +2062,25 @@ pub struct KMeansModel {
 }
 
 impl KMeansModel {
+    pub(crate) fn from_distributed(
+        seed: u64,
+        distance_measure: KMeansDistanceMeasure,
+        centroids: Vec<MlVector>,
+        iterations: usize,
+        training_cost: f64,
+    ) -> Self {
+        Self {
+            uid: string_indexer::generate_ml_uid("KMeans"),
+            features_col: "features".to_string(),
+            prediction_col: "prediction".to_string(),
+            seed,
+            distance_measure,
+            centroids,
+            iterations,
+            training_cost,
+        }
+    }
+
     pub fn centroids(&self) -> &[MlVector] {
         &self.centroids
     }
@@ -2853,6 +2889,31 @@ pub struct NaiveBayesModel {
 }
 
 impl NaiveBayesModel {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_distributed(
+        model_type: NaiveBayesModelType,
+        class_labels: Vec<f64>,
+        log_priors: Vec<f64>,
+        log_feature_probabilities: Vec<Vec<f64>>,
+        sigma: Vec<Vec<f64>>,
+        feature_count: usize,
+        smoothing: f64,
+    ) -> Self {
+        Self {
+            uid: string_indexer::generate_ml_uid("NaiveBayes"),
+            features_col: "features".to_string(),
+            label_col: "label".to_string(),
+            prediction_col: "prediction".to_string(),
+            model_type,
+            class_labels,
+            log_priors,
+            log_feature_probabilities,
+            sigma,
+            feature_count,
+            smoothing,
+        }
+    }
+
     pub fn class_labels(&self) -> &[f64] {
         &self.class_labels
     }

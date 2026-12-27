@@ -25,12 +25,13 @@ use engine_ml::{
     FMClassificationModel, FMClassifier, FMRegressionModel, FMRegressor, FittedMinMaxScaler,
     FittedStandardScaler, GBTClassificationModel, GBTClassifier, GBTRegressionModel, GBTRegressor,
     GaussianCovariance, GaussianMixture, GaussianMixtureConfig, GaussianMixtureModel, HashingTF,
-    IDF, IDFModel, KMeans, KMeansConfig, KMeansDistanceMeasure, KMeansModel, LinearRegression,
-    LinearRegressionModel, LinearSVC, LinearSVCModel, LocalLDAModel, LogisticRegression,
+    IDF, IDFModel, KMeans, KMeansConfig, KMeansDistanceMeasure, KMeansInitPartitionSample,
+    KMeansModel, KMeansPartitionStats, LinearRegression, LinearRegressionModel,
+    LinearRegressionPartitionSummary, LinearSVC, LinearSVCModel, LocalLDAModel, LogisticRegression,
     LogisticRegressionConfig, LogisticRegressionModel, MaxAbsScaler, MaxAbsScalerModel,
     MinMaxScaler, MlVector, MulticlassLogisticRegressionModel,
     MultilayerPerceptronClassificationModel, MultilayerPerceptronClassifier, NGram, NaiveBayes,
-    NaiveBayesConfig, NaiveBayesModel, NaiveBayesModelType, Normalizer,
+    NaiveBayesConfig, NaiveBayesModel, NaiveBayesModelType, NaiveBayesPartitionStats, Normalizer,
     OneHotEncoderHandleInvalid, OneHotEncoderModel, OneVsRest, OneVsRestBaseClassifier,
     OneVsRestModel, PCA,
     PCAModel, PicInitMode, PolynomialExpansion, PowerIterationClustering, QuantileDiscretizer,
@@ -702,6 +703,277 @@ fn extract_labels(
         }
     }
     Ok(out)
+}
+
+fn scalar_label_from_column(
+    column: &ArrayRef,
+    row: usize,
+    column_name: &str,
+) -> Result<f64, ConnectError> {
+    let scalar = ScalarValue::try_from_array(column, row).map_err(ConnectError::Sql)?;
+    match scalar {
+        ScalarValue::Float64(Some(v)) => Ok(v),
+        ScalarValue::Float32(Some(v)) => Ok(f64::from(v)),
+        ScalarValue::Int32(Some(v)) => Ok(f64::from(v)),
+        ScalarValue::Int64(Some(v)) => Ok(v as f64),
+        _ => Err(ConnectError::UnsupportedPlan(format!(
+            "ML label column {column_name:?} must be numeric and non-null"
+        ))),
+    }
+}
+
+async fn distributed_fit_linear_regression(
+    query: &NativeQuery,
+    features_col: &str,
+    label_col: &str,
+    params: Option<&proto::MlParams>,
+) -> Result<LinearRegressionModel, ConnectError> {
+    use futures::StreamExt;
+    use futures::future::try_join_all;
+
+    let mut lr = LinearRegression::new();
+    if let Some(reg) = param_f64(params, "regParam") {
+        lr = lr.with_reg_param(reg).map_err(|e| sql_exec_err(e.to_string()))?;
+    }
+    if let Some(fit_intercept) = param_bool(params, "fitIntercept") {
+        lr = lr.with_fit_intercept(fit_intercept);
+    }
+    let schema = query.arrow_schema();
+    let feat_idx = schema.index_of(features_col)?;
+    let label_idx = schema.index_of(label_col)?;
+    let fit_intercept = lr.fit_intercept();
+    let label_name = label_col.to_owned();
+
+    let streams = query
+        .execute_stream_partitioned()
+        .await
+        .map_err(ConnectError::Sql)?;
+    let tasks = streams.into_iter().map(|mut stream| {
+        let label_name = label_name.clone();
+        async move {
+            let mut summary = LinearRegressionPartitionSummary::new(fit_intercept);
+            while let Some(batch) = stream.next().await {
+                let batch = batch.map_err(ConnectError::Sql)?;
+                let feat_col = batch.column(feat_idx);
+                let lbl_col = batch.column(label_idx);
+                for row in 0..batch.num_rows() {
+                    let vec = arrow_row_to_ml_vector(feat_col, row)?;
+                    let label = scalar_label_from_column(lbl_col, row, &label_name)?;
+                    summary
+                        .push(&vec, label, 1.0)
+                        .map_err(|e| sql_exec_err(e.to_string()))?;
+                }
+            }
+            Ok::<_, ConnectError>(summary)
+        }
+    });
+    let summaries = try_join_all(tasks).await?;
+    let mut merged = LinearRegressionPartitionSummary::new(fit_intercept);
+    for summary in &summaries {
+        merged
+            .merge(summary)
+            .map_err(|e| sql_exec_err(e.to_string()))?;
+    }
+    merged.finalize(&lr).map_err(|e| sql_exec_err(e.to_string()))
+}
+
+async fn distributed_fit_naive_bayes(
+    query: &NativeQuery,
+    features_col: &str,
+    label_col: &str,
+    params: Option<&proto::MlParams>,
+) -> Result<NaiveBayesModel, ConnectError> {
+    use futures::StreamExt;
+    use futures::future::try_join_all;
+
+    let mut config = NaiveBayesConfig::default();
+    if let Some(model_type) = param_string(params, "modelType") {
+        let parsed = NaiveBayesModelType::from_name(&model_type).ok_or_else(|| {
+            ConnectError::UnsupportedPlan(format!(
+                "NaiveBayes modelType {model_type:?} is invalid (expected multinomial, bernoulli, complement, or gaussian)"
+            ))
+        })?;
+        config = config.with_model_type(parsed);
+    }
+    if let Some(smoothing) = param_f64(params, "smoothing") {
+        config = config
+            .with_smoothing(smoothing)
+            .map_err(|e| sql_exec_err(e.to_string()))?;
+    }
+    let schema = query.arrow_schema();
+    let feat_idx = schema.index_of(features_col)?;
+    let label_idx = schema.index_of(label_col)?;
+    let label_name = label_col.to_owned();
+
+    let streams = query
+        .execute_stream_partitioned()
+        .await
+        .map_err(ConnectError::Sql)?;
+    let tasks = streams.into_iter().map(|mut stream| {
+        let config = config.clone();
+        let label_name = label_name.clone();
+        async move {
+            let mut stats =
+                NaiveBayesPartitionStats::new(config).map_err(|e| sql_exec_err(e.to_string()))?;
+            while let Some(batch) = stream.next().await {
+                let batch = batch.map_err(ConnectError::Sql)?;
+                let feat_col = batch.column(feat_idx);
+                let lbl_col = batch.column(label_idx);
+                for row in 0..batch.num_rows() {
+                    let vec = arrow_row_to_ml_vector(feat_col, row)?;
+                    let label = scalar_label_from_column(lbl_col, row, &label_name)?;
+                    stats
+                        .push(&vec, label)
+                        .map_err(|e| sql_exec_err(e.to_string()))?;
+                }
+            }
+            Ok::<_, ConnectError>(stats)
+        }
+    });
+    let parts = try_join_all(tasks).await?;
+    let mut merged =
+        NaiveBayesPartitionStats::new(config).map_err(|e| sql_exec_err(e.to_string()))?;
+    for part in parts {
+        merged
+            .merge(part)
+            .map_err(|e| sql_exec_err(e.to_string()))?;
+    }
+    merged.finalize().map_err(|e| sql_exec_err(e.to_string()))
+}
+
+async fn distributed_fit_kmeans(
+    query: &NativeQuery,
+    features_col: &str,
+    params: Option<&proto::MlParams>,
+) -> Result<KMeansModel, ConnectError> {
+    use futures::StreamExt;
+    use futures::future::try_join_all;
+
+    let k = param_usize(params, "k").unwrap_or(2);
+    let mut config = KMeansConfig::new(k).map_err(|e| sql_exec_err(e.to_string()))?;
+    if let Some(distance) = param_string(params, "distanceMeasure") {
+        let measure = KMeansDistanceMeasure::from_name(&distance).ok_or_else(|| {
+            ConnectError::UnsupportedPlan(format!(
+                "KMeans distanceMeasure {distance:?} is invalid (expected euclidean or cosine)"
+            ))
+        })?;
+        config = config.with_distance_measure(measure);
+    }
+    if let Some(max_iter) = param_usize(params, "maxIter") {
+        config = config
+            .with_max_iterations(max_iter)
+            .map_err(|e| sql_exec_err(e.to_string()))?;
+    }
+    if let Some(tol) = param_f64(params, "tol") {
+        config = config
+            .with_tolerance(tol)
+            .map_err(|e| sql_exec_err(e.to_string()))?;
+    }
+    let seed = param_i64(params, "seed").unwrap_or_else(|| {
+        "org.apache.spark.ml.clustering.KMeans"
+            .encode_utf16()
+            .fold(0i32, |h, c| h.wrapping_mul(31).wrapping_add(i32::from(c))) as i64
+    });
+    config = config.with_seed(seed as u64);
+    let random = param_string(params, "initMode")
+        .is_some_and(|m| m.eq_ignore_ascii_case("random"));
+    config = config.with_init(random, param_usize(params, "initSteps").unwrap_or(2));
+    config = config.with_partitions(std::thread::available_parallelism().map_or(1, |n| n.get()));
+
+    let schema = query.arrow_schema();
+    let feat_idx = schema.index_of(features_col)?;
+    let measure = config.distance_measure();
+    let max_init_per_partition = 4096usize.max(k.saturating_mul(64));
+
+    // Pass 1: bounded per-partition sample for seeded k-means|| / random initialization.
+    let init_streams = query
+        .execute_stream_partitioned()
+        .await
+        .map_err(ConnectError::Sql)?;
+    let init_tasks = init_streams.into_iter().enumerate().map(|(pid, mut stream)| {
+        let seed_u64 = config.seed();
+        async move {
+            let mut sample = KMeansInitPartitionSample::new(pid, seed_u64, max_init_per_partition);
+            while let Some(batch) = stream.next().await {
+                let batch = batch.map_err(ConnectError::Sql)?;
+                let feat_col = batch.column(feat_idx);
+                for row in 0..batch.num_rows() {
+                    let vec = arrow_row_to_ml_vector(feat_col, row)?;
+                    sample.push(&vec).map_err(|e| sql_exec_err(e.to_string()))?;
+                }
+            }
+            Ok::<_, ConnectError>(sample)
+        }
+    });
+    let init_parts = try_join_all(init_tasks).await?;
+    let (dim, _total_rows, mut centroids) =
+        KMeansInitPartitionSample::init_centroids(init_parts, &config)
+            .map_err(|e| sql_exec_err(e.to_string()))?;
+
+    // Iterative streaming partition-parallel Lloyd steps (O(k * d) per partition).
+    let mut iterations = 0usize;
+    let effective_k = centroids.len();
+    for iteration in 0..config.max_iterations() {
+        let streams = query
+            .execute_stream_partitioned()
+            .await
+            .map_err(ConnectError::Sql)?;
+        let shared_centroids = Arc::new(centroids.clone());
+        let tasks = streams.into_iter().map(|mut stream| {
+            let c = Arc::clone(&shared_centroids);
+            async move {
+                let mut stats = KMeansPartitionStats::new(effective_k, dim, measure);
+                while let Some(batch) = stream.next().await {
+                    let batch = batch.map_err(ConnectError::Sql)?;
+                    let feat_col = batch.column(feat_idx);
+                    for row in 0..batch.num_rows() {
+                        let vec = arrow_row_to_ml_vector(feat_col, row)?;
+                        stats.push(&vec, &c).map_err(|e| sql_exec_err(e.to_string()))?;
+                    }
+                }
+                Ok::<_, ConnectError>(stats)
+            }
+        });
+        let part_stats = try_join_all(tasks).await?;
+        let mut merged = KMeansPartitionStats::new(effective_k, dim, measure);
+        for ps in &part_stats {
+            merged.merge(ps);
+        }
+        let (updated, largest_movement) = merged
+            .next_centroids(&centroids)
+            .map_err(|e| sql_exec_err(e.to_string()))?;
+        centroids = updated;
+        iterations = iteration + 1;
+        if largest_movement <= config.tolerance() {
+            break;
+        }
+    }
+
+    // Final streaming cost pass against converged centroids.
+    let cost_streams = query
+        .execute_stream_partitioned()
+        .await
+        .map_err(ConnectError::Sql)?;
+    let final_centroids = Arc::new(centroids.clone());
+    let cost_tasks = cost_streams.into_iter().map(|mut stream| {
+        let c = Arc::clone(&final_centroids);
+        async move {
+            let mut stats = KMeansPartitionStats::new(effective_k, dim, measure);
+            while let Some(batch) = stream.next().await {
+                let batch = batch.map_err(ConnectError::Sql)?;
+                let feat_col = batch.column(feat_idx);
+                for row in 0..batch.num_rows() {
+                    let vec = arrow_row_to_ml_vector(feat_col, row)?;
+                    stats.push(&vec, &c).map_err(|e| sql_exec_err(e.to_string()))?;
+                }
+            }
+            Ok::<_, ConnectError>(stats.cost())
+        }
+    });
+    let total_cost: f64 = try_join_all(cost_tasks).await?.into_iter().sum();
+
+    KMeansPartitionStats::finalize_model(&config, centroids, iterations, total_cost)
+        .map_err(|e| sql_exec_err(e.to_string()))
 }
 
 fn extract_pic_edges(
@@ -2221,6 +2493,29 @@ impl ConnectSession {
         let schema = query.arrow_schema();
         if let Some(model) = self.ml_fit_column_estimator(&estimator.name, &query, params).await? {
             return self.ml_fitted_result(estimator, fit, model);
+        }
+        // Streaming partition-parallel training (no driver Vec<MlVector> materialization).
+        match estimator.name.as_str() {
+            "org.apache.spark.ml.regression.LinearRegression" => {
+                let model = distributed_fit_linear_regression(
+                    &query,
+                    &features_col,
+                    &label_col,
+                    params,
+                )
+                .await?;
+                return self.ml_fitted_result(estimator, fit, FittedMlModel::LinearRegression(model));
+            }
+            "org.apache.spark.ml.classification.NaiveBayes" => {
+                let model =
+                    distributed_fit_naive_bayes(&query, &features_col, &label_col, params).await?;
+                return self.ml_fitted_result(estimator, fit, FittedMlModel::NaiveBayes(model));
+            }
+            "org.apache.spark.ml.clustering.KMeans" => {
+                let model = distributed_fit_kmeans(&query, &features_col, params).await?;
+                return self.ml_fitted_result(estimator, fit, FittedMlModel::KMeans(model));
+            }
+            _ => {}
         }
         let mut count_vectorizer_statistics = None;
         let mut idf_statistics = None;

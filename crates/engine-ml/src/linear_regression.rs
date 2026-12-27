@@ -12,7 +12,7 @@ use crate::MlVector;
 
 /// Upper bound for local normal-system storage (`features^2` f64 values).
 /// This protects a notebook from accidental high-dimensional dense fitting.
-const MAX_FEATURES: usize = 2048;
+pub(crate) const MAX_FEATURES: usize = 2048;
 
 /// Local Spark-style linear-regression estimator core.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -210,6 +210,17 @@ pub struct LinearRegressionModel {
 }
 
 impl LinearRegressionModel {
+    pub(crate) fn from_solved(coefficients: Vec<f64>, intercept: f64) -> Self {
+        Self {
+            uid: crate::string_indexer::generate_ml_uid("LinearRegression"),
+            features_col: "features".to_string(),
+            label_col: "label".to_string(),
+            prediction_col: "prediction".to_string(),
+            coefficients,
+            intercept,
+        }
+    }
+
     pub fn coefficients(&self) -> &[f64] {
         &self.coefficients
     }
@@ -713,20 +724,21 @@ impl From<crate::VectorError> for LinearRegressionError {
     }
 }
 
-struct GivensQr {
+#[derive(Clone, Debug)]
+pub(crate) struct GivensQr {
     r: Vec<Vec<f64>>,
     qty: Vec<f64>,
 }
 
 impl GivensQr {
-    fn new(dimension: usize) -> Self {
+    pub(crate) fn new(dimension: usize) -> Self {
         Self {
             r: vec![vec![0.0; dimension]; dimension],
             qty: vec![0.0; dimension],
         }
     }
 
-    fn push_row(&mut self, row: &mut [f64], mut target: f64) {
+    pub(crate) fn push_row(&mut self, row: &mut [f64], mut target: f64) {
         for pivot in 0..self.r.len() {
             let diagonal = self.r[pivot][pivot];
             let value = row[pivot];
@@ -750,7 +762,15 @@ impl GivensQr {
         }
     }
 
-    fn solve(&self) -> Result<Vec<f64>, LinearRegressionError> {
+    /// Merge another upper-triangular QR factor (Tall-Skinny QR reduction).
+    pub(crate) fn merge(&mut self, other: &Self) {
+        for row_idx in 0..other.r.len() {
+            let mut row = other.r[row_idx].clone();
+            self.push_row(&mut row, other.qty[row_idx]);
+        }
+    }
+
+    pub(crate) fn solve(&self) -> Result<Vec<f64>, LinearRegressionError> {
         let dimension = self.r.len();
         let scale = (0..dimension)
             .map(|index| self.r[index][index].abs())
