@@ -10827,6 +10827,29 @@ impl ConnectSession {
                 .map_err(ConnectError::Sql)?;
             return Ok(());
         }
+        let commit_id = write_options
+            .iter()
+            .find(|(key, _)| {
+                key.eq_ignore_ascii_case("commitId")
+                    || key.eq_ignore_ascii_case("spark.rust.write.commitId")
+            })
+            .map(|(_, value)| value.trim().to_owned())
+            .filter(|v| !v.is_empty())
+            .or_else(|| {
+                self.sql
+                    .get_spark_config("spark.rust.write.commitId")
+                    .map(|v| v.trim().to_owned())
+                    .filter(|v| !v.is_empty())
+            });
+        let commit_ledger = commit_id
+            .as_deref()
+            .map(|_| engine_sql::WriteCommitLedger::for_path(local_path));
+        let commit_runtime = self.sql.session_state().runtime_env().clone();
+        if let (Some(ledger), Some(cid)) = (&commit_ledger, commit_id.as_deref()) {
+            if ledger.is_committed(&commit_runtime, cid).await {
+                return Ok(());
+            }
+        }
         let path_obj = std::path::Path::new(local_path);
         let exists = if remote {
             self.sql
@@ -10947,6 +10970,12 @@ impl ConnectSession {
             let success = path_obj.join("_SUCCESS");
             std::fs::write(&success, []).map_err(io)?;
             engine_sql::write_hadoop_crc(&success).map_err(ConnectError::Sql)?;
+            if let (Some(ledger), Some(cid)) = (&commit_ledger, commit_id.as_deref()) {
+                ledger
+                    .record_commit(&commit_runtime, cid, &format)
+                    .await
+                    .map_err(ConnectError::Sql)?;
+            }
             return Ok(());
         }
         if format == "avro" {
@@ -10964,14 +10993,11 @@ impl ConnectSession {
             };
             let avro_schema = match (option("avroSchema"), option("avroSchemaUrl")) {
                 (Some(schema), _) => Some(schema),
-                (None, Some(url)) => {
-                    let file = url.strip_prefix("file://").or_else(|| url.strip_prefix("file:")).unwrap_or(&url);
-                    Some(std::fs::read_to_string(file).map_err(|error| {
-                        ConnectError::UnsupportedPlan(format!(
-                            "{JVM_EXCEPTION_PREFIX}java.io.FileNotFoundException] File {url} does not exist ({error})"
-                        ))
-                    })?)
-                }
+                (None, Some(url)) => Some(avro_schema_url::read(&url).await.map_err(|error| {
+                    ConnectError::UnsupportedPlan(format!(
+                        "{JVM_EXCEPTION_PREFIX}java.io.FileNotFoundException] File {url} does not exist ({error})"
+                    ))
+                })?),
                 (None, None) => None,
             };
             let options = engine_sql::avro_writer::AvroWriteOptions {
@@ -11002,6 +11028,12 @@ impl ConnectSession {
             query
                 .write_avro(local_path, &write.partitioning_columns, options)
                 .await?;
+            if let (Some(ledger), Some(cid)) = (&commit_ledger, commit_id.as_deref()) {
+                ledger
+                    .record_commit(&commit_runtime, cid, &format)
+                    .await
+                    .map_err(ConnectError::Sql)?;
+            }
             return Ok(());
         }
         let explicit_nulls = format == "json"
@@ -11036,6 +11068,12 @@ impl ConnectSession {
             let success = path_obj.join("_SUCCESS");
             std::fs::write(&success, []).map_err(io)?;
             engine_sql::write_hadoop_crc(&success).map_err(ConnectError::Sql)?;
+            if let (Some(ledger), Some(cid)) = (&commit_ledger, commit_id.as_deref()) {
+                ledger
+                    .record_commit(&commit_runtime, cid, &format)
+                    .await
+                    .map_err(ConnectError::Sql)?;
+            }
             return Ok(());
         }
         if format == "text" {
@@ -11157,6 +11195,12 @@ impl ConnectSession {
                 uuid::Uuid::new_v4()
             );
             query.write_orc(&file).await?;
+            if let (Some(ledger), Some(cid)) = (&commit_ledger, commit_id.as_deref()) {
+                ledger
+                    .record_commit(&commit_runtime, cid, &format)
+                    .await
+                    .map_err(ConnectError::Sql)?;
+            }
             return Ok(());
         }
         if format == "orc" {
@@ -11191,6 +11235,12 @@ impl ConnectSession {
                     ))
                 })?;
             }
+        }
+        if let (Some(ledger), Some(cid)) = (&commit_ledger, commit_id.as_deref()) {
+            ledger
+                .record_commit(&commit_runtime, cid, &format)
+                .await
+                .map_err(ConnectError::Sql)?;
         }
         Ok(())
     }

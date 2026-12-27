@@ -650,7 +650,8 @@ mod failover_test {
     use std::sync::Arc;
 
     use ballista_core::execution_plans::{
-        WRITE_FAILOVER, failover_stream, failover_write_stream, set_scheduler_resolver,
+        WRITE_FAILOVER, clear_cached_leaders, failover_stream, failover_write_stream,
+        resolve_cached_leader, set_scheduler_resolver,
     };
     use datafusion::arrow::array::Int64Array;
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
@@ -777,8 +778,16 @@ mod failover_test {
         };
         let out: Vec<_> = failover_write_stream("old".into(), refused).collect().await;
         assert!(out.len() == 1 && out[0].is_ok());
+        clear_cached_leaders();
         let out: Vec<_> = failover_write_stream("old".into(), attempt).collect().await;
         assert!(out[0].as_ref().unwrap_err().to_string().contains(WRITE_FAILOVER));
+        // After WRITE_FAILOVER, the cached leader immediately redirects retries to "new"
+        // so the staged retry never wastes an attempt on the dead leader.
+        assert_eq!(resolve_cached_leader("old"), "new");
+        let retry_url = resolve_cached_leader("old");
+        let retry_out: Vec<_> = failover_write_stream(retry_url, attempt).collect().await;
+        assert!(retry_out.len() == 1 && retry_out[0].is_ok());
+        clear_cached_leaders();
         let out: Vec<_> = failover_write_stream("other".into(), attempt).collect().await;
         assert!(!out[0].as_ref().unwrap_err().to_string().contains(WRITE_FAILOVER));
     }

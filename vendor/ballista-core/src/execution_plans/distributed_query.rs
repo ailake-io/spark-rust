@@ -362,10 +362,11 @@ impl<T: 'static + AsLogicalPlan> ExecutionPlan for DistributedQueryExec<T> {
             }
         };
 
+        let start_url = resolve_cached_leader(&self.scheduler_url);
         let stream = if writes_data(&self.plan) {
-            failover_write_stream(self.scheduler_url.clone(), attempt)
+            failover_write_stream(start_url, attempt)
         } else {
-            failover_stream(self.scheduler_url.clone(), true, attempt)
+            failover_stream(start_url, true, attempt)
         };
         let stream = stream
             .inspect(move |batch| {
@@ -397,6 +398,47 @@ pub type SchedulerResolver = dyn Fn(&str) -> Option<String> + Send + Sync;
 
 static SCHEDULER_RESOLVER: std::sync::OnceLock<Box<SchedulerResolver>> =
     std::sync::OnceLock::new();
+
+static ACTIVE_LEADER_CACHE: std::sync::OnceLock<
+    std::sync::RwLock<std::collections::HashMap<String, String>>,
+> = std::sync::OnceLock::new();
+
+fn leader_cache() -> &'static std::sync::RwLock<std::collections::HashMap<String, String>> {
+    ACTIVE_LEADER_CACHE.get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()))
+}
+
+/// Resolves a scheduler URL through any previously observed leader failovers,
+/// so retries (such as staged write recovery after `WRITE_FAILOVER`) connect
+/// directly to the newly elected leader instead of hitting the dead one again.
+pub fn resolve_cached_leader(url: &str) -> String {
+    let Ok(map) = leader_cache().read() else {
+        return url.to_string();
+    };
+    let mut current = url;
+    for _ in 0..8 {
+        match map.get(current) {
+            Some(next) if next != current => current = next.as_str(),
+            _ => break,
+        }
+    }
+    current.to_string()
+}
+
+/// Records that `failed` has been superseded by `leader`.
+pub fn record_leader_failover(failed: &str, leader: &str) {
+    if failed != leader {
+        if let Ok(mut map) = leader_cache().write() {
+            map.insert(failed.to_string(), leader.to_string());
+        }
+    }
+}
+
+/// Clears cached leader redirects (intended for tests).
+pub fn clear_cached_leaders() {
+    if let Ok(mut map) = leader_cache().write() {
+        map.clear();
+    }
+}
 
 /// Install the resolver used to resubmit queries after a master failover.
 pub fn set_scheduler_resolver(resolver: Box<SchedulerResolver>) {
@@ -440,7 +482,10 @@ async fn new_leader(failed: &str, draining: bool) -> Option<String> {
         .ok()
         .flatten();
         match found {
-            Some(url) if url != failed => return Some(url),
+            Some(url) if url != failed => {
+                record_leader_failover(failed, &url);
+                return Some(url);
+            }
             Some(_) if !draining => return None,
             _ if tokio::time::Instant::now() >= deadline => return None,
             _ => tokio::time::sleep(Duration::from_secs(2)).await,

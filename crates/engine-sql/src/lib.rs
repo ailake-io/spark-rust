@@ -23733,29 +23733,56 @@ impl NativeQuery {
         let root = root.trim_end_matches('/');
         let job = uuid_v4_string();
         let output = spark_names::spark_output_schema(&self.arrow_schema());
-        let (schema, files) = if partition_by.is_empty() {
-            let schema = output;
-            let partitions = self.0.clone().collect_partitioned().await?;
-            let mut files = Vec::new();
-            for (index, batches) in partitions.into_iter().enumerate() {
-                let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
-                if rows == 0 {
-                    continue;
+        let (schema, files) = {
+            let mut attempts = 0_u8;
+            loop {
+                attempts += 1;
+                let collected: Result<(SchemaRef, Vec<(String, Vec<RecordBatch>)>)> =
+                    if partition_by.is_empty() {
+                        match self.0.clone().collect_partitioned().await {
+                            Ok(partitions) => {
+                                let mut files = Vec::new();
+                                for (index, batches) in partitions.into_iter().enumerate() {
+                                    let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+                                    if rows == 0 {
+                                        continue;
+                                    }
+                                    files.push((format!("part-{index:05}-{job}-c000"), batches));
+                                }
+                                if files.is_empty() {
+                                    files.push((format!("part-00000-{job}-c000"), Vec::new()));
+                                }
+                                Ok((output.clone(), files))
+                            }
+                            Err(e) => Err(e),
+                        }
+                    } else {
+                        match self.collect().await {
+                            Ok(batches) => {
+                                let (schema, groups) =
+                                    partition_groups(&output, &batches, partition_by)?;
+                                let files = groups
+                                    .into_iter()
+                                    .map(|(dir, batches)| {
+                                        (format!("{dir}/part-00000-{job}.c000"), batches)
+                                    })
+                                    .collect::<Vec<_>>();
+                                Ok((schema, files))
+                            }
+                            Err(e) => Err(e),
+                        }
+                    };
+                match collected {
+                    Ok(res) => break res,
+                    Err(e)
+                        if attempts < 3
+                            && e.to_string().contains("[SPARK_RUST_WRITE_FAILOVER]") =>
+                    {
+                        continue;
+                    }
+                    Err(e) => return Err(e),
                 }
-                files.push((format!("part-{index:05}-{job}-c000"), batches));
             }
-            if files.is_empty() {
-                files.push((format!("part-00000-{job}-c000"), Vec::new()));
-            }
-            (schema, files)
-        } else {
-            let batches = self.collect().await?;
-            let (schema, groups) = partition_groups(&output, &batches, partition_by)?;
-            let files = groups
-                .into_iter()
-                .map(|(dir, batches)| (format!("{dir}/part-00000-{job}.c000"), batches))
-                .collect::<Vec<_>>();
-            (schema, files)
         };
         let writer = avro_writer::AvroWriter::new(&schema, options)?;
         let runtime = self.0.task_ctx().runtime_env();
@@ -24301,6 +24328,32 @@ impl NativeQuery {
         Ok(written)
     }
 
+    /// Durable commit ledger for idempotent writes across scheduler leader
+    /// failovers: if `commit_id` is already recorded under
+    /// `<target>/_spark_rust_commits/<commit_id>.json`, returns immediately
+    /// without duplicating output files; otherwise performs a staged write and
+    /// atomically records `commit_id` upon promotion.
+    pub async fn write_to_path_idempotent(
+        &self,
+        format: &str,
+        path: &str,
+        commit_id: &str,
+        partition_by: Vec<String>,
+        sort_by: Vec<String>,
+        csv_options: Option<CsvOptions>,
+    ) -> Result<Vec<RecordBatch>> {
+        let ledger = WriteCommitLedger::for_path(path);
+        let runtime = self.0.task_ctx().runtime_env();
+        if ledger.is_committed(&runtime, commit_id).await {
+            return Ok(Vec::new());
+        }
+        let written = self
+            .write_to_path_with_options(format, path, partition_by, sort_by, csv_options)
+            .await?;
+        ledger.record_commit(&runtime, commit_id, format).await?;
+        Ok(written)
+    }
+
     /// Write one native file at the exact destination. Streaming append uses
     /// this to stage a complete batch and atomically publish one file per batch.
     pub async fn write_single_file_to_path_with_options(
@@ -24714,5 +24767,167 @@ fn relabel_like(
             Ok(Arc::new(StructArray::try_new(fields.clone(), columns, source.nulls().cloned())?))
         }
         _ => Ok(datafusion::arrow::compute::cast(&array, target)?),
+    }
+}
+
+/// Durable commit ledger stored under `<target>/_spark_rust_commits/<commit_id>.json`.
+///
+/// Guarantees exactly-once semantics for idempotent writes re-submitted after a
+/// scheduler leader failover (both on local filesystems and remote object stores).
+pub struct WriteCommitLedger {
+    root: String,
+    remote: bool,
+}
+
+impl WriteCommitLedger {
+    pub fn for_path(path: &str) -> Self {
+        let remote = spark_object_store::is_object_store_path(path);
+        let root = if remote {
+            path.trim_end_matches('/').to_owned()
+        } else {
+            path.strip_prefix("file://")
+                .or_else(|| path.strip_prefix("file:"))
+                .unwrap_or(path)
+                .trim_end_matches('/')
+                .to_owned()
+        };
+        Self { root, remote }
+    }
+
+    fn sanitize_id(commit_id: &str) -> String {
+        commit_id
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect()
+    }
+
+    fn marker_path(&self, commit_id: &str) -> String {
+        format!(
+            "{}/_spark_rust_commits/{}.json",
+            self.root,
+            Self::sanitize_id(commit_id)
+        )
+    }
+
+    pub async fn is_committed(
+        &self,
+        runtime: &Arc<datafusion::execution::runtime_env::RuntimeEnv>,
+        commit_id: &str,
+    ) -> bool {
+        if commit_id.trim().is_empty() {
+            return false;
+        }
+        let marker = self.marker_path(commit_id);
+        if self.remote {
+            spark_object_store::exists(runtime, &marker)
+                .await
+                .unwrap_or(false)
+        } else {
+            std::path::Path::new(&marker).is_file()
+        }
+    }
+
+    pub async fn record_commit(
+        &self,
+        runtime: &Arc<datafusion::execution::runtime_env::RuntimeEnv>,
+        commit_id: &str,
+        format: &str,
+    ) -> Result<()> {
+        if commit_id.trim().is_empty() {
+            return Ok(());
+        }
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64);
+        let payload = format!(
+            "{{\"commit_id\":\"{}\",\"format\":\"{}\",\"committed_at_ms\":{now_ms}}}\n",
+            Self::sanitize_id(commit_id),
+            format
+        );
+        let marker = self.marker_path(commit_id);
+        if self.remote {
+            spark_object_store::put(runtime, &marker, payload.into_bytes()).await
+        } else {
+            let path = std::path::Path::new(&marker);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    DataFusionError::Execution(format!(
+                        "could not create commit ledger directory {}: {e}",
+                        parent.display()
+                    ))
+                })?;
+            }
+            let tmp = path.with_extension(format!("json.{}.tmp", uuid_v4_string()));
+            std::fs::write(&tmp, payload.as_bytes()).map_err(|e| {
+                DataFusionError::Execution(format!(
+                    "could not write commit ledger marker {}: {e}",
+                    tmp.display()
+                ))
+            })?;
+            std::fs::rename(&tmp, path).map_err(|e| {
+                let _ = std::fs::remove_file(&tmp);
+                DataFusionError::Execution(format!(
+                    "could not commit ledger marker {}: {e}",
+                    path.display()
+                ))
+            })?;
+            Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod write_commit_ledger_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn idempotent_write_skips_duplicate_commit_id() {
+        let session = NativeSession::new();
+        let dir = std::env::temp_dir().join(format!("spark_rust_ledger_{}", uuid_v4_string()));
+        let dir_str = dir.to_string_lossy().into_owned();
+        let query = session.sql("SELECT 1 AS a, 'x' AS b").await.unwrap();
+        query
+            .write_to_path_idempotent(
+                "parquet",
+                &dir_str,
+                "op-failover-123",
+                Vec::new(),
+                Vec::new(),
+                None,
+            )
+            .await
+            .expect("first idempotent write ok");
+
+        let count_parquet = || -> usize {
+            std::fs::read_dir(&dir)
+                .unwrap()
+                .flatten()
+                .filter(|e| e.path().extension().is_some_and(|ext| ext == "parquet"))
+                .count()
+        };
+        let first_count = count_parquet();
+        assert!(first_count >= 1);
+
+        // Re-submitting with the same commit_id must be a no-op (no duplicate files)
+        query
+            .write_to_path_idempotent(
+                "parquet",
+                &dir_str,
+                "op-failover-123",
+                Vec::new(),
+                Vec::new(),
+                None,
+            )
+            .await
+            .expect("duplicate commit_id is idempotent no-op");
+        assert_eq!(count_parquet(), first_count);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

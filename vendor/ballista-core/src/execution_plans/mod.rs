@@ -55,8 +55,9 @@ pub use distributed_explain_analyze::{
     DistributedExplainAnalyzeExec, format_metrics_as_record_batch,
 };
 pub use distributed_query::{
-    DistributedQueryExec, execute_physical_plan, execute_query_params,
-    failover_stream, failover_write_stream, set_scheduler_resolver, WRITE_FAILOVER,
+    DistributedQueryExec, clear_cached_leaders, execute_physical_plan, execute_query_params,
+    failover_stream, failover_write_stream, record_leader_failover, resolve_cached_leader,
+    set_scheduler_resolver, WRITE_FAILOVER,
 };
 pub use ordered_range_repartition::OrderedRangeRepartitionExec;
 pub use partition_id_repartition::PartitionIdRepartitionExec;
