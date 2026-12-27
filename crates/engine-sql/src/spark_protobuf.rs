@@ -78,8 +78,80 @@ impl Descriptors {
                     .insert(join(&prefix, enumeration.name()), enumeration.clone());
             }
         }
+        out.register_well_known_types();
         out.validate()?;
         Ok(out)
+    }
+
+    /// Register standard Google Protobuf Well-Known Types if absent from the
+    /// user-supplied `FileDescriptorSet`, so `google.protobuf.Any` payloads
+    /// wrapping WKTs (Timestamp, Duration, Empty, and primitive wrappers) decode
+    /// to JSON without requiring those `.proto` files in the user descriptor.
+    fn register_well_known_types(&mut self) {
+        let field = |name: &str, number: i32, ty: Type| FieldDescriptorProto {
+            name: Some(name.to_owned()),
+            number: Some(number),
+            label: Some(Label::Optional as i32),
+            r#type: Some(ty as i32),
+            ..Default::default()
+        };
+        let insert_msg = |messages: &mut HashMap<String, (DescriptorProto, bool)>,
+                          full_name: &str,
+                          short_name: &str,
+                          fields: Vec<FieldDescriptorProto>| {
+            messages.entry(full_name.to_owned()).or_insert_with(|| {
+                (
+                    DescriptorProto {
+                        name: Some(short_name.to_owned()),
+                        field: fields,
+                        ..Default::default()
+                    },
+                    true,
+                )
+            });
+        };
+        insert_msg(
+            &mut self.messages,
+            TIMESTAMP,
+            "Timestamp",
+            vec![field("seconds", 1, Type::Int64), field("nanos", 2, Type::Int32)],
+        );
+        insert_msg(
+            &mut self.messages,
+            DURATION,
+            "Duration",
+            vec![field("seconds", 1, Type::Int64), field("nanos", 2, Type::Int32)],
+        );
+        insert_msg(
+            &mut self.messages,
+            ANY,
+            "Any",
+            vec![field("type_url", 1, Type::String), field("value", 2, Type::Bytes)],
+        );
+        insert_msg(
+            &mut self.messages,
+            "google.protobuf.Empty",
+            "Empty",
+            Vec::new(),
+        );
+        for (full, short, ty) in [
+            ("google.protobuf.DoubleValue", "DoubleValue", Type::Double),
+            ("google.protobuf.FloatValue", "FloatValue", Type::Float),
+            ("google.protobuf.Int64Value", "Int64Value", Type::Int64),
+            ("google.protobuf.UInt64Value", "UInt64Value", Type::Uint64),
+            ("google.protobuf.Int32Value", "Int32Value", Type::Int32),
+            ("google.protobuf.UInt32Value", "UInt32Value", Type::Uint32),
+            ("google.protobuf.BoolValue", "BoolValue", Type::Bool),
+            ("google.protobuf.StringValue", "StringValue", Type::String),
+            ("google.protobuf.BytesValue", "BytesValue", Type::Bytes),
+        ] {
+            insert_msg(
+                &mut self.messages,
+                full,
+                short,
+                vec![field("value", 1, ty)],
+            );
+        }
     }
 
     /// Every message/enum reference resolves and every map entry has a key
@@ -1912,5 +1984,90 @@ impl datafusion::logical_expr::planner::ExprPlanner for ProtobufOptionsPlanner {
         builder.append(true)?;
         raw.args[3] = Expr::Literal(ScalarValue::Map(Arc::new(builder.finish())), None);
         Ok(PlannerResult::Planned(raw.func.call(raw.args)))
+    }
+}
+
+#[cfg(test)]
+mod wkt_any_tests {
+    use super::*;
+
+    #[test]
+    fn protobuf_any_decodes_well_known_types_absent_from_user_descriptor() {
+        // Build a minimal FileDescriptorSet containing ONLY google.protobuf.Any (no wrappers/Timestamp/Empty).
+        let set = FileDescriptorSet {
+            file: vec![prost_types::FileDescriptorProto {
+                name: Some("any.proto".into()),
+                package: Some("google.protobuf".into()),
+                syntax: Some("proto3".into()),
+                message_type: vec![DescriptorProto {
+                    name: Some("Any".into()),
+                    field: vec![
+                        FieldDescriptorProto {
+                            name: Some("type_url".into()),
+                            number: Some(1),
+                            label: Some(Label::Optional as i32),
+                            r#type: Some(Type::String as i32),
+                            ..Default::default()
+                        },
+                        FieldDescriptorProto {
+                            name: Some("value".into()),
+                            number: Some(2),
+                            label: Some(Label::Optional as i32),
+                            r#type: Some(Type::Bytes as i32),
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+        };
+        let desc = Descriptors::load(&ScalarValue::Binary(Some(set.encode_to_vec())))
+            .expect("load descriptor");
+
+        // 1. StringValue("hello") inside Any
+        let str_val_bytes = prost::Message::encode_to_vec(&"hello".to_string());
+        let mut wrapped = Vec::new();
+        prost::encoding::string::encode(1, &"hello".to_string(), &mut wrapped);
+        let _ = str_val_bytes;
+        let any_str = V::Msg(vec![
+            Some(V::Str("type.googleapis.com/google.protobuf.StringValue".into())),
+            Some(V::Bytes(wrapped)),
+        ]);
+        let json_str = proto_json_any(&desc, &any_str, 0).expect("decode StringValue Any");
+        assert_eq!(
+            json_str,
+            serde_json::json!({
+                "@type": "type.googleapis.com/google.protobuf.StringValue",
+                "value": "hello"
+            })
+        );
+
+        // 2. Timestamp inside Any
+        let ts_bytes = prost_types::Timestamp {
+            seconds: 1_700_000_000,
+            nanos: 0,
+        }
+        .encode_to_vec();
+        let any_ts = V::Msg(vec![
+            Some(V::Str("type.googleapis.com/google.protobuf.Timestamp".into())),
+            Some(V::Bytes(ts_bytes)),
+        ]);
+        let json_ts = proto_json_any(&desc, &any_ts, 0).expect("decode Timestamp Any");
+        assert_eq!(json_ts["@type"], "type.googleapis.com/google.protobuf.Timestamp");
+        assert!(json_ts["value"].as_str().unwrap().starts_with("2023-11-14T22:13:20"));
+
+        // 3. Empty inside Any
+        let any_empty = V::Msg(vec![
+            Some(V::Str("type.googleapis.com/google.protobuf.Empty".into())),
+            Some(V::Bytes(Vec::new())),
+        ]);
+        let json_empty = proto_json_any(&desc, &any_empty, 0).expect("decode Empty Any");
+        assert_eq!(
+            json_empty,
+            serde_json::json!({
+                "@type": "type.googleapis.com/google.protobuf.Empty"
+            })
+        );
     }
 }

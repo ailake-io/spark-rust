@@ -886,17 +886,18 @@ impl Shape<'_> {
     /// `query` over the domain; `Some(n)`: it gained `n` internal columns
     /// after the keys.
     fn query(&self, query: &mut Query) -> Result<Option<usize>, String> {
-        let fetch_limit = match query.fetch.take() {
-            Some(fetch) if !fetch.percent && !fetch.with_ties => {
+        let (fetch_limit, with_ties) = match query.fetch.take() {
+            Some(fetch) if !fetch.percent => (
                 Some(fetch.quantity.unwrap_or_else(|| {
                     Expr::value(sqlparser::ast::Value::Number("1".to_owned(), false))
-                }))
-            }
+                })),
+                fetch.with_ties,
+            ),
             Some(fetch) => {
                 query.fetch = Some(fetch);
                 return Ok(None);
             }
-            None => None,
+            None => (None, false),
         };
         let limit_clause = query.limit_clause.take();
         if limit_clause.is_none() && fetch_limit.is_none() {
@@ -929,6 +930,10 @@ impl Shape<'_> {
             Some(sqlparser::ast::OrderBy { kind: sqlparser::ast::OrderByKind::Expressions(order), .. }) => order,
             Some(_) => return Ok(None),
         };
+        if with_ties && (offset.is_some() || order.is_empty()) {
+            return Ok(None);
+        }
+        let rank_fn = if with_ties { "RANK" } else { "ROW_NUMBER" };
         let order_sql = |order: &[sqlparser::ast::OrderByExpr]| {
             if order.is_empty() {
                 String::new()
@@ -999,7 +1004,7 @@ impl Shape<'_> {
                     })
                     .collect::<Option<Vec<_>>>();
                 let Some(number) = keys.and_then(|keys| {
-                    parse_expr(&format!("ROW_NUMBER() OVER (PARTITION BY {}{})", keys.join(", "), order_sql(&resolved)))
+                    parse_expr(&format!("{rank_fn}() OVER (PARTITION BY {}{})", keys.join(", "), order_sql(&resolved)))
                 }) else {
                     return Ok(None);
                 };
@@ -1011,7 +1016,7 @@ impl Shape<'_> {
                 }
                 let keys = (0..self.keys.len()).map(key_name).collect::<Vec<_>>().join(", ");
                 let Some(numbered) = parse_query(&format!(
-                    "SELECT *, ROW_NUMBER() OVER (PARTITION BY {keys}{}) AS {ROW_NUMBER} FROM ({body}) AS __spark_lateral_q",
+                    "SELECT *, {rank_fn}() OVER (PARTITION BY {keys}{}) AS {ROW_NUMBER} FROM ({body}) AS __spark_lateral_q",
                     order_sql(&order)
                 )) else {
                     return Ok(None);
@@ -1457,12 +1462,21 @@ mod tests {
         assert!(right_off.sql.contains("__spark_lateral_rn > 1"), "{}", right_off.sql);
         assert!(right_off.sql.contains("__spark_lateral_rn <= (1) + (3)"), "{}", right_off.sql);
 
-        // FETCH WITH TIES stays on the fallback path.
+        // FETCH WITH TIES decorrelates using RANK() <= N.
         let ties = split(
             "SELECT * FROM t, LATERAL (SELECT v FROM u WHERE u.k = t.k ORDER BY v FETCH FIRST 2 ROWS WITH TIES) x",
         )
         .unwrap();
-        assert!(ties.decorrelate(&left).unwrap().is_none());
+        let right_ties = ties.decorrelate(&left).unwrap().unwrap();
+        assert!(right_ties.sql.contains("RANK() OVER"), "{}", right_ties.sql);
+        assert!(right_ties.sql.contains("__spark_lateral_rn <= 2"), "{}", right_ties.sql);
+
+        // FETCH PERCENT stays on the fallback path.
+        let pct = split(
+            "SELECT * FROM t, LATERAL (SELECT v FROM u WHERE u.k = t.k ORDER BY v FETCH FIRST 50 PERCENT ROWS ONLY) x",
+        )
+        .unwrap();
+        assert!(pct.decorrelate(&left).unwrap().is_none());
 
         // SELECT * over an unaliased derived relation gets a synthetic alias and decorrelates.
         let star = split(
