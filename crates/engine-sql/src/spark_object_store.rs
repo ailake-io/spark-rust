@@ -628,6 +628,48 @@ pub(crate) async fn put(runtime: &RuntimeEnv, path: &str, bytes: Vec<u8>) -> Res
     Ok(())
 }
 
+/// Conditional put (`If-None-Match: *` / `PutMode::Create`). Returns `Ok(true)`
+/// if the object was created, `Ok(false)` if an object already existed at `path`.
+pub(crate) async fn put_if_not_exists(
+    runtime: &RuntimeEnv,
+    path: &str,
+    bytes: Vec<u8>,
+) -> Result<bool> {
+    let (store, key) = resolve(runtime, path)?;
+    let opts = object_store::PutOptions::from(object_store::PutMode::Create);
+    match store.put_opts(&key, bytes.into(), opts).await {
+        Ok(_) => Ok(true),
+        Err(object_store::Error::AlreadyExists { .. }) => Ok(false),
+        Err(error) => Err(store_error(error)),
+    }
+}
+
+/// Delete a single object, ignoring `NotFound`.
+pub(crate) async fn delete_one(runtime: &RuntimeEnv, path: &str) -> Result<()> {
+    let (store, key) = resolve(runtime, path)?;
+    match object_store::ObjectStoreExt::delete(store.as_ref(), &key).await {
+        Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
+        Err(error) => Err(store_error(error)),
+    }
+}
+
+/// List all object paths relative to `prefix_path`, sorted lexicographically.
+pub(crate) async fn list_relative(runtime: &RuntimeEnv, prefix_path: &str) -> Result<Vec<String>> {
+    use futures::TryStreamExt;
+    let (store, key) = resolve(runtime, prefix_path.trim_end_matches('/'))?;
+    let prefix = format!("{key}/");
+    let mut rels: Vec<String> = store
+        .list(Some(&key))
+        .try_collect::<Vec<_>>()
+        .await
+        .map_err(store_error)?
+        .into_iter()
+        .filter_map(|meta| meta.location.as_ref().strip_prefix(&prefix).map(str::to_owned))
+        .collect();
+    rels.sort();
+    Ok(rels)
+}
+
 /// Whether `path` names a single object (not a directory). Anything below
 /// the path makes it a directory: with a hierarchical namespace (ADLS Gen2,
 /// `abfss://`) directories are entries of their own and answer HEAD too.

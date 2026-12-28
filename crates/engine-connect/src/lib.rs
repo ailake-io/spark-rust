@@ -10846,404 +10846,462 @@ impl ConnectSession {
             .as_deref()
             .map(|_| engine_sql::WriteCommitLedger::for_path(local_path));
         let commit_runtime = self.sql.session_state().runtime_env().clone();
-        if let (Some(ledger), Some(cid)) = (&commit_ledger, commit_id.as_deref()) {
-            if ledger.is_committed(&commit_runtime, cid).await {
-                return Ok(());
-            }
-        }
-        let path_obj = std::path::Path::new(local_path);
-        let exists = if remote {
-            self.sql
-                .object_store_exists(local_path)
+        let active_commit = if let (Some(ledger), Some(cid)) = (&commit_ledger, commit_id.as_deref())
+        {
+            match ledger
+                .begin_commit(&commit_runtime, cid)
                 .await
                 .map_err(ConnectError::Sql)?
-        } else {
-            path_obj.exists()
-        };
-        match mode {
-            SaveMode::Ignore if exists => return Ok(()),
-            SaveMode::ErrorIfExists if exists => {
-                return Err(path_already_exists(local_path));
-            }
-            SaveMode::Overwrite if exists && remote => {
-                self.sql
-                    .object_store_delete(local_path)
-                    .await
-                    .map_err(ConnectError::Sql)?;
-            }
-            SaveMode::Overwrite if exists => {
-                if path_obj.is_dir() {
-                    std::fs::remove_dir_all(path_obj).map_err(|error| {
-                        ConnectError::UnsupportedPlan(format!(
-                            "could not remove existing output directory {local_path}: {error}"
-                        ))
-                    })?;
-                } else {
-                    std::fs::remove_file(path_obj).map_err(|error| {
-                        ConnectError::UnsupportedPlan(format!(
-                            "could not remove existing output file {local_path}: {error}"
-                        ))
-                    })?;
+            {
+                engine_sql::CommitAttempt::AlreadyCommitted => return Ok(()),
+                engine_sql::CommitAttempt::Acquired(guard) => {
+                    let staged = ledger.staging_dir_for(&guard);
+                    Some((ledger, guard, staged))
                 }
             }
-            SaveMode::Append if exists && !remote && !path_obj.is_dir() => {
-                return Err(ConnectError::UnsupportedPlan(format!(
-                    "append output path must be a directory: {local_path}"
-                )));
-            }
-            _ => {}
-        }
+        } else {
+            None
+        };
 
-        let input = write.input.as_ref().ok_or_else(|| {
-            ConnectError::UnsupportedPlan("WriteOperation has no input relation".into())
-        })?;
-        let query = self.plan_relation(input).await?;
-        // InsertIntoHadoopFsRelationCommand: checkColumnNameDuplication.
-        if format != "delta" && format != "iceberg" {
-            let case_sensitive = self
-                .sql
-                .get_spark_config("spark.sql.caseSensitive")
-                .is_some_and(|value| value.eq_ignore_ascii_case("true"));
-            let mut seen = std::collections::HashSet::new();
-            for field in query.schema().fields() {
-                let name = engine_sql::spark_output_name(field.name());
-                let name = if case_sensitive { name.to_owned() } else { name.to_lowercase() };
-                if !seen.insert(name.clone()) {
+        let write_target_owned: String;
+        let write_target: &str = if let Some((_, _, staged)) = &active_commit {
+            write_target_owned = staged.clone();
+            write_target_owned.as_str()
+        } else {
+            local_path
+        };
+
+        let body_result: Result<(), ConnectError> = async {
+            let target_path_obj = std::path::Path::new(write_target);
+            let exists = if let Some((ledger, _, _)) = &active_commit {
+                ledger
+                    .has_published_data(&commit_runtime)
+                    .await
+                    .map_err(ConnectError::Sql)?
+            } else if remote {
+                self.sql
+                    .object_store_exists(local_path)
+                    .await
+                    .map_err(ConnectError::Sql)?
+            } else {
+                std::path::Path::new(local_path).exists()
+            };
+            match mode {
+                SaveMode::Ignore if exists => return Ok(()),
+                SaveMode::ErrorIfExists if exists => {
+                    return Err(path_already_exists(local_path));
+                }
+                SaveMode::Overwrite if exists && active_commit.is_some() => {
+                    if let Some((ledger, _, _)) = &active_commit {
+                        ledger
+                            .purge_published_data(&commit_runtime)
+                            .await
+                            .map_err(ConnectError::Sql)?;
+                    }
+                }
+                SaveMode::Overwrite if exists && remote => {
+                    self.sql
+                        .object_store_delete(local_path)
+                        .await
+                        .map_err(ConnectError::Sql)?;
+                }
+                SaveMode::Overwrite if exists => {
+                    let path_obj = std::path::Path::new(local_path);
+                    if path_obj.is_dir() {
+                        std::fs::remove_dir_all(path_obj).map_err(|error| {
+                            ConnectError::UnsupportedPlan(format!(
+                                "could not remove existing output directory {local_path}: {error}"
+                            ))
+                        })?;
+                    } else {
+                        std::fs::remove_file(path_obj).map_err(|error| {
+                            ConnectError::UnsupportedPlan(format!(
+                                "could not remove existing output file {local_path}: {error}"
+                            ))
+                        })?;
+                    }
+                }
+                SaveMode::Append
+                    if exists && !remote && !std::path::Path::new(local_path).is_dir() =>
+                {
                     return Err(ConnectError::UnsupportedPlan(format!(
-                        "{JVM_EXCEPTION_PREFIX}org.apache.spark.sql.AnalysisException] [COLUMN_ALREADY_EXISTS] The column `{name}` already exists. Choose another name or rename the existing column. SQLSTATE: 42711"
+                        "append output path must be a directory: {local_path}"
                     )));
                 }
+                _ => {}
             }
-        }
-        // Only Parquet stores GEOMETRY/GEOGRAPHY.
-        if format != "parquet" && format != "delta" {
-            let geo = query.schema().fields().iter().find(|field| {
-                // Text takes STRING columns only: the first other one fails.
-                if format == "text" {
-                    !matches!(
-                        field.data_type(),
-                        ArrowDataType::Utf8 | ArrowDataType::LargeUtf8 | ArrowDataType::Utf8View
-                    )
-                } else {
-                    engine_sql::geo_type_info(field.data_type()).is_some()
-                }
-            });
-            let geo = geo.filter(|_| {
-                format != "text"
-                    || query.schema().fields().iter().any(|field| {
-                        engine_sql::geo_type_info(field.data_type()).is_some()
-                    })
-            });
-            if let Some(field) = geo {
-                let name = match format.as_str() {
-                    "text" => "Text".to_owned(),
-                    other => other.to_ascii_uppercase(),
-                };
-                return Err(ConnectError::UnsupportedPlan(format!(
-                    "[UNSUPPORTED_DATA_TYPE_FOR_DATASOURCE] The {name} datasource doesn't support the column `{}` of the type \"{}\". SQLSTATE: 0A000",
-                    field.name(),
-                    spark_simple_string(field.data_type()).unwrap_or_default().to_ascii_uppercase()
-                )));
-            }
-        }
-        if format == "xml" {
-            if remote {
-                return Err(ConnectError::UnsupportedPlan(
-                    "native XML writer only supports local paths".into(),
-                ));
-            }
-            let options = write_options
-                .iter()
-                .map(|(key, value)| (key.to_ascii_lowercase(), value.as_str()))
-                .collect::<HashMap<_, _>>();
-            let xml_options = xml_source::XmlOptions::parse(&options, true)
-                .map_err(ConnectError::UnsupportedPlan)?;
-            let batches = query.collect().await.map_err(ConnectError::Sql)?;
-            let text =
-                xml_source::write_xml(&batches, &xml_options).map_err(ConnectError::UnsupportedPlan)?;
-            let io = |error: std::io::Error| {
-                ConnectError::UnsupportedPlan(format!("could not write XML to {local_path:?}: {error}"))
-            };
-            std::fs::create_dir_all(path_obj).map_err(io)?;
-            let file = path_obj.join(format!("part-00000-{}-c000.xml", uuid::Uuid::new_v4()));
-            std::fs::write(&file, text).map_err(io)?;
-            engine_sql::write_hadoop_crc(&file).map_err(ConnectError::Sql)?;
-            let success = path_obj.join("_SUCCESS");
-            std::fs::write(&success, []).map_err(io)?;
-            engine_sql::write_hadoop_crc(&success).map_err(ConnectError::Sql)?;
-            if let (Some(ledger), Some(cid)) = (&commit_ledger, commit_id.as_deref()) {
-                ledger
-                    .record_commit(&commit_runtime, cid, &format)
-                    .await
-                    .map_err(ConnectError::Sql)?;
-            }
-            return Ok(());
-        }
-        if format == "avro" {
-            let option = |name: &str| {
-                write_options
-                    .iter()
-                    .find(|(key, _)| key.eq_ignore_ascii_case(name))
-                    .map(|(_, value)| value.clone())
-            };
-            let level = |name: &str, default: i64| {
-                self.sql
-                    .get_spark_config(name)
-                    .and_then(|value| value.trim().parse::<i64>().ok())
-                    .unwrap_or(default)
-            };
-            let avro_schema = match (option("avroSchema"), option("avroSchemaUrl")) {
-                (Some(schema), _) => Some(schema),
-                (None, Some(url)) => Some(avro_schema_url::read(&url).await.map_err(|error| {
-                    ConnectError::UnsupportedPlan(format!(
-                        "{JVM_EXCEPTION_PREFIX}java.io.FileNotFoundException] File {url} does not exist ({error})"
-                    ))
-                })?),
-                (None, None) => None,
-            };
-            let options = engine_sql::avro_writer::AvroWriteOptions {
-                codec: option("compression")
-                    .or_else(|| self.sql.get_spark_config("spark.sql.avro.compression.codec"))
-                    .unwrap_or_else(|| engine_sql::avro_writer::DEFAULT_AVRO_CODEC.to_owned()),
-                deflate_level: level("spark.sql.avro.deflate.level", -1) as i32,
-                xz_level: level("spark.sql.avro.xz.level", 6) as u32,
-                zstd_level: level("spark.sql.avro.zstandard.level", 3) as i32,
-                record_name: option("recordName").unwrap_or_else(|| "topLevelRecord".to_owned()),
-                record_namespace: option("recordNamespace").unwrap_or_default(),
-                avro_schema,
-                positional: option("positionalFieldMatching")
-                    .is_some_and(|value| value.trim().eq_ignore_ascii_case("true")),
-                case_sensitive: self
+
+            let input = write.input.as_ref().ok_or_else(|| {
+                ConnectError::UnsupportedPlan("WriteOperation has no input relation".into())
+            })?;
+            let query = self.plan_relation(input).await?;
+            // InsertIntoHadoopFsRelationCommand: checkColumnNameDuplication.
+            if format != "delta" && format != "iceberg" {
+                let case_sensitive = self
                     .sql
                     .get_spark_config("spark.sql.caseSensitive")
-                    .is_some_and(|value| value.trim().eq_ignore_ascii_case("true")),
-                datetime_rebase_mode: self
-                    .sql
-                    .get_spark_config("spark.sql.avro.datetimeRebaseModeInWrite")
-                    .unwrap_or_else(|| "CORRECTED".to_owned()),
-                session_time_zone: self
-                    .sql
-                    .get_spark_config("spark.sql.session.timeZone")
-                    .unwrap_or_else(|| "UTC".to_owned()),
-            };
-            query
-                .write_avro(local_path, &write.partitioning_columns, options)
-                .await?;
-            if let (Some(ledger), Some(cid)) = (&commit_ledger, commit_id.as_deref()) {
-                ledger
-                    .record_commit(&commit_runtime, cid, &format)
-                    .await
-                    .map_err(ConnectError::Sql)?;
+                    .is_some_and(|value| value.eq_ignore_ascii_case("true"));
+                let mut seen = std::collections::HashSet::new();
+                for field in query.schema().fields() {
+                    let name = engine_sql::spark_output_name(field.name());
+                    let name = if case_sensitive {
+                        name.to_owned()
+                    } else {
+                        name.to_lowercase()
+                    };
+                    if !seen.insert(name.clone()) {
+                        return Err(ConnectError::UnsupportedPlan(format!(
+                            "{JVM_EXCEPTION_PREFIX}org.apache.spark.sql.AnalysisException] [COLUMN_ALREADY_EXISTS] The column `{name}` already exists. Choose another name or rename the existing column. SQLSTATE: 42711"
+                        )));
+                    }
+                }
             }
-            return Ok(());
-        }
-        let explicit_nulls = format == "json"
-            && write_options.iter().any(|(key, value)| {
-                key.eq_ignore_ascii_case("ignoreNullFields") && value.eq_ignore_ascii_case("false")
-            });
-        if explicit_nulls {
-            if remote || !write.partitioning_columns.is_empty() {
-                return Err(ConnectError::UnsupportedPlan(
-                    "native JSON writer supports ignoreNullFields=false only for unpartitioned local paths".into(),
-                ));
-            }
-            let batches = query.collect().await.map_err(ConnectError::Sql)?;
-            let mut writer = arrow_json::WriterBuilder::new()
-                .with_explicit_nulls(true)
-                .build::<_, arrow_json::writer::LineDelimited>(Vec::new());
-            for batch in &batches {
-                writer
-                    .write(batch)
-                    .map_err(|error| ConnectError::UnsupportedPlan(error.to_string()))?;
-            }
-            writer
-                .finish()
-                .map_err(|error| ConnectError::UnsupportedPlan(error.to_string()))?;
-            let io = |error: std::io::Error| {
-                ConnectError::UnsupportedPlan(format!("could not write JSON to {local_path:?}: {error}"))
-            };
-            std::fs::create_dir_all(path_obj).map_err(io)?;
-            let file = path_obj.join(format!("part-00000-{}-c000.json", uuid::Uuid::new_v4()));
-            std::fs::write(&file, writer.into_inner()).map_err(io)?;
-            engine_sql::write_hadoop_crc(&file).map_err(ConnectError::Sql)?;
-            let success = path_obj.join("_SUCCESS");
-            std::fs::write(&success, []).map_err(io)?;
-            engine_sql::write_hadoop_crc(&success).map_err(ConnectError::Sql)?;
-            if let (Some(ledger), Some(cid)) = (&commit_ledger, commit_id.as_deref()) {
-                ledger
-                    .record_commit(&commit_runtime, cid, &format)
-                    .await
-                    .map_err(ConnectError::Sql)?;
-            }
-            return Ok(());
-        }
-        if format == "text" {
-            if mode == SaveMode::Append && exists && !remote {
-                let output_name = path_obj
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .unwrap_or("text-output");
-                let parent = path_obj
-                    .parent()
-                    .unwrap_or_else(|| std::path::Path::new("."));
-                let temporary_path = parent.join(format!(
-                    ".{output_name}.spark-rust-text-{}",
-                    uuid::Uuid::new_v4()
-                ));
-                query
-                    .write_text_with_options(
-                        &temporary_path.to_string_lossy(),
-                        text_line_sep,
-                        text_compression,
-                    )
-                    .await?;
-                // The part file name is unique (job uuid): it moves as is.
-                let moved = engine_sql::text_part_file(&temporary_path)
-                    .ok_or_else(|| std::io::Error::other("no text part file written"))
-                    .and_then(|file| {
-                        std::fs::rename(&file, path_obj.join(file.file_name().expect("part file")))
-                    });
-                if let Err(error) = moved {
-                    let _ = std::fs::remove_dir_all(&temporary_path);
+            // Only Parquet stores GEOMETRY/GEOGRAPHY.
+            if format != "parquet" && format != "delta" {
+                let geo = query.schema().fields().iter().find(|field| {
+                    // Text takes STRING columns only: the first other one fails.
+                    if format == "text" {
+                        !matches!(
+                            field.data_type(),
+                            ArrowDataType::Utf8 | ArrowDataType::LargeUtf8 | ArrowDataType::Utf8View
+                        )
+                    } else {
+                        engine_sql::geo_type_info(field.data_type()).is_some()
+                    }
+                });
+                let geo = geo.filter(|_| {
+                    format != "text"
+                        || query.schema().fields().iter().any(|field| {
+                            engine_sql::geo_type_info(field.data_type()).is_some()
+                        })
+                });
+                if let Some(field) = geo {
+                    let name = match format.as_str() {
+                        "text" => "Text".to_owned(),
+                        other => other.to_ascii_uppercase(),
+                    };
                     return Err(ConnectError::UnsupportedPlan(format!(
-                        "could not append native text output to {local_path:?}: {error}"
+                        "[UNSUPPORTED_DATA_TYPE_FOR_DATASOURCE] The {name} datasource doesn't support the column `{}` of the type \"{}\". SQLSTATE: 0A000",
+                        field.name(),
+                        spark_simple_string(field.data_type())
+                            .unwrap_or_default()
+                            .to_ascii_uppercase()
                     )));
                 }
-                let _ = std::fs::remove_dir_all(&temporary_path);
-                let success_marker = path_obj.join("_SUCCESS");
+            }
+            if format == "xml" {
+                if remote {
+                    return Err(ConnectError::UnsupportedPlan(
+                        "native XML writer only supports local paths".into(),
+                    ));
+                }
+                let options = write_options
+                    .iter()
+                    .map(|(key, value)| (key.to_ascii_lowercase(), value.as_str()))
+                    .collect::<HashMap<_, _>>();
+                let xml_options = xml_source::XmlOptions::parse(&options, true)
+                    .map_err(ConnectError::UnsupportedPlan)?;
+                let batches = query.collect().await.map_err(ConnectError::Sql)?;
+                let text = xml_source::write_xml(&batches, &xml_options)
+                    .map_err(ConnectError::UnsupportedPlan)?;
+                let io = |error: std::io::Error| {
+                    ConnectError::UnsupportedPlan(format!(
+                        "could not write XML to {write_target:?}: {error}"
+                    ))
+                };
+                std::fs::create_dir_all(target_path_obj).map_err(io)?;
+                let file = target_path_obj.join(format!("part-00000-{}-c000.xml", uuid::Uuid::new_v4()));
+                std::fs::write(&file, text).map_err(io)?;
+                engine_sql::write_hadoop_crc(&file).map_err(ConnectError::Sql)?;
+                let success = target_path_obj.join("_SUCCESS");
+                std::fs::write(&success, []).map_err(io)?;
+                engine_sql::write_hadoop_crc(&success).map_err(ConnectError::Sql)?;
+                return Ok(());
+            }
+            if format == "avro" {
+                let option = |name: &str| {
+                    write_options
+                        .iter()
+                        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                        .map(|(_, value)| value.clone())
+                };
+                let level = |name: &str, default: i64| {
+                    self.sql
+                        .get_spark_config(name)
+                        .and_then(|value| value.trim().parse::<i64>().ok())
+                        .unwrap_or(default)
+                };
+                let avro_schema = match (option("avroSchema"), option("avroSchemaUrl")) {
+                    (Some(schema), _) => Some(schema),
+                    (None, Some(url)) => Some(avro_schema_url::read(&url).await.map_err(|error| {
+                        ConnectError::UnsupportedPlan(format!(
+                            "{JVM_EXCEPTION_PREFIX}java.io.FileNotFoundException] File {url} does not exist ({error})"
+                        ))
+                    })?),
+                    (None, None) => None,
+                };
+                let options = engine_sql::avro_writer::AvroWriteOptions {
+                    codec: option("compression")
+                        .or_else(|| self.sql.get_spark_config("spark.sql.avro.compression.codec"))
+                        .unwrap_or_else(|| engine_sql::avro_writer::DEFAULT_AVRO_CODEC.to_owned()),
+                    deflate_level: level("spark.sql.avro.deflate.level", -1) as i32,
+                    xz_level: level("spark.sql.avro.xz.level", 6) as u32,
+                    zstd_level: level("spark.sql.avro.zstandard.level", 3) as i32,
+                    record_name: option("recordName").unwrap_or_else(|| "topLevelRecord".to_owned()),
+                    record_namespace: option("recordNamespace").unwrap_or_default(),
+                    avro_schema,
+                    positional: option("positionalFieldMatching")
+                        .is_some_and(|value| value.trim().eq_ignore_ascii_case("true")),
+                    case_sensitive: self
+                        .sql
+                        .get_spark_config("spark.sql.caseSensitive")
+                        .is_some_and(|value| value.trim().eq_ignore_ascii_case("true")),
+                    datetime_rebase_mode: self
+                        .sql
+                        .get_spark_config("spark.sql.avro.datetimeRebaseModeInWrite")
+                        .unwrap_or_else(|| "CORRECTED".to_owned()),
+                    session_time_zone: self
+                        .sql
+                        .get_spark_config("spark.sql.session.timeZone")
+                        .unwrap_or_else(|| "UTC".to_owned()),
+                };
+                query
+                    .write_avro(write_target, &write.partitioning_columns, options)
+                    .await?;
+                return Ok(());
+            }
+            let explicit_nulls = format == "json"
+                && write_options.iter().any(|(key, value)| {
+                    key.eq_ignore_ascii_case("ignoreNullFields")
+                        && value.eq_ignore_ascii_case("false")
+                });
+            if explicit_nulls {
+                if remote || !write.partitioning_columns.is_empty() {
+                    return Err(ConnectError::UnsupportedPlan(
+                        "native JSON writer supports ignoreNullFields=false only for unpartitioned local paths".into(),
+                    ));
+                }
+                let batches = query.collect().await.map_err(ConnectError::Sql)?;
+                let mut writer = arrow_json::WriterBuilder::new()
+                    .with_explicit_nulls(true)
+                    .build::<_, arrow_json::writer::LineDelimited>(Vec::new());
+                for batch in &batches {
+                    writer
+                        .write(batch)
+                        .map_err(|error| ConnectError::UnsupportedPlan(error.to_string()))?;
+                }
+                writer
+                    .finish()
+                    .map_err(|error| ConnectError::UnsupportedPlan(error.to_string()))?;
+                let io = |error: std::io::Error| {
+                    ConnectError::UnsupportedPlan(format!(
+                        "could not write JSON to {write_target:?}: {error}"
+                    ))
+                };
+                std::fs::create_dir_all(target_path_obj).map_err(io)?;
+                let file = target_path_obj
+                    .join(format!("part-00000-{}-c000.json", uuid::Uuid::new_v4()));
+                std::fs::write(&file, writer.into_inner()).map_err(io)?;
+                engine_sql::write_hadoop_crc(&file).map_err(ConnectError::Sql)?;
+                let success = target_path_obj.join("_SUCCESS");
+                std::fs::write(&success, []).map_err(io)?;
+                engine_sql::write_hadoop_crc(&success).map_err(ConnectError::Sql)?;
+                return Ok(());
+            }
+            if format == "text" {
+                if mode == SaveMode::Append && exists && !remote && active_commit.is_none() {
+                    let output_name = target_path_obj
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or("text-output");
+                    let parent = target_path_obj
+                        .parent()
+                        .unwrap_or_else(|| std::path::Path::new("."));
+                    let temporary_path = parent.join(format!(
+                        ".{output_name}.spark-rust-text-{}",
+                        uuid::Uuid::new_v4()
+                    ));
+                    query
+                        .write_text_with_options(
+                            &temporary_path.to_string_lossy(),
+                            text_line_sep,
+                            text_compression,
+                        )
+                        .await?;
+                    // The part file name is unique (job uuid): it moves as is.
+                    let moved = engine_sql::text_part_file(&temporary_path)
+                        .ok_or_else(|| std::io::Error::other("no text part file written"))
+                        .and_then(|file| {
+                            std::fs::rename(
+                                &file,
+                                target_path_obj.join(file.file_name().expect("part file")),
+                            )
+                        });
+                    if let Err(error) = moved {
+                        let _ = std::fs::remove_dir_all(&temporary_path);
+                        return Err(ConnectError::UnsupportedPlan(format!(
+                            "could not append native text output to {write_target:?}: {error}"
+                        )));
+                    }
+                    let _ = std::fs::remove_dir_all(&temporary_path);
+                    let success_marker = target_path_obj.join("_SUCCESS");
+                    if !success_marker.exists() {
+                        std::fs::File::create(&success_marker).map_err(|error| {
+                            ConnectError::UnsupportedPlan(format!(
+                                "could not create text output success marker in {write_target:?}: {error}"
+                            ))
+                        })?;
+                    }
+                } else {
+                    query
+                        .write_text_with_options(write_target, text_line_sep, text_compression)
+                        .await?;
+                }
+            } else if format != "orc" {
+                // The write option wins over spark.sql.parquet.compression.codec.
+                let text_codec = (format == "csv" || format == "json")
+                    .then(|| {
+                        write_options
+                            .iter()
+                            .find(|(key, _)| {
+                                key.eq_ignore_ascii_case("compression")
+                                    || key.eq_ignore_ascii_case("codec")
+                            })
+                            .map(|(_, value)| value.clone())
+                    })
+                    .flatten();
+                let compression: Option<String> = (format == "parquet")
+                    .then(|| {
+                        write_options
+                            .iter()
+                            .find(|(key, _)| {
+                                key.eq_ignore_ascii_case("compression")
+                                    || key.eq_ignore_ascii_case("parquet.compression")
+                            })
+                            .map(|(_, value)| value.clone())
+                            .or_else(|| {
+                                self.sql
+                                    .get_spark_config("spark.sql.parquet.compression.codec")
+                            })
+                    })
+                    .flatten()
+                    .or(text_codec);
+                let conf = |key: &str, default: &str| {
+                    self.sql
+                        .get_spark_config(key)
+                        .unwrap_or_else(|| default.to_owned())
+                };
+                let parquet_options = engine_sql::spark_parquet_write::ParquetWriteOptions {
+                    output_timestamp_type: conf("spark.sql.parquet.outputTimestampType", "INT96"),
+                    datetime: engine_sql::spark_rebase::RebaseMode::parse(&conf(
+                        "spark.sql.parquet.datetimeRebaseModeInWrite",
+                        "CORRECTED",
+                    )),
+                    int96: engine_sql::spark_rebase::RebaseMode::parse(&conf(
+                        "spark.sql.parquet.int96RebaseModeInWrite",
+                        "CORRECTED",
+                    )),
+                    session_time_zone: conf("spark.sql.session.timeZone", "UTC"),
+                };
+                query
+                    .write_to_path_with_parquet(
+                        &format,
+                        write_target,
+                        write.partitioning_columns.clone(),
+                        write.sort_column_names.clone(),
+                        csv_options,
+                        compression.as_deref(),
+                        Some(&parquet_options),
+                    )
+                    .await
+                    .map_err(|error| {
+                        // Spark fails the write task with the upgrade error as its cause.
+                        match error.to_string().find("org.apache.spark.SparkUpgradeException") {
+                            Some(at) => ConnectError::Sql(datafusion::common::DataFusionError::Execution(format!(
+                                "[_JVM_EXCEPTION:org.apache.spark.SparkException] [TASK_WRITE_FAILED] Task failed while writing rows to file:{local_path}. SQLSTATE: 58030\nCaused by: {}",
+                                &error.to_string()[at..]
+                            ))),
+                            None => ConnectError::Sql(error),
+                        }
+                    })?;
+            }
+            if format == "orc" && remote {
+                let file = format!(
+                    "{}/part-{}.orc",
+                    write_target.trim_end_matches('/'),
+                    uuid::Uuid::new_v4()
+                );
+                query.write_orc(&file).await?;
+                return Ok(());
+            }
+            if format == "orc" {
+                std::fs::create_dir_all(target_path_obj).map_err(|error| {
+                    ConnectError::UnsupportedPlan(format!(
+                        "could not create ORC output directory {write_target:?}: {error}"
+                    ))
+                })?;
+                // `compression` wins over `orc.compress`, then the session codec.
+                let option = |name: &str| {
+                    write_options
+                        .iter()
+                        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                        .map(|(_, value)| value.clone())
+                };
+                let codec = option("compression")
+                    .or_else(|| option("orc.compress"))
+                    .or_else(|| self.sql.get_spark_config("spark.sql.orc.compression.codec"))
+                    .unwrap_or_else(|| engine_sql::orc_writer::DEFAULT_ORC_CODEC.to_owned());
+                if !write.partitioning_columns.is_empty() {
+                    query
+                        .write_orc_partitioned(target_path_obj, &write.partitioning_columns, &codec)
+                        .await?;
+                } else {
+                    query.write_orc_dir(target_path_obj, &codec).await?;
+                }
+                let success_marker = target_path_obj.join("_SUCCESS");
                 if !success_marker.exists() {
                     std::fs::File::create(&success_marker).map_err(|error| {
                         ConnectError::UnsupportedPlan(format!(
-                            "could not create text output success marker in {local_path:?}: {error}"
+                            "could not create ORC output success marker in {write_target:?}: {error}"
                         ))
                     })?;
                 }
-            } else {
-                query
-                    .write_text_with_options(local_path, text_line_sep, text_compression)
-                    .await?;
             }
-        } else if format != "orc" {
-            // The write option wins over spark.sql.parquet.compression.codec.
-            let text_codec = (format == "csv" || format == "json")
-                .then(|| {
-                    write_options
-                        .iter()
-                        .find(|(key, _)| {
-                            key.eq_ignore_ascii_case("compression")
-                                || key.eq_ignore_ascii_case("codec")
-                        })
-                        .map(|(_, value)| value.clone())
-                })
-                .flatten();
-            let compression: Option<String> = (format == "parquet")
-                .then(|| {
-                    write_options
-                        .iter()
-                        .find(|(key, _)| {
-                            key.eq_ignore_ascii_case("compression")
-                                || key.eq_ignore_ascii_case("parquet.compression")
-                        })
-                        .map(|(_, value)| value.clone())
-                        .or_else(|| {
-                            self.sql
-                                .get_spark_config("spark.sql.parquet.compression.codec")
-                        })
-                })
-                .flatten()
-                .or(text_codec);
-            let conf = |key: &str, default: &str| {
-                self.sql.get_spark_config(key).unwrap_or_else(|| default.to_owned())
-            };
-            let parquet_options = engine_sql::spark_parquet_write::ParquetWriteOptions {
-                output_timestamp_type: conf("spark.sql.parquet.outputTimestampType", "INT96"),
-                datetime: engine_sql::spark_rebase::RebaseMode::parse(&conf(
-                    "spark.sql.parquet.datetimeRebaseModeInWrite",
-                    "CORRECTED",
-                )),
-                int96: engine_sql::spark_rebase::RebaseMode::parse(&conf(
-                    "spark.sql.parquet.int96RebaseModeInWrite",
-                    "CORRECTED",
-                )),
-                session_time_zone: conf("spark.sql.session.timeZone", "UTC"),
-            };
-            query
-                .write_to_path_with_parquet(
-                    &format,
-                    local_path,
-                    write.partitioning_columns.clone(),
-                    write.sort_column_names.clone(),
-                    csv_options,
-                    compression.as_deref(),
-                    Some(&parquet_options),
-                )
-                .await
-                .map_err(|error| {
-                    // Spark fails the write task with the upgrade error as its cause.
-                    match error.to_string().find("org.apache.spark.SparkUpgradeException") {
-                        Some(at) => ConnectError::Sql(datafusion::common::DataFusionError::Execution(format!(
-                            "[_JVM_EXCEPTION:org.apache.spark.SparkException] [TASK_WRITE_FAILED] Task failed while writing rows to file:{local_path}. SQLSTATE: 58030\nCaused by: {}",
-                            &error.to_string()[at..]
-                        ))),
-                        None => ConnectError::Sql(error),
-                    }
-                })?;
+            Ok(())
         }
-        if format == "orc" && remote {
-            let file = format!(
-                "{}/part-{}.orc",
-                local_path.trim_end_matches('/'),
-                uuid::Uuid::new_v4()
-            );
-            query.write_orc(&file).await?;
-            if let (Some(ledger), Some(cid)) = (&commit_ledger, commit_id.as_deref()) {
+        .await;
+
+        match (body_result, active_commit) {
+            (Ok(()), Some((ledger, guard, staged))) => {
+                // Only promote if the staging directory actually produced output
+                // (e.g. SaveMode::Ignore on existing data returns Ok(()) with no staged files).
+                let has_staged = if remote {
+                    self.sql
+                        .object_store_exists(&staged)
+                        .await
+                        .unwrap_or(false)
+                } else {
+                    std::path::Path::new(&staged).exists()
+                };
+                if has_staged {
+                    ledger
+                        .promote_and_commit(&commit_runtime, guard, &format, &staged)
+                        .await
+                        .map_err(ConnectError::Sql)?;
+                } else {
+                    ledger.abort_commit(&commit_runtime, guard, None).await;
+                }
+                Ok(())
+            }
+            (Ok(()), None) => Ok(()),
+            (Err(err), Some((ledger, guard, staged))) => {
                 ledger
-                    .record_commit(&commit_runtime, cid, &format)
-                    .await
-                    .map_err(ConnectError::Sql)?;
+                    .abort_commit(&commit_runtime, guard, Some(&staged))
+                    .await;
+                Err(err)
             }
-            return Ok(());
+            (Err(err), None) => Err(err),
         }
-        if format == "orc" {
-            std::fs::create_dir_all(path_obj).map_err(|error| {
-                ConnectError::UnsupportedPlan(format!(
-                    "could not create ORC output directory {local_path:?}: {error}"
-                ))
-            })?;
-            // `compression` wins over `orc.compress`, then the session codec.
-            let option = |name: &str| {
-                write_options
-                    .iter()
-                    .find(|(key, _)| key.eq_ignore_ascii_case(name))
-                    .map(|(_, value)| value.clone())
-            };
-            let codec = option("compression")
-                .or_else(|| option("orc.compress"))
-                .or_else(|| self.sql.get_spark_config("spark.sql.orc.compression.codec"))
-                .unwrap_or_else(|| engine_sql::orc_writer::DEFAULT_ORC_CODEC.to_owned());
-            if !write.partitioning_columns.is_empty() {
-                query
-                    .write_orc_partitioned(path_obj, &write.partitioning_columns, &codec)
-                    .await?;
-            } else {
-                query.write_orc_dir(path_obj, &codec).await?;
-            }
-            let success_marker = path_obj.join("_SUCCESS");
-            if !success_marker.exists() {
-                std::fs::File::create(&success_marker).map_err(|error| {
-                    ConnectError::UnsupportedPlan(format!(
-                        "could not create ORC output success marker in {local_path:?}: {error}"
-                    ))
-                })?;
-            }
-        }
-        if let (Some(ledger), Some(cid)) = (&commit_ledger, commit_id.as_deref()) {
-            ledger
-                .record_commit(&commit_runtime, cid, &format)
-                .await
-                .map_err(ConnectError::Sql)?;
-        }
-        Ok(())
     }
 
     /// Analisa um plano sem materializar seu resultado.

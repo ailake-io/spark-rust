@@ -24328,11 +24328,16 @@ impl NativeQuery {
         Ok(written)
     }
 
-    /// Durable commit ledger for idempotent writes across scheduler leader
-    /// failovers: if `commit_id` is already recorded under
-    /// `<target>/_spark_rust_commits/<commit_id>.json`, returns immediately
-    /// without duplicating output files; otherwise performs a staged write and
-    /// atomically records `commit_id` upon promotion.
+    /// Durable two-phase commit ledger for idempotent writes across scheduler
+    /// leader failovers and concurrent retries:
+    /// 1. Acquires an exclusive lock/lease (`_spark_rust_commits/<id>.lock`),
+    ///    coordinating concurrent retries and cleaning up any uncommitted
+    ///    published files recorded in `<id>.pending.json` from a crashed attempt.
+    /// 2. Stages output into a temporary directory under `<target>/_temporary/`.
+    /// 3. Records the exact list of destination files in `<id>.pending.json`
+    ///    *before* moving/publishing any data file into `<target>`.
+    /// 4. Promotes staged files into `<target>`, writes `<id>.json`, and removes
+    ///    `<id>.pending.json` and `<id>.lock`.
     pub async fn write_to_path_idempotent(
         &self,
         format: &str,
@@ -24344,14 +24349,29 @@ impl NativeQuery {
     ) -> Result<Vec<RecordBatch>> {
         let ledger = WriteCommitLedger::for_path(path);
         let runtime = self.0.task_ctx().runtime_env();
-        if ledger.is_committed(&runtime, commit_id).await {
-            return Ok(Vec::new());
+        let guard = match ledger.begin_commit(&runtime, commit_id).await? {
+            CommitAttempt::AlreadyCommitted => return Ok(Vec::new()),
+            CommitAttempt::Acquired(guard) => guard,
+        };
+        let staged = ledger.staging_dir_for(&guard);
+        let write_res = self
+            .write_to_path_with_options(format, &staged, partition_by, sort_by, csv_options)
+            .await;
+        match write_res {
+            Ok(written) => {
+                if let Err(err) = ledger
+                    .promote_and_commit(&runtime, guard, format, &staged)
+                    .await
+                {
+                    return Err(err);
+                }
+                Ok(written)
+            }
+            Err(err) => {
+                ledger.abort_commit(&runtime, guard, Some(&staged)).await;
+                Err(err)
+            }
         }
-        let written = self
-            .write_to_path_with_options(format, path, partition_by, sort_by, csv_options)
-            .await?;
-        ledger.record_commit(&runtime, commit_id, format).await?;
-        Ok(written)
     }
 
     /// Write one native file at the exact destination. Streaming append uses
@@ -24770,16 +24790,139 @@ fn relabel_like(
     }
 }
 
-/// Durable commit ledger stored under `<target>/_spark_rust_commits/<commit_id>.json`.
+/// Durable two-phase commit ledger stored under `<target>/_spark_rust_commits/`.
 ///
-/// Guarantees exactly-once semantics for idempotent writes re-submitted after a
-/// scheduler leader failover (both on local filesystems and remote object stores).
+/// Guarantees exactly-once semantics for idempotent writes across both:
+/// - **Crash windows**: a `.pending.json` intent manifest listing every exact
+///   destination file path is written *before* publishing any staged output
+///   file. If the writer crashes after publishing files but before writing the
+///   final `<commit_id>.json` marker, the retry reads `.pending.json`, removes
+///   those uncommitted files from `<target>`, and cleanly re-executes.
+/// - **Concurrent attempts**: an atomic exclusive lease (`<commit_id>.lock` via
+///   `O_CREAT | O_EXCL` on local FS or `PutMode::Create` on object stores)
+///   serializes concurrent writers with the same `commit_id` so at most one
+///   attempt writes while peers wait and observe `AlreadyCommitted`.
 pub struct WriteCommitLedger {
     root: String,
     remote: bool,
+    lease_ttl_ms: u64,
+    wait_timeout_ms: u64,
+}
+
+/// Result of attempting to begin a coordinated idempotent commit.
+pub enum CommitAttempt {
+    AlreadyCommitted,
+    Acquired(WriteCommitGuard),
+}
+
+/// Active lease guard held by the winning writer for a `commit_id`.
+#[derive(Debug, Clone)]
+pub struct WriteCommitGuard {
+    commit_id: String,
+    owner: String,
+}
+
+#[derive(Debug)]
+struct CommitLockRecord {
+    owner: String,
+    expires_at_ms: u64,
+}
+
+impl CommitLockRecord {
+    fn to_json_bytes(&self) -> Vec<u8> {
+        serde_json::json!({
+            "owner": self.owner,
+            "expires_at_ms": self.expires_at_ms,
+        })
+        .to_string()
+        .into_bytes()
+    }
+
+    fn from_json_bytes(bytes: &[u8]) -> Option<Self> {
+        let v: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+        Some(Self {
+            owner: v.get("owner")?.as_str()?.to_owned(),
+            expires_at_ms: v.get("expires_at_ms")?.as_u64()?,
+        })
+    }
+}
+
+#[derive(Debug)]
+struct PendingCommitManifest {
+    commit_id: String,
+    format: String,
+    files: Vec<String>,
+    staged_dir: Option<String>,
+    created_at_ms: u64,
+}
+
+impl PendingCommitManifest {
+    fn to_json_bytes(&self) -> Vec<u8> {
+        serde_json::json!({
+            "commit_id": self.commit_id,
+            "format": self.format,
+            "files": self.files,
+            "staged_dir": self.staged_dir,
+            "created_at_ms": self.created_at_ms,
+        })
+        .to_string()
+        .into_bytes()
+    }
+
+    fn from_json_bytes(bytes: &[u8]) -> Option<Self> {
+        let v: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+        let files = v
+            .get("files")?
+            .as_array()?
+            .iter()
+            .filter_map(|item| item.as_str().map(str::to_owned))
+            .collect();
+        Some(Self {
+            commit_id: v.get("commit_id")?.as_str()?.to_owned(),
+            format: v.get("format")?.as_str()?.to_owned(),
+            files,
+            staged_dir: v
+                .get("staged_dir")
+                .and_then(|s| s.as_str())
+                .map(str::to_owned),
+            created_at_ms: v.get("created_at_ms")?.as_u64()?,
+        })
+    }
+}
+
+fn now_epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+fn collect_local_relative_files(
+    base: &std::path::Path,
+    dir: &std::path::Path,
+    out: &mut Vec<String>,
+) -> std::io::Result<()> {
+    if !dir.exists() {
+        return Ok(());
+    }
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.is_dir() {
+            collect_local_relative_files(base, &path, out)?;
+        } else if path.is_file() {
+            if let Ok(rel) = path.strip_prefix(base) {
+                let rel_str = rel.to_string_lossy().replace('\\', "/");
+                out.push(rel_str);
+            }
+        }
+    }
+    Ok(())
 }
 
 impl WriteCommitLedger {
+    const DEFAULT_LEASE_TTL_MS: u64 = 60_000;
+    const DEFAULT_WAIT_TIMEOUT_MS: u64 = 30_000;
+
     pub fn for_path(path: &str) -> Self {
         let remote = spark_object_store::is_object_store_path(path);
         let root = if remote {
@@ -24791,7 +24934,18 @@ impl WriteCommitLedger {
                 .trim_end_matches('/')
                 .to_owned()
         };
-        Self { root, remote }
+        Self {
+            root,
+            remote,
+            lease_ttl_ms: Self::DEFAULT_LEASE_TTL_MS,
+            wait_timeout_ms: Self::DEFAULT_WAIT_TIMEOUT_MS,
+        }
+    }
+
+    pub fn with_timeouts(mut self, lease_ttl_ms: u64, wait_timeout_ms: u64) -> Self {
+        self.lease_ttl_ms = lease_ttl_ms.max(1);
+        self.wait_timeout_ms = wait_timeout_ms.max(1);
+        self
     }
 
     fn sanitize_id(commit_id: &str) -> String {
@@ -24815,6 +24969,140 @@ impl WriteCommitLedger {
         )
     }
 
+    fn lock_path(&self, commit_id: &str) -> String {
+        format!(
+            "{}/_spark_rust_commits/{}.lock",
+            self.root,
+            Self::sanitize_id(commit_id)
+        )
+    }
+
+    fn pending_path(&self, commit_id: &str) -> String {
+        format!(
+            "{}/_spark_rust_commits/{}.pending.json",
+            self.root,
+            Self::sanitize_id(commit_id)
+        )
+    }
+
+    /// Unique staging directory under `<target>/_temporary/` for this attempt.
+    pub fn staging_dir_for(&self, guard: &WriteCommitGuard) -> String {
+        format!(
+            "{}/_temporary/_commit_{}_{}",
+            self.root,
+            Self::sanitize_id(&guard.commit_id),
+            guard.owner
+        )
+    }
+
+    /// Whether `<target>` already contains user data outside `_spark_rust_commits`
+    /// and `_temporary` (used by `ErrorIfExists` / `Ignore` checks when a commit
+    /// ledger exists).
+    pub async fn has_published_data(
+        &self,
+        runtime: &Arc<datafusion::execution::runtime_env::RuntimeEnv>,
+    ) -> Result<bool> {
+        if self.remote {
+            let rels = spark_object_store::list_relative(runtime, &self.root)
+                .await
+                .unwrap_or_default();
+            Ok(rels.iter().any(|rel| {
+                !rel.starts_with("_spark_rust_commits/")
+                    && !rel.starts_with("_temporary/")
+                    && rel != "_spark_rust_commits"
+                    && rel != "_temporary"
+            }))
+        } else {
+            let root = std::path::Path::new(&self.root);
+            if !root.exists() {
+                return Ok(false);
+            }
+            if !root.is_dir() {
+                return Ok(true);
+            }
+            let entries = std::fs::read_dir(root).map_err(|e| {
+                DataFusionError::Execution(format!("could not read {}: {e}", root.display()))
+            })?;
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if name != "_spark_rust_commits" && name != "_temporary" {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+    }
+
+    /// Delete existing published user files under `<target>` for `SaveMode::Overwrite`
+    /// while preserving `_spark_rust_commits` (active commit lock/ledger) and `_temporary`.
+    pub async fn purge_published_data(
+        &self,
+        runtime: &Arc<datafusion::execution::runtime_env::RuntimeEnv>,
+    ) -> Result<()> {
+        if self.remote {
+            let rels = spark_object_store::list_relative(runtime, &self.root)
+                .await
+                .unwrap_or_default();
+            for rel in rels {
+                if rel.starts_with("_spark_rust_commits/")
+                    || rel.starts_with("_temporary/")
+                    || rel == "_spark_rust_commits"
+                    || rel == "_temporary"
+                {
+                    continue;
+                }
+                let full = format!("{}/{}", self.root, rel);
+                spark_object_store::delete_one(runtime, &full).await?;
+            }
+            Ok(())
+        } else {
+            let root = std::path::Path::new(&self.root);
+            if !root.exists() {
+                return Ok(());
+            }
+            if !root.is_dir() {
+                std::fs::remove_file(root).map_err(|e| {
+                    DataFusionError::Execution(format!(
+                        "could not remove existing file {}: {e}",
+                        root.display()
+                    ))
+                })?;
+                return Ok(());
+            }
+            let entries = std::fs::read_dir(root).map_err(|e| {
+                DataFusionError::Execution(format!("could not read {}: {e}", root.display()))
+            })?;
+            for entry in entries {
+                let entry = entry.map_err(|e| {
+                    DataFusionError::Execution(format!("could not read entry: {e}"))
+                })?;
+                let name = entry.file_name();
+                let name_s = name.to_string_lossy();
+                if name_s == "_spark_rust_commits" || name_s == "_temporary" {
+                    continue;
+                }
+                let path = entry.path();
+                if path.is_dir() {
+                    std::fs::remove_dir_all(&path).map_err(|e| {
+                        DataFusionError::Execution(format!(
+                            "could not remove existing directory {}: {e}",
+                            path.display()
+                        ))
+                    })?;
+                } else {
+                    std::fs::remove_file(&path).map_err(|e| {
+                        DataFusionError::Execution(format!(
+                            "could not remove existing file {}: {e}",
+                            path.display()
+                        ))
+                    })?;
+                }
+            }
+            Ok(())
+        }
+    }
+
     pub async fn is_committed(
         &self,
         runtime: &Arc<datafusion::execution::runtime_env::RuntimeEnv>,
@@ -24833,6 +25121,363 @@ impl WriteCommitLedger {
         }
     }
 
+    async fn try_create_lock(
+        &self,
+        runtime: &Arc<datafusion::execution::runtime_env::RuntimeEnv>,
+        commit_id: &str,
+        record: &CommitLockRecord,
+    ) -> Result<bool> {
+        let payload = record.to_json_bytes();
+        let lock = self.lock_path(commit_id);
+        if self.remote {
+            spark_object_store::put_if_not_exists(runtime, &lock, payload).await
+        } else {
+            let path = std::path::Path::new(&lock);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    DataFusionError::Execution(format!(
+                        "could not create commit ledger directory {}: {e}",
+                        parent.display()
+                    ))
+                })?;
+            }
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)
+            {
+                Ok(mut file) => {
+                    use std::io::Write;
+                    file.write_all(&payload).map_err(|e| {
+                        let _ = std::fs::remove_file(path);
+                        DataFusionError::Execution(format!(
+                            "could not write commit lock {}: {e}",
+                            path.display()
+                        ))
+                    })?;
+                    Ok(true)
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+                Err(e) => Err(DataFusionError::Execution(format!(
+                    "could not create commit lock {}: {e}",
+                    path.display()
+                ))),
+            }
+        }
+    }
+
+    async fn read_lock(
+        &self,
+        runtime: &Arc<datafusion::execution::runtime_env::RuntimeEnv>,
+        commit_id: &str,
+    ) -> Option<CommitLockRecord> {
+        let lock = self.lock_path(commit_id);
+        let bytes = if self.remote {
+            spark_object_store::get_bytes(runtime, &lock, 64 * 1024)
+                .await
+                .ok()?
+                .to_vec()
+        } else {
+            std::fs::read(&lock).ok()?
+        };
+        CommitLockRecord::from_json_bytes(&bytes)
+    }
+
+    async fn release_lock(
+        &self,
+        runtime: &Arc<datafusion::execution::runtime_env::RuntimeEnv>,
+        commit_id: &str,
+        expected_owner: Option<&str>,
+    ) {
+        if let Some(owner) = expected_owner {
+            if let Some(current) = self.read_lock(runtime, commit_id).await {
+                if current.owner != owner {
+                    return;
+                }
+            }
+        }
+        let lock = self.lock_path(commit_id);
+        if self.remote {
+            let _ = spark_object_store::delete_one(runtime, &lock).await;
+        } else {
+            let _ = std::fs::remove_file(&lock);
+        }
+    }
+
+    async fn read_pending(
+        &self,
+        runtime: &Arc<datafusion::execution::runtime_env::RuntimeEnv>,
+        commit_id: &str,
+    ) -> Option<PendingCommitManifest> {
+        let pending = self.pending_path(commit_id);
+        let bytes = if self.remote {
+            spark_object_store::get_bytes(runtime, &pending, 16 * 1024 * 1024)
+                .await
+                .ok()?
+                .to_vec()
+        } else {
+            std::fs::read(&pending).ok()?
+        };
+        PendingCommitManifest::from_json_bytes(&bytes)
+    }
+
+    async fn write_pending(
+        &self,
+        runtime: &Arc<datafusion::execution::runtime_env::RuntimeEnv>,
+        manifest: &PendingCommitManifest,
+    ) -> Result<()> {
+        let payload = manifest.to_json_bytes();
+        let pending = self.pending_path(&manifest.commit_id);
+        if self.remote {
+            spark_object_store::put(runtime, &pending, payload).await
+        } else {
+            let path = std::path::Path::new(&pending);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    DataFusionError::Execution(format!(
+                        "could not create commit ledger directory {}: {e}",
+                        parent.display()
+                    ))
+                })?;
+            }
+            let tmp = path.with_extension(format!("pending.{}.tmp", uuid_v4_string()));
+            std::fs::write(&tmp, &payload).map_err(|e| {
+                DataFusionError::Execution(format!(
+                    "could not write pending manifest {}: {e}",
+                    tmp.display()
+                ))
+            })?;
+            std::fs::rename(&tmp, path).map_err(|e| {
+                let _ = std::fs::remove_file(&tmp);
+                DataFusionError::Execution(format!(
+                    "could not publish pending manifest {}: {e}",
+                    path.display()
+                ))
+            })?;
+            Ok(())
+        }
+    }
+
+    async fn remove_pending(
+        &self,
+        runtime: &Arc<datafusion::execution::runtime_env::RuntimeEnv>,
+        commit_id: &str,
+    ) {
+        let pending = self.pending_path(commit_id);
+        if self.remote {
+            let _ = spark_object_store::delete_one(runtime, &pending).await;
+        } else {
+            let _ = std::fs::remove_file(&pending);
+        }
+    }
+
+    /// Clean up any uncommitted published files recorded by an earlier attempt
+    /// that crashed between publishing data files and writing `<commit_id>.json`.
+    async fn recover_pending_crash(
+        &self,
+        runtime: &Arc<datafusion::execution::runtime_env::RuntimeEnv>,
+        commit_id: &str,
+    ) -> Result<()> {
+        let Some(manifest) = self.read_pending(runtime, commit_id).await else {
+            return Ok(());
+        };
+        for rel in &manifest.files {
+            if rel.contains("..") || rel.starts_with('/') {
+                continue;
+            }
+            if self.remote {
+                let full = format!("{}/{}", self.root, rel);
+                spark_object_store::delete_one(runtime, &full).await?;
+            } else {
+                let full = std::path::Path::new(&self.root).join(rel);
+                if full.is_file() {
+                    let _ = std::fs::remove_file(&full);
+                }
+            }
+        }
+        if let Some(staged) = manifest.staged_dir.as_deref() {
+            if self.remote {
+                let _ = spark_object_store::delete_all(runtime, staged).await;
+            } else {
+                let _ = std::fs::remove_dir_all(staged);
+            }
+        }
+        self.remove_pending(runtime, commit_id).await;
+        Ok(())
+    }
+
+    /// Acquire exclusive coordination lock for `commit_id` and recover any
+    /// partial/uncommitted published files from a previous crashed attempt.
+    pub async fn begin_commit(
+        &self,
+        runtime: &Arc<datafusion::execution::runtime_env::RuntimeEnv>,
+        commit_id: &str,
+    ) -> Result<CommitAttempt> {
+        if commit_id.trim().is_empty() {
+            return Ok(CommitAttempt::Acquired(WriteCommitGuard {
+                commit_id: String::new(),
+                owner: uuid_v4_string(),
+            }));
+        }
+        if self.is_committed(runtime, commit_id).await {
+            return Ok(CommitAttempt::AlreadyCommitted);
+        }
+        let owner = uuid_v4_string();
+        let deadline = now_epoch_ms().saturating_add(self.wait_timeout_ms);
+        let mut backoff_ms = 20u64;
+        loop {
+            if self.is_committed(runtime, commit_id).await {
+                return Ok(CommitAttempt::AlreadyCommitted);
+            }
+            let record = CommitLockRecord {
+                owner: owner.clone(),
+                expires_at_ms: now_epoch_ms().saturating_add(self.lease_ttl_ms),
+            };
+            if self.try_create_lock(runtime, commit_id, &record).await? {
+                // Re-check commit marker after acquiring lock in case a peer
+                // finished committing right before releasing its lock.
+                if self.is_committed(runtime, commit_id).await {
+                    self.release_lock(runtime, commit_id, Some(&owner)).await;
+                    return Ok(CommitAttempt::AlreadyCommitted);
+                }
+                if let Err(err) = self.recover_pending_crash(runtime, commit_id).await {
+                    self.release_lock(runtime, commit_id, Some(&owner)).await;
+                    return Err(err);
+                }
+                return Ok(CommitAttempt::Acquired(WriteCommitGuard {
+                    commit_id: commit_id.to_owned(),
+                    owner,
+                }));
+            }
+            // Another writer holds the lock. Check whether its lease expired.
+            if let Some(existing) = self.read_lock(runtime, commit_id).await {
+                if now_epoch_ms() > existing.expires_at_ms {
+                    self.release_lock(runtime, commit_id, Some(&existing.owner))
+                        .await;
+                    continue;
+                }
+            }
+            if now_epoch_ms() >= deadline {
+                return Err(DataFusionError::Execution(format!(
+                    "timed out waiting for concurrent write commit lock for commit_id={commit_id}"
+                )));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
+            backoff_ms = (backoff_ms * 2).min(200);
+        }
+    }
+
+    /// Two-phase promotion under an active [`WriteCommitGuard`]:
+    /// 1. Records all staged relative file paths in `<commit_id>.pending.json`
+    ///    *before* publishing a single file into `<target>`.
+    /// 2. Promotes staged files into `<target>` and cleans up `staged_dir`.
+    /// 3. Atomically records `<commit_id>.json`, removes `.pending.json`, and
+    ///    releases `.lock`.
+    pub async fn promote_and_commit(
+        &self,
+        runtime: &Arc<datafusion::execution::runtime_env::RuntimeEnv>,
+        guard: WriteCommitGuard,
+        format: &str,
+        staged_dir: &str,
+    ) -> Result<()> {
+        let files = if self.remote {
+            spark_object_store::list_relative(runtime, staged_dir).await?
+        } else {
+            let mut list = Vec::new();
+            let base = std::path::Path::new(staged_dir);
+            collect_local_relative_files(base, base, &mut list).map_err(|e| {
+                DataFusionError::Execution(format!(
+                    "could not enumerate staged files in {}: {e}",
+                    base.display()
+                ))
+            })?;
+            list.sort();
+            list
+        };
+        let data_files: Vec<String> = files
+            .iter()
+            .filter(|rel| *rel != "_SUCCESS" && !rel.ends_with("/_SUCCESS"))
+            .cloned()
+            .collect();
+
+        if !guard.commit_id.is_empty() {
+            let manifest = PendingCommitManifest {
+                commit_id: guard.commit_id.clone(),
+                format: format.to_owned(),
+                files: data_files,
+                staged_dir: Some(staged_dir.to_owned()),
+                created_at_ms: now_epoch_ms(),
+            };
+            if let Err(err) = self.write_pending(runtime, &manifest).await {
+                self.release_lock(runtime, &guard.commit_id, Some(&guard.owner))
+                    .await;
+                return Err(err);
+            }
+        }
+
+        let promote_res = if self.remote {
+            let res = spark_object_store::promote(runtime, staged_dir, &self.root, None, None).await;
+            let _ = spark_object_store::delete_all(runtime, staged_dir).await;
+            res
+        } else {
+            let staged_path = std::path::Path::new(staged_dir);
+            let target_root = std::path::Path::new(&self.root);
+            let res = promote_staged_output(staged_path, target_root).map_err(|e| {
+                DataFusionError::Execution(format!(
+                    "could not promote staged commit output to {}: {e}",
+                    target_root.display()
+                ))
+            });
+            let _ = std::fs::remove_dir_all(staged_path);
+            if let Some(tmp_parent) = staged_path.parent() {
+                let _ = std::fs::remove_dir(tmp_parent);
+            }
+            res
+        };
+
+        if let Err(err) = promote_res {
+            // Leave `.pending.json` intact so a subsequent retry purges any
+            // partially promoted files before re-running.
+            self.release_lock(runtime, &guard.commit_id, Some(&guard.owner))
+                .await;
+            return Err(err);
+        }
+
+        if let Err(err) = self.record_commit(runtime, &guard.commit_id, format).await {
+            // Leave `.pending.json` intact so a retry cleans up the published
+            // files and replays cleanly.
+            self.release_lock(runtime, &guard.commit_id, Some(&guard.owner))
+                .await;
+            return Err(err);
+        }
+        self.remove_pending(runtime, &guard.commit_id).await;
+        self.release_lock(runtime, &guard.commit_id, Some(&guard.owner))
+            .await;
+        Ok(())
+    }
+
+    /// Release lock and delete staging directory when a write fails before promotion.
+    pub async fn abort_commit(
+        &self,
+        runtime: &Arc<datafusion::execution::runtime_env::RuntimeEnv>,
+        guard: WriteCommitGuard,
+        staged_dir: Option<&str>,
+    ) {
+        if let Some(staged) = staged_dir {
+            if self.remote {
+                let _ = spark_object_store::delete_all(runtime, staged).await;
+            } else {
+                let staged_path = std::path::Path::new(staged);
+                let _ = std::fs::remove_dir_all(staged_path);
+                if let Some(tmp_parent) = staged_path.parent() {
+                    let _ = std::fs::remove_dir(tmp_parent);
+                }
+            }
+        }
+        self.release_lock(runtime, &guard.commit_id, Some(&guard.owner))
+            .await;
+    }
+
     pub async fn record_commit(
         &self,
         runtime: &Arc<datafusion::execution::runtime_env::RuntimeEnv>,
@@ -24842,9 +25487,7 @@ impl WriteCommitLedger {
         if commit_id.trim().is_empty() {
             return Ok(());
         }
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_millis() as u64);
+        let now_ms = now_epoch_ms();
         let payload = format!(
             "{{\"commit_id\":\"{}\",\"format\":\"{}\",\"committed_at_ms\":{now_ms}}}\n",
             Self::sanitize_id(commit_id),
@@ -24929,5 +25572,209 @@ mod write_commit_ledger_tests {
         assert_eq!(count_parquet(), first_count);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn crash_between_publish_and_commit_marker_recovers_without_duplicates() {
+        let session = NativeSession::new();
+        let dir = std::env::temp_dir().join(format!("spark_rust_crash_{}", uuid_v4_string()));
+        let dir_str = dir.to_string_lossy().into_owned();
+        let runtime = session.session_state().runtime_env().clone();
+        let ledger = WriteCommitLedger::for_path(&dir_str).with_timeouts(50, 5_000);
+        let commit_id = "op-crash-window-1";
+
+        // Simulate attempt #1: published a data file and recorded `.pending.json`
+        // + an expired `.lock`, then crashed BEFORE writing `<commit_id>.json`.
+        std::fs::create_dir_all(&dir).unwrap();
+        let orphan = dir.join("part-00000-crashed-attempt.parquet");
+        std::fs::write(&orphan, b"uncommitted-bytes").unwrap();
+        ledger
+            .write_pending(
+                &runtime,
+                &PendingCommitManifest {
+                    commit_id: commit_id.to_owned(),
+                    format: "parquet".to_owned(),
+                    files: vec!["part-00000-crashed-attempt.parquet".to_owned()],
+                    staged_dir: None,
+                    created_at_ms: now_epoch_ms().saturating_sub(1_000),
+                },
+            )
+            .await
+            .unwrap();
+        ledger
+            .try_create_lock(
+                &runtime,
+                commit_id,
+                &CommitLockRecord {
+                    owner: "dead-worker".to_owned(),
+                    expires_at_ms: now_epoch_ms().saturating_sub(100),
+                },
+            )
+            .await
+            .unwrap();
+
+        // Retry with the same commit_id must reclaim expired lock, purge the
+        // uncommitted orphan file, publish once, and write the commit marker.
+        let query = session.sql("SELECT 42 AS a").await.unwrap();
+        query
+            .write_to_path_idempotent("parquet", &dir_str, commit_id, Vec::new(), Vec::new(), None)
+            .await
+            .expect("retry after crash window succeeds");
+
+        assert!(
+            !orphan.exists(),
+            "orphan file from crashed attempt must be purged before retry publish"
+        );
+        assert!(ledger.is_committed(&runtime, commit_id).await);
+        assert!(ledger.read_pending(&runtime, commit_id).await.is_none());
+        assert!(ledger.read_lock(&runtime, commit_id).await.is_none());
+
+        let pq_files: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().extension().is_some_and(|ext| ext == "parquet"))
+            .collect();
+        assert_eq!(pq_files.len(), 1, "exactly one committed parquet file");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn concurrent_retries_with_same_commit_id_publish_exactly_once() {
+        let dir = std::env::temp_dir().join(format!("spark_rust_conc_{}", uuid_v4_string()));
+        let dir_str = dir.to_string_lossy().into_owned();
+        let commit_id = "op-concurrent-1";
+
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let dir_clone = dir_str.clone();
+            handles.push(tokio::spawn(async move {
+                let session = NativeSession::new();
+                let query = session.sql("SELECT id FROM range(100)").await.unwrap();
+                query
+                    .write_to_path_idempotent(
+                        "parquet",
+                        &dir_clone,
+                        commit_id,
+                        Vec::new(),
+                        Vec::new(),
+                        None,
+                    )
+                    .await
+            }));
+        }
+        for handle in handles {
+            handle.await.unwrap().expect("concurrent attempt succeeds");
+        }
+
+        // Verify total rows across all published parquet files is exactly 100 (1x, no duplicates).
+        let verifier = NativeSession::new();
+        let rows = verifier
+            .sql(&format!("SELECT count(*) AS cnt FROM parquet.`{dir_str}`"))
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        let cnt = rows[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<datafusion::arrow::array::Int64Array>()
+            .unwrap()
+            .value(0);
+        assert_eq!(cnt, 100, "concurrent retries must produce exactly 100 rows");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn object_store_crash_window_and_concurrent_locks_work_atomically() {
+        use object_store::memory::InMemory;
+        let store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+        let session = NativeSession::new();
+        session
+            .session_state()
+            .runtime_env()
+            .register_object_store(&url::Url::parse("s3://ledger-test-bucket").unwrap(), Arc::clone(&store));
+        let runtime = session.session_state().runtime_env().clone();
+        let root = "s3://ledger-test-bucket/out";
+        let ledger = WriteCommitLedger::for_path(root).with_timeouts(50, 5_000);
+        let commit_id = "s3-crash-1";
+
+        // Seed an uncommitted published object + pending manifest + expired lock
+        let orphan_path = format!("{root}/part-00000-orphan.parquet");
+        spark_object_store::put(&runtime, &orphan_path, b"orphan".to_vec())
+            .await
+            .unwrap();
+        ledger
+            .write_pending(
+                &runtime,
+                &PendingCommitManifest {
+                    commit_id: commit_id.to_owned(),
+                    format: "parquet".to_owned(),
+                    files: vec!["part-00000-orphan.parquet".to_owned()],
+                    staged_dir: None,
+                    created_at_ms: now_epoch_ms().saturating_sub(1_000),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            ledger
+                .try_create_lock(
+                    &runtime,
+                    commit_id,
+                    &CommitLockRecord {
+                        owner: "crashed-leader".to_owned(),
+                        expires_at_ms: now_epoch_ms().saturating_sub(100),
+                    },
+                )
+                .await
+                .unwrap()
+        );
+
+        // Concurrent `begin_commit` against s3:// PutMode::Create
+        let guard = match ledger.begin_commit(&runtime, commit_id).await.unwrap() {
+            CommitAttempt::Acquired(g) => g,
+            CommitAttempt::AlreadyCommitted => panic!("should acquire after crash"),
+        };
+        assert!(
+            !spark_object_store::exists(&runtime, &orphan_path)
+                .await
+                .unwrap(),
+            "s3 orphan object must be deleted during pending crash recovery"
+        );
+        // Second concurrent caller sees lock held while guard is active
+        assert!(
+            !ledger
+                .try_create_lock(
+                    &runtime,
+                    commit_id,
+                    &CommitLockRecord {
+                        owner: "peer".to_owned(),
+                        expires_at_ms: now_epoch_ms() + 60_000,
+                    },
+                )
+                .await
+                .unwrap()
+        );
+        let staged = ledger.staging_dir_for(&guard);
+        spark_object_store::put(&runtime, &format!("{staged}/part-00000-ok.parquet"), b"ok".to_vec())
+            .await
+            .unwrap();
+        ledger
+            .promote_and_commit(&runtime, guard, "parquet", &staged)
+            .await
+            .unwrap();
+        assert!(ledger.is_committed(&runtime, commit_id).await);
+        assert!(
+            spark_object_store::exists(&runtime, &format!("{root}/part-00000-ok.parquet"))
+                .await
+                .unwrap()
+        );
+        assert!(matches!(
+            ledger.begin_commit(&runtime, commit_id).await.unwrap(),
+            CommitAttempt::AlreadyCommitted
+        ));
     }
 }
