@@ -438,6 +438,18 @@ impl datafusion::logical_expr::AggregateUDFImpl for CheckedSum {
     ) -> Result<Box<dyn datafusion::logical_expr::Accumulator>> {
         Ok(Box::<CheckedSumAccumulator>::default())
     }
+    fn groups_accumulator_supported(
+        &self,
+        _: datafusion::logical_expr::function::AccumulatorArgs,
+    ) -> bool {
+        true
+    }
+    fn create_groups_accumulator(
+        &self,
+        _: datafusion::logical_expr::function::AccumulatorArgs,
+    ) -> Result<Box<dyn datafusion::logical_expr::GroupsAccumulator>> {
+        Ok(Box::<CheckedSumGroups>::default())
+    }
     fn state_fields(
         &self,
         args: datafusion::logical_expr::function::StateFieldsArgs,
@@ -448,6 +460,15 @@ impl datafusion::logical_expr::AggregateUDFImpl for CheckedSum {
             true,
         ))])
     }
+}
+
+fn int_sum_overflow() -> DataFusionError {
+    DataFusionError::Execution(
+        "[ARITHMETIC_OVERFLOW] overflow. Use 'try_add' to tolerate overflow and \
+         return NULL instead. If necessary set \"spark.sql.ansi.enabled\" to \"false\" \
+         to bypass this error. SQLSTATE: 22003"
+            .into(),
+    )
 }
 
 #[derive(Debug, Default)]
@@ -466,16 +487,136 @@ impl CheckedSumAccumulator {
             } else {
                 current.checked_add(value)
             };
-            self.sum = Some(next.ok_or_else(|| {
-                DataFusionError::Execution(
-                    "[ARITHMETIC_OVERFLOW] overflow. Use 'try_add' to tolerate overflow and \
-                     return NULL instead. If necessary set \"spark.sql.ansi.enabled\" to \"false\" \
-                     to bypass this error. SQLSTATE: 22003"
-                        .into(),
-                )
-            })?);
+            self.sum = Some(next.ok_or_else(int_sum_overflow)?);
         }
         Ok(())
+    }
+}
+
+/// Vectorized `GroupsAccumulator` for ANSI `sum(INT/BIGINT)` so grouped
+/// integer sums avoid per-group boxed accumulator allocations while keeping
+/// exact `[ARITHMETIC_OVERFLOW]` checks.
+#[derive(Debug, Default)]
+struct CheckedSumGroups {
+    sums: Vec<i64>,
+    seen: Vec<bool>,
+}
+
+impl CheckedSumGroups {
+    fn resize(&mut self, groups: usize) {
+        if groups > self.sums.len() {
+            self.sums.resize(groups, 0);
+            self.seen.resize(groups, false);
+        }
+    }
+
+    fn finish_array(
+        &mut self,
+        emit_to: datafusion::logical_expr::EmitTo,
+    ) -> datafusion::arrow::array::ArrayRef {
+        use datafusion::arrow::array::Int64Array;
+        use datafusion::arrow::buffer::{NullBuffer, ScalarBuffer};
+        let sums = emit_to.take_needed(&mut self.sums);
+        let seen = emit_to.take_needed(&mut self.seen);
+        let nulls = if seen.iter().all(|&present| present) {
+            None
+        } else {
+            Some(NullBuffer::from(seen))
+        };
+        Arc::new(Int64Array::new(ScalarBuffer::from(sums), nulls))
+    }
+}
+
+impl datafusion::logical_expr::GroupsAccumulator for CheckedSumGroups {
+    fn update_batch(
+        &mut self,
+        values: &[datafusion::arrow::array::ArrayRef],
+        group_indices: &[usize],
+        opt_filter: Option<&datafusion::arrow::array::BooleanArray>,
+        total_num_groups: usize,
+    ) -> Result<()> {
+        use datafusion::arrow::array::{Array, AsArray};
+        self.resize(total_num_groups);
+        let values = values[0].as_primitive::<datafusion::arrow::datatypes::Int64Type>();
+        let raw = values.values();
+        match opt_filter {
+            None if values.null_count() == 0 => {
+                for (&value, &group) in raw.iter().zip(group_indices.iter()) {
+                    self.sums[group] = self.sums[group]
+                        .checked_add(value)
+                        .ok_or_else(int_sum_overflow)?;
+                    self.seen[group] = true;
+                }
+            }
+            None => {
+                for (row, &group) in group_indices.iter().enumerate() {
+                    if values.is_valid(row) {
+                        self.sums[group] = self.sums[group]
+                            .checked_add(raw[row])
+                            .ok_or_else(int_sum_overflow)?;
+                        self.seen[group] = true;
+                    }
+                }
+            }
+            Some(filter) => {
+                for (row, &group) in group_indices.iter().enumerate() {
+                    if values.is_valid(row) && filter.is_valid(row) && filter.value(row) {
+                        self.sums[group] = self.sums[group]
+                            .checked_add(raw[row])
+                            .ok_or_else(int_sum_overflow)?;
+                        self.seen[group] = true;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn merge_batch(
+        &mut self,
+        states: &[datafusion::arrow::array::ArrayRef],
+        group_indices: &[usize],
+        total_num_groups: usize,
+    ) -> Result<()> {
+        self.update_batch(states, group_indices, None, total_num_groups)
+    }
+
+    fn convert_to_state(
+        &self,
+        values: &[datafusion::arrow::array::ArrayRef],
+        opt_filter: Option<&datafusion::arrow::array::BooleanArray>,
+    ) -> Result<Vec<datafusion::arrow::array::ArrayRef>> {
+        use datafusion::arrow::array::{Array, AsArray, Int64Array};
+        use datafusion::arrow::buffer::NullBuffer;
+        let Some(filter) = opt_filter else {
+            return Ok(vec![Arc::clone(&values[0])]);
+        };
+        let values = values[0].as_primitive::<datafusion::arrow::datatypes::Int64Type>();
+        let valid: Vec<bool> = (0..values.len())
+            .map(|row| values.is_valid(row) && filter.is_valid(row) && filter.value(row))
+            .collect();
+        let out = Int64Array::new(values.values().clone(), Some(NullBuffer::from(valid)));
+        Ok(vec![Arc::new(out)])
+    }
+
+    fn evaluate(
+        &mut self,
+        emit_to: datafusion::logical_expr::EmitTo,
+    ) -> Result<datafusion::arrow::array::ArrayRef> {
+        Ok(self.finish_array(emit_to))
+    }
+
+    fn state(
+        &mut self,
+        emit_to: datafusion::logical_expr::EmitTo,
+    ) -> Result<Vec<datafusion::arrow::array::ArrayRef>> {
+        Ok(vec![self.finish_array(emit_to)])
+    }
+
+    fn size(&self) -> usize {
+        self.sums.capacity() * std::mem::size_of::<i64>()
+            + self.seen.capacity() * std::mem::size_of::<bool>()
+            + std::mem::size_of_val(self)
     }
 }
 
@@ -2141,5 +2282,52 @@ mod decimal_sum_tests {
         );
         assert_eq!(decimal_text(i256::from_i128(-1250), 2), "-12.50");
         assert_eq!(decimal_text(i256::from_i128(5), 3), "0.005");
+    }
+
+    #[test]
+    fn checked_sum_groups_matches_ansi_semantics() {
+        use datafusion::arrow::array::{Array, ArrayRef, BooleanArray, Int64Array};
+        use datafusion::logical_expr::{EmitTo, GroupsAccumulator};
+
+        let mut acc = CheckedSumGroups::default();
+        let values: ArrayRef = Arc::new(Int64Array::from(vec![
+            Some(10),
+            Some(20),
+            None,
+            Some(5),
+            Some(i64::MIN),
+        ]));
+        // Group 0: 10 + 5 = 15, Group 1: 20, Group 2: NULL only, Group 3: i64::MIN
+        acc.update_batch(&[values], &[0, 1, 2, 0, 3], None, 4)
+            .unwrap();
+
+        let partial = acc.state(EmitTo::First(2)).unwrap();
+        let partial_i64 = partial[0].as_any().downcast_ref::<Int64Array>().unwrap();
+        assert_eq!(partial_i64.len(), 2);
+        assert_eq!(partial_i64.value(0), 15);
+        assert_eq!(partial_i64.value(1), 20);
+
+        let rest = acc.evaluate(EmitTo::All).unwrap();
+        let rest_i64 = rest.as_any().downcast_ref::<Int64Array>().unwrap();
+        assert_eq!(rest_i64.len(), 2);
+        assert!(rest_i64.is_null(0));
+        assert_eq!(rest_i64.value(1), i64::MIN);
+
+        // Filtered update + convert_to_state + merge_batch
+        let vals: ArrayRef = Arc::new(Int64Array::from(vec![Some(100), Some(200), Some(300)]));
+        let filter = BooleanArray::from(vec![Some(true), Some(false), None]);
+        let converted = acc.convert_to_state(&[Arc::clone(&vals)], Some(&filter)).unwrap();
+        let mut merged = CheckedSumGroups::default();
+        merged.merge_batch(&converted, &[0, 0, 1], 2).unwrap();
+        let out = merged.evaluate(EmitTo::All).unwrap();
+        let out_i64 = out.as_any().downcast_ref::<Int64Array>().unwrap();
+        assert_eq!(out_i64.value(0), 100);
+        assert!(out_i64.is_null(1));
+
+        // ANSI overflow on i64::MAX + 1
+        let mut ov = CheckedSumGroups::default();
+        let big: ArrayRef = Arc::new(Int64Array::from(vec![i64::MAX, 1]));
+        let err = ov.update_batch(&[big], &[0, 0], None, 1).unwrap_err();
+        assert!(err.to_string().contains("ARITHMETIC_OVERFLOW"), "{err}");
     }
 }

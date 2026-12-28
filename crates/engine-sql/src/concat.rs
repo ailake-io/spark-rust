@@ -1,9 +1,11 @@
 //! Spark SQL `concat` for strings, binary values and arrays.
 
 use datafusion::arrow::array::{
-    Array, ArrayRef, BinaryBuilder, LargeListArray, ListArray, StringBuilder,
+    new_null_array, Array, ArrayRef, BinaryArray, BinaryViewArray, FixedSizeBinaryArray,
+    LargeBinaryArray, LargeListArray, LargeStringArray, ListArray, NullBufferBuilder, StringArray,
+    StringViewArray,
 };
-use datafusion::arrow::buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
+use datafusion::arrow::buffer::{Buffer, NullBuffer, OffsetBuffer, ScalarBuffer};
 use datafusion::arrow::datatypes::{DataType, FieldRef};
 use datafusion::common::{DataFusionError, Result, ScalarValue};
 use datafusion::logical_expr::type_coercion::binary::comparison_coercion;
@@ -158,42 +160,9 @@ impl ScalarUDFImpl for ConcatFunction {
             .args
             .iter()
             .all(|arg| matches!(arg, ColumnarValue::Scalar(_)));
-        let arrays = args
-            .args
-            .iter()
-            .map(|arg| arg.clone().into_array(rows))
-            .collect::<Result<Vec<_>>>()?;
         let result = match output_type {
-            DataType::Utf8 => {
-                let mut builder = StringBuilder::new();
-                for row in 0..rows {
-                    if arrays.iter().any(|array| array.is_null(row)) {
-                        builder.append_null();
-                        continue;
-                    }
-                    let mut value = String::new();
-                    for array in &arrays {
-                        value.push_str(string_at(array.as_ref(), row)?);
-                    }
-                    builder.append_value(value);
-                }
-                Arc::new(builder.finish()) as ArrayRef
-            }
-            DataType::Binary => {
-                let mut builder = BinaryBuilder::new();
-                for row in 0..rows {
-                    if arrays.iter().any(|array| array.is_null(row)) {
-                        builder.append_null();
-                        continue;
-                    }
-                    let mut value = Vec::new();
-                    for array in &arrays {
-                        value.extend_from_slice(binary_at(array.as_ref(), row)?);
-                    }
-                    builder.append_value(value);
-                }
-                Arc::new(builder.finish()) as ArrayRef
-            }
+            DataType::Utf8 => concat_strings(&args.args, rows)?,
+            DataType::Binary => concat_binaries(&args.args, rows)?,
             other => {
                 return Err(DataFusionError::Execution(format!(
                     "concat does not support output type {other}"
@@ -211,6 +180,372 @@ impl ScalarUDFImpl for ConcatFunction {
     }
 }
 
+enum StrInput<'a> {
+    Scalar(&'a str),
+    Utf8(&'a StringArray),
+    LargeUtf8(&'a LargeStringArray),
+    Utf8View(&'a StringViewArray),
+}
+
+impl<'a> StrInput<'a> {
+    #[inline]
+    fn null_count(&self) -> usize {
+        match self {
+            Self::Scalar(_) => 0,
+            Self::Utf8(a) => a.null_count(),
+            Self::LargeUtf8(a) => a.null_count(),
+            Self::Utf8View(a) => a.null_count(),
+        }
+    }
+
+    #[inline]
+    fn is_null(&self, row: usize) -> bool {
+        match self {
+            Self::Scalar(_) => false,
+            Self::Utf8(a) => a.is_null(row),
+            Self::LargeUtf8(a) => a.is_null(row),
+            Self::Utf8View(a) => a.is_null(row),
+        }
+    }
+
+    #[inline]
+    fn value(&self, row: usize) -> &'a str {
+        match self {
+            Self::Scalar(s) => s,
+            Self::Utf8(a) => a.value(row),
+            Self::LargeUtf8(a) => a.value(row),
+            Self::Utf8View(a) => a.value(row),
+        }
+    }
+
+    fn estimated_bytes(&self, rows: usize) -> usize {
+        match self {
+            Self::Scalar(s) => s.len().saturating_mul(rows),
+            Self::Utf8(a) => {
+                if a.is_empty() {
+                    0
+                } else {
+                    let offsets = a.value_offsets();
+                    (offsets[a.len()] - offsets[0]).max(0) as usize
+                }
+            }
+            Self::LargeUtf8(a) => {
+                if a.is_empty() {
+                    0
+                } else {
+                    let offsets = a.value_offsets();
+                    (offsets[a.len()] - offsets[0]).max(0) as usize
+                }
+            }
+            Self::Utf8View(a) => a.views().iter().map(|v| (*v as u32) as usize).sum(),
+        }
+    }
+}
+
+fn concat_strings(args: &[ColumnarValue], rows: usize) -> Result<ArrayRef> {
+    let mut inputs = Vec::with_capacity(args.len());
+    for arg in args {
+        match arg {
+            ColumnarValue::Scalar(scalar) => match scalar {
+                ScalarValue::Utf8(Some(s))
+                | ScalarValue::LargeUtf8(Some(s))
+                | ScalarValue::Utf8View(Some(s)) => inputs.push(StrInput::Scalar(s.as_str())),
+                ScalarValue::Null
+                | ScalarValue::Utf8(None)
+                | ScalarValue::LargeUtf8(None)
+                | ScalarValue::Utf8View(None) => {
+                    return Ok(new_null_array(&DataType::Utf8, rows));
+                }
+                other => {
+                    return Err(DataFusionError::Execution(format!(
+                        "concat expected STRING input, received {}",
+                        other.data_type()
+                    )));
+                }
+            },
+            ColumnarValue::Array(array) => match array.data_type() {
+                DataType::Null => return Ok(new_null_array(&DataType::Utf8, rows)),
+                DataType::Utf8 => {
+                    let a = array.as_any().downcast_ref::<StringArray>().ok_or_else(|| {
+                        DataFusionError::Internal("concat expected STRING array".into())
+                    })?;
+                    inputs.push(StrInput::Utf8(a));
+                }
+                DataType::LargeUtf8 => {
+                    let a = array
+                        .as_any()
+                        .downcast_ref::<LargeStringArray>()
+                        .ok_or_else(|| {
+                            DataFusionError::Internal("concat expected LARGE_STRING array".into())
+                        })?;
+                    inputs.push(StrInput::LargeUtf8(a));
+                }
+                DataType::Utf8View => {
+                    let a = array
+                        .as_any()
+                        .downcast_ref::<StringViewArray>()
+                        .ok_or_else(|| {
+                            DataFusionError::Internal("concat expected STRING_VIEW array".into())
+                        })?;
+                    inputs.push(StrInput::Utf8View(a));
+                }
+                other => {
+                    return Err(DataFusionError::Execution(format!(
+                        "concat expected STRING input, received {other}"
+                    )));
+                }
+            },
+        }
+    }
+
+    let total_bytes: usize = inputs.iter().map(|i| i.estimated_bytes(rows)).sum();
+    let has_nulls = inputs.iter().any(|i| i.null_count() > 0);
+    if !has_nulls && total_bytes > i32::MAX as usize {
+        return Err(DataFusionError::Execution(
+            "concat string output exceeds 2 GiB Utf8 offset limit".into(),
+        ));
+    }
+
+    let mut data = Vec::<u8>::with_capacity(total_bytes.min(i32::MAX as usize));
+    let mut offsets = Vec::<i32>::with_capacity(rows + 1);
+    offsets.push(0);
+
+    if !has_nulls {
+        // Common 2-argument fast path (e.g. `concat('user_', col)`).
+        if let [a, b] = inputs.as_slice() {
+            for row in 0..rows {
+                data.extend_from_slice(a.value(row).as_bytes());
+                data.extend_from_slice(b.value(row).as_bytes());
+                offsets.push(data.len() as i32);
+            }
+        } else {
+            for row in 0..rows {
+                for input in &inputs {
+                    data.extend_from_slice(input.value(row).as_bytes());
+                }
+                offsets.push(data.len() as i32);
+            }
+        }
+        // Safety: every input slice is valid UTF-8 and offsets monotonically track `data.len()`.
+        return Ok(Arc::new(StringArray::new(
+            OffsetBuffer::new(ScalarBuffer::from(offsets)),
+            Buffer::from_vec(data),
+            None,
+        )));
+    }
+
+    let mut nulls = NullBufferBuilder::new(rows);
+    for row in 0..rows {
+        if inputs.iter().any(|input| input.is_null(row)) {
+            nulls.append_null();
+            offsets.push(data.len() as i32);
+            continue;
+        }
+        nulls.append_non_null();
+        for input in &inputs {
+            data.extend_from_slice(input.value(row).as_bytes());
+        }
+        let end = i32::try_from(data.len()).map_err(|_| {
+            DataFusionError::Execution(
+                "concat string output exceeds 2 GiB Utf8 offset limit".into(),
+            )
+        })?;
+        offsets.push(end);
+    }
+    Ok(Arc::new(StringArray::new(
+        OffsetBuffer::new(ScalarBuffer::from(offsets)),
+        Buffer::from_vec(data),
+        nulls.finish(),
+    )))
+}
+
+enum BinInput<'a> {
+    Scalar(&'a [u8]),
+    Binary(&'a BinaryArray),
+    LargeBinary(&'a LargeBinaryArray),
+    BinaryView(&'a BinaryViewArray),
+    FixedSize(&'a FixedSizeBinaryArray),
+}
+
+impl<'a> BinInput<'a> {
+    #[inline]
+    fn null_count(&self) -> usize {
+        match self {
+            Self::Scalar(_) => 0,
+            Self::Binary(a) => a.null_count(),
+            Self::LargeBinary(a) => a.null_count(),
+            Self::BinaryView(a) => a.null_count(),
+            Self::FixedSize(a) => a.null_count(),
+        }
+    }
+
+    #[inline]
+    fn is_null(&self, row: usize) -> bool {
+        match self {
+            Self::Scalar(_) => false,
+            Self::Binary(a) => a.is_null(row),
+            Self::LargeBinary(a) => a.is_null(row),
+            Self::BinaryView(a) => a.is_null(row),
+            Self::FixedSize(a) => a.is_null(row),
+        }
+    }
+
+    #[inline]
+    fn value(&self, row: usize) -> &'a [u8] {
+        match self {
+            Self::Scalar(b) => b,
+            Self::Binary(a) => a.value(row),
+            Self::LargeBinary(a) => a.value(row),
+            Self::BinaryView(a) => a.value(row),
+            Self::FixedSize(a) => a.value(row),
+        }
+    }
+
+    fn estimated_bytes(&self, rows: usize) -> usize {
+        match self {
+            Self::Scalar(b) => b.len().saturating_mul(rows),
+            Self::Binary(a) => {
+                if a.is_empty() {
+                    0
+                } else {
+                    let offsets = a.value_offsets();
+                    (offsets[a.len()] - offsets[0]).max(0) as usize
+                }
+            }
+            Self::LargeBinary(a) => {
+                if a.is_empty() {
+                    0
+                } else {
+                    let offsets = a.value_offsets();
+                    (offsets[a.len()] - offsets[0]).max(0) as usize
+                }
+            }
+            Self::BinaryView(a) => a.views().iter().map(|v| (*v as u32) as usize).sum(),
+            Self::FixedSize(a) => (a.value_length().max(0) as usize).saturating_mul(a.len()),
+        }
+    }
+}
+
+fn concat_binaries(args: &[ColumnarValue], rows: usize) -> Result<ArrayRef> {
+    let mut inputs = Vec::with_capacity(args.len());
+    for arg in args {
+        match arg {
+            ColumnarValue::Scalar(scalar) => match scalar {
+                ScalarValue::Binary(Some(b))
+                | ScalarValue::LargeBinary(Some(b))
+                | ScalarValue::BinaryView(Some(b))
+                | ScalarValue::FixedSizeBinary(_, Some(b)) => {
+                    inputs.push(BinInput::Scalar(b.as_slice()))
+                }
+                ScalarValue::Null
+                | ScalarValue::Binary(None)
+                | ScalarValue::LargeBinary(None)
+                | ScalarValue::BinaryView(None)
+                | ScalarValue::FixedSizeBinary(_, None) => {
+                    return Ok(new_null_array(&DataType::Binary, rows));
+                }
+                other => {
+                    return Err(DataFusionError::Execution(format!(
+                        "concat expected BINARY input, received {}",
+                        other.data_type()
+                    )));
+                }
+            },
+            ColumnarValue::Array(array) => match array.data_type() {
+                DataType::Null => return Ok(new_null_array(&DataType::Binary, rows)),
+                DataType::Binary => {
+                    let a = array.as_any().downcast_ref::<BinaryArray>().ok_or_else(|| {
+                        DataFusionError::Internal("concat expected BINARY array".into())
+                    })?;
+                    inputs.push(BinInput::Binary(a));
+                }
+                DataType::LargeBinary => {
+                    let a = array
+                        .as_any()
+                        .downcast_ref::<LargeBinaryArray>()
+                        .ok_or_else(|| {
+                            DataFusionError::Internal("concat expected LARGE_BINARY array".into())
+                        })?;
+                    inputs.push(BinInput::LargeBinary(a));
+                }
+                DataType::BinaryView => {
+                    let a = array
+                        .as_any()
+                        .downcast_ref::<BinaryViewArray>()
+                        .ok_or_else(|| {
+                            DataFusionError::Internal("concat expected BINARY_VIEW array".into())
+                        })?;
+                    inputs.push(BinInput::BinaryView(a));
+                }
+                DataType::FixedSizeBinary(_) => {
+                    let a = array
+                        .as_any()
+                        .downcast_ref::<FixedSizeBinaryArray>()
+                        .ok_or_else(|| {
+                            DataFusionError::Internal("concat expected FIXED_BINARY array".into())
+                        })?;
+                    inputs.push(BinInput::FixedSize(a));
+                }
+                other => {
+                    return Err(DataFusionError::Execution(format!(
+                        "concat expected BINARY input, received {other}"
+                    )));
+                }
+            },
+        }
+    }
+
+    let total_bytes: usize = inputs.iter().map(|i| i.estimated_bytes(rows)).sum();
+    let has_nulls = inputs.iter().any(|i| i.null_count() > 0);
+    if !has_nulls && total_bytes > i32::MAX as usize {
+        return Err(DataFusionError::Execution(
+            "concat binary output exceeds 2 GiB Binary offset limit".into(),
+        ));
+    }
+
+    let mut data = Vec::<u8>::with_capacity(total_bytes.min(i32::MAX as usize));
+    let mut offsets = Vec::<i32>::with_capacity(rows + 1);
+    offsets.push(0);
+
+    if !has_nulls {
+        for row in 0..rows {
+            for input in &inputs {
+                data.extend_from_slice(input.value(row));
+            }
+            offsets.push(data.len() as i32);
+        }
+        return Ok(Arc::new(BinaryArray::new(
+            OffsetBuffer::new(ScalarBuffer::from(offsets)),
+            Buffer::from_vec(data),
+            None,
+        )));
+    }
+
+    let mut nulls = NullBufferBuilder::new(rows);
+    for row in 0..rows {
+        if inputs.iter().any(|input| input.is_null(row)) {
+            nulls.append_null();
+            offsets.push(data.len() as i32);
+            continue;
+        }
+        nulls.append_non_null();
+        for input in &inputs {
+            data.extend_from_slice(input.value(row));
+        }
+        let end = i32::try_from(data.len()).map_err(|_| {
+            DataFusionError::Execution(
+                "concat binary output exceeds 2 GiB Binary offset limit".into(),
+            )
+        })?;
+        offsets.push(end);
+    }
+    Ok(Arc::new(BinaryArray::new(
+        OffsetBuffer::new(ScalarBuffer::from(offsets)),
+        Buffer::from_vec(data),
+        nulls.finish(),
+    )))
+}
+
 fn is_binary_type(data_type: &DataType) -> bool {
     matches!(
         data_type,
@@ -219,43 +554,6 @@ fn is_binary_type(data_type: &DataType) -> bool {
             | DataType::BinaryView
             | DataType::FixedSizeBinary(_)
     )
-}
-
-fn string_at(array: &dyn Array, row: usize) -> Result<&str> {
-    match array.data_type() {
-        DataType::Utf8 => Ok(array
-            .as_any()
-            .downcast_ref::<datafusion::arrow::array::StringArray>()
-            .ok_or_else(|| DataFusionError::Internal("concat expected STRING array".into()))?
-            .value(row)),
-        DataType::Utf8View => Ok(array
-            .as_any()
-            .downcast_ref::<datafusion::arrow::array::StringViewArray>()
-            .ok_or_else(|| DataFusionError::Internal("concat expected STRING_VIEW array".into()))?
-            .value(row)),
-        other => Err(DataFusionError::Execution(format!(
-            "concat expected STRING input, received {other}"
-        ))),
-    }
-}
-
-fn binary_at(array: &dyn Array, row: usize) -> Result<&[u8]> {
-    use datafusion::arrow::array::{BinaryArray, BinaryViewArray};
-    match array.data_type() {
-        DataType::Binary => Ok(array
-            .as_any()
-            .downcast_ref::<BinaryArray>()
-            .ok_or_else(|| DataFusionError::Internal("concat expected BINARY array".into()))?
-            .value(row)),
-        DataType::BinaryView => Ok(array
-            .as_any()
-            .downcast_ref::<BinaryViewArray>()
-            .ok_or_else(|| DataFusionError::Internal("concat expected BINARY array".into()))?
-            .value(row)),
-        other => Err(DataFusionError::Execution(format!(
-            "concat expected BINARY input, received {other}"
-        ))),
-    }
 }
 
 fn concat_arrays(args: ScalarFunctionArgs, output_type: &DataType) -> Result<ColumnarValue> {
@@ -368,5 +666,43 @@ fn concat_arrays(args: ScalarFunctionArgs, output_type: &DataType) -> Result<Col
         )?))
     } else {
         Ok(ColumnarValue::Array(output))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn concat_strings_fast_path_handles_scalars_views_and_nulls() {
+        let args = vec![
+            ColumnarValue::Scalar(ScalarValue::Utf8(Some("user_".to_owned()))),
+            ColumnarValue::Array(Arc::new(StringViewArray::from(vec!["0", "999", "12345"]))),
+        ];
+        let out = concat_strings(&args, 3).unwrap();
+        let arr = out.as_any().downcast_ref::<StringArray>().unwrap();
+        assert_eq!(arr.null_count(), 0);
+        assert_eq!(
+            (0..3).map(|i| arr.value(i)).collect::<Vec<_>>(),
+            vec!["user_0", "user_999", "user_12345"]
+        );
+
+        let args_with_null = vec![
+            ColumnarValue::Scalar(ScalarValue::Utf8(Some("p_".to_owned()))),
+            ColumnarValue::Array(Arc::new(StringArray::from(vec![Some("a"), None, Some("c")]))),
+            ColumnarValue::Scalar(ScalarValue::Utf8(Some("_s".to_owned()))),
+        ];
+        let out = concat_strings(&args_with_null, 3).unwrap();
+        let arr = out.as_any().downcast_ref::<StringArray>().unwrap();
+        assert_eq!(arr.value(0), "p_a_s");
+        assert!(arr.is_null(1));
+        assert_eq!(arr.value(2), "p_c_s");
+
+        let null_scalar = vec![
+            ColumnarValue::Scalar(ScalarValue::Utf8(None)),
+            ColumnarValue::Array(Arc::new(StringArray::from(vec!["a", "b"]))),
+        ];
+        let out = concat_strings(&null_scalar, 2).unwrap();
+        assert_eq!(out.null_count(), 2);
     }
 }
