@@ -82,19 +82,46 @@ impl UserDefinedLogicalNodeCore for Node {
     }
 }
 
+static EXTRA_EXTENSION_PLANNERS: std::sync::RwLock<
+    Vec<Arc<dyn ExtensionPlanner + Send + Sync>>,
+> = std::sync::RwLock::new(Vec::new());
+
+/// Register an additional DataFusion [`ExtensionPlanner`] used by every
+/// [`crate::NativeSession`] (both local sessions and cluster schedulers).
+pub fn register_extension_planner(planner: Arc<dyn ExtensionPlanner + Send + Sync>) {
+    EXTRA_EXTENSION_PLANNERS
+        .write()
+        .expect("extension planners lock")
+        .push(planner);
+}
+
+fn build_physical_planner() -> (DefaultPhysicalPlanner, usize) {
+    let extras = EXTRA_EXTENSION_PLANNERS
+        .read()
+        .expect("extension planners lock")
+        .clone();
+    let count = extras.len();
+    let mut planners: Vec<Arc<dyn ExtensionPlanner + Send + Sync>> = vec![
+        Arc::new(Planner),
+        Arc::new(crate::spark_partition_id::Planner),
+        Arc::new(crate::spark_local_scan::Planner),
+        Arc::new(crate::spark_stable_sort::KeptSortPlanner),
+    ];
+    planners.extend(extras);
+    (DefaultPhysicalPlanner::with_extension_planners(planners), count)
+}
+
 pub(crate) fn configure_query_planner(builder: SessionStateBuilder) -> SessionStateBuilder {
+    let (physical, extra_count) = build_physical_planner();
     builder.with_query_planner(Arc::new(NativeQueryPlanner {
-        physical: DefaultPhysicalPlanner::with_extension_planners(vec![
-            Arc::new(Planner),
-            Arc::new(crate::spark_partition_id::Planner),
-            Arc::new(crate::spark_local_scan::Planner),
-            Arc::new(crate::spark_stable_sort::KeptSortPlanner),
-        ]),
+        physical,
+        extra_count,
     }))
 }
 
 struct NativeQueryPlanner {
     physical: DefaultPhysicalPlanner,
+    extra_count: usize,
 }
 
 impl fmt::Debug for NativeQueryPlanner {
@@ -110,6 +137,14 @@ impl QueryPlanner for NativeQueryPlanner {
         logical_plan: &LogicalPlan,
         session: &dyn Session,
     ) -> Result<Arc<dyn ExecutionPlan>> {
+        let current = EXTRA_EXTENSION_PLANNERS
+            .read()
+            .expect("extension planners lock")
+            .len();
+        if current != self.extra_count {
+            let (physical, _) = build_physical_planner();
+            return physical.create_physical_plan(logical_plan, session).await;
+        }
         self.physical
             .create_physical_plan(logical_plan, session)
             .await

@@ -70,6 +70,7 @@ mod replace;
 mod reverse;
 mod schema_of_json;
 mod sort_within_partitions;
+pub use sort_within_partitions::register_extension_planner;
 mod soundex;
 mod space;
 mod spark_aes;

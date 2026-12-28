@@ -178,53 +178,25 @@ pub(super) async fn execute(
             "MapPartitions command exceeds local limit of {MAX_COMMAND_BYTES} bytes"
         )));
     }
+    register_cluster_codec();
     let input = session.plan_relation(input_relation).await?;
-    let input_schema = input.arrow_schema();
-    // Each partition streams through its worker batch by batch, as Spark's
-    // Python runner feeds an executor task: nothing is collected first.
-    let streams = input.execute_stream_partitioned().await?;
-    let schema_ipc = encode_schema(&output_schema)?;
-    let runtime = tokio::runtime::Handle::current();
-    let worker = Worker {
-        output: OutputBudget::new(),
-        batch_rows: max_records_per_batch(session),
+    let spec = PythonMapPartitionsSpec {
         name: function.function_name.clone(),
         command: python.command.clone(),
         python_version: python.python_ver.clone(),
         eval_type: python.eval_type,
-        schema_ipc,
+        batch_rows: max_records_per_batch(session),
         scalar_args,
-        input_schema,
-        output_schema: Arc::clone(&output_schema),
+        output_schema,
     };
-    let streams = streams.into_iter().map(|stream| std::sync::Mutex::new(Some(stream))).collect::<Vec<_>>();
-    let results = tokio::task::spawn_blocking(move || {
-        // Partitions run on a bounded pool of worker processes, as Spark's
-        // local executor runs tasks on its cores.
-        run_workers_concurrently(streams.len(), |partition_id| {
-            let stream = streams[partition_id].lock().ok().and_then(|mut slot| slot.take()).ok_or_else(|| {
-                ConnectError::UnsupportedPlan("MapPartitions partition stream taken twice".into())
-            })?;
-            worker.run(partition_id, stream, &runtime)
-        })
-    })
-    .await
-    .map_err(|error| ConnectError::UnsupportedPlan(format!("MapPartitions workers panicked: {error}")))?;
-    let mut output_partitions = Vec::with_capacity(results.len());
-    let mut accumulator_updates = Vec::with_capacity(results.len());
-    for result in results {
-        let (output_partition, controls) = result?;
-        output_partitions.push(output_partition);
-        accumulator_updates.push(controls);
-    }
-    if accumulator_updates.iter().any(|updates| !updates.is_empty()) {
-        crate::rdd_accumulator_updates::query(session, output_schema, output_partitions, accumulator_updates)
-    } else {
-        session
-            .sql
-            .read_batches(output_schema, output_partitions)
-            .map_err(ConnectError::Sql)
-    }
+    let node = PythonMapPartitionsNode::try_new(input.logical_plan().clone(), spec)
+        .map_err(ConnectError::Sql)?;
+    let logical = datafusion::logical_expr::LogicalPlan::Extension(
+        datafusion::logical_expr::Extension {
+            node: Arc::new(node),
+        },
+    );
+    Ok(session.sql.query_from_plan(logical))
 }
 
 fn encode_schema(schema: &Schema) -> Result<Vec<u8>, ConnectError> {
@@ -785,8 +757,9 @@ impl datafusion::physical_plan::ExecutionPlan for PythonMapPartitionsExec {
             output_schema: Arc::clone(&output_schema),
         };
         let runtime = tokio::runtime::Handle::current();
+        let acc_updates = crate::rdd_accumulator_updates::current();
         let stream = futures::stream::once(async move {
-            let (batches, _controls) =
+            let (batches, controls) =
                 tokio::task::spawn_blocking(move || worker.run(partition, input_stream, &runtime))
                     .await
                     .map_err(|e| {
@@ -795,6 +768,11 @@ impl datafusion::physical_plan::ExecutionPlan for PythonMapPartitionsExec {
                         ))
                     })?
                     .map_err(|e| datafusion::error::DataFusionError::Execution(e.to_string()))?;
+            if !controls.is_empty() {
+                acc_updates
+                    .record(controls)
+                    .map_err(|e| datafusion::error::DataFusionError::Execution(e.to_string()))?;
+            }
             Ok::<_, datafusion::error::DataFusionError>(futures::stream::iter(
                 batches.into_iter().map(Ok),
             ))
@@ -993,11 +971,193 @@ impl engine_cluster::PhysicalNodeCodec for PythonMapPartitionsCodec {
     }
 }
 
-/// Register the distributed Python `MapPartitions` physical node codec on
-/// `engine-cluster` (call once per process on driver, scheduler, and workers).
+/// DataFusion logical extension node for distributed `mapInPandas`/`mapInArrow`.
+///
+/// Travels over [`engine_cluster::LogicalNodeCodec`] from driver to Ballista
+/// scheduler, where [`PythonMapPartitionsPlanner`] lowers it to
+/// [`PythonMapPartitionsExec`] so remote workers execute Python callbacks
+/// directly on their assigned partitions.
+#[derive(Clone, Debug)]
+pub struct PythonMapPartitionsNode {
+    input: datafusion::logical_expr::LogicalPlan,
+    spec: PythonMapPartitionsSpec,
+    schema: datafusion::common::DFSchemaRef,
+}
+
+impl PythonMapPartitionsNode {
+    pub fn try_new(
+        input: datafusion::logical_expr::LogicalPlan,
+        spec: PythonMapPartitionsSpec,
+    ) -> datafusion::error::Result<Self> {
+        let schema = Arc::new(datafusion::common::DFSchema::try_from(Arc::clone(
+            &spec.output_schema,
+        ))?);
+        Ok(Self {
+            input,
+            spec,
+            schema,
+        })
+    }
+}
+
+impl PartialEq for PythonMapPartitionsNode {
+    fn eq(&self, other: &Self) -> bool {
+        self.input == other.input
+            && self.spec.name == other.spec.name
+            && self.spec.command == other.spec.command
+            && self.spec.python_version == other.spec.python_version
+            && self.spec.eval_type == other.spec.eval_type
+            && self.spec.batch_rows == other.spec.batch_rows
+            && self.spec.output_schema == other.spec.output_schema
+            && self.spec.scalar_args == other.spec.scalar_args
+    }
+}
+
+impl Eq for PythonMapPartitionsNode {}
+
+impl std::hash::Hash for PythonMapPartitionsNode {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.input.hash(state);
+        self.spec.name.hash(state);
+        self.spec.command.hash(state);
+        self.spec.python_version.hash(state);
+        self.spec.eval_type.hash(state);
+        self.spec.batch_rows.hash(state);
+        self.spec.output_schema.hash(state);
+    }
+}
+
+impl PartialOrd for PythonMapPartitionsNode {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        match self.input.partial_cmp(&other.input) {
+            Some(std::cmp::Ordering::Equal) => Some(
+                (&self.spec.name, &self.spec.eval_type, &self.spec.command)
+                    .cmp(&(&other.spec.name, &other.spec.eval_type, &other.spec.command)),
+            ),
+            other_ord => other_ord,
+        }
+    }
+}
+
+impl datafusion::logical_expr::UserDefinedLogicalNodeCore for PythonMapPartitionsNode {
+    fn name(&self) -> &str {
+        "PythonMapPartitions"
+    }
+
+    fn inputs(&self) -> Vec<&datafusion::logical_expr::LogicalPlan> {
+        vec![&self.input]
+    }
+
+    fn schema(&self) -> &datafusion::common::DFSchemaRef {
+        &self.schema
+    }
+
+    fn expressions(&self) -> Vec<datafusion::logical_expr::Expr> {
+        Vec::new()
+    }
+
+    fn fmt_for_explain(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(
+            f,
+            "PythonMapPartitions: name={}, eval_type={}",
+            self.spec.name, self.spec.eval_type
+        )
+    }
+
+    fn with_exprs_and_inputs(
+        &self,
+        _exprs: Vec<datafusion::logical_expr::Expr>,
+        mut inputs: Vec<datafusion::logical_expr::LogicalPlan>,
+    ) -> datafusion::error::Result<Self> {
+        let Some(input) = inputs.pop() else {
+            return Err(datafusion::error::DataFusionError::Internal(
+                "PythonMapPartitionsNode requires one input".into(),
+            ));
+        };
+        if !inputs.is_empty() {
+            return Err(datafusion::error::DataFusionError::Internal(
+                "PythonMapPartitionsNode requires exactly one input".into(),
+            ));
+        }
+        Self::try_new(input, self.spec.clone())
+    }
+}
+
+/// Lowers [`PythonMapPartitionsNode`] to [`PythonMapPartitionsExec`].
+pub struct PythonMapPartitionsPlanner;
+
+#[tonic::async_trait]
+impl datafusion::physical_planner::ExtensionPlanner for PythonMapPartitionsPlanner {
+    async fn plan_extension(
+        &self,
+        _planner: &dyn datafusion::physical_planner::PhysicalPlanner,
+        node: &dyn datafusion::logical_expr::UserDefinedLogicalNode,
+        logical_inputs: &[&datafusion::logical_expr::LogicalPlan],
+        physical_inputs: &[Arc<dyn datafusion::physical_plan::ExecutionPlan>],
+        _session: &dyn datafusion::catalog::Session,
+        _planning_ctx: &datafusion::logical_expr::physical_planning_context::PhysicalPlanningContext,
+    ) -> datafusion::error::Result<Option<Arc<dyn datafusion::physical_plan::ExecutionPlan>>> {
+        let Some(py_node) = node.as_any().downcast_ref::<PythonMapPartitionsNode>() else {
+            return Ok(None);
+        };
+        if logical_inputs.len() != 1 || physical_inputs.len() != 1 {
+            return Err(datafusion::error::DataFusionError::Internal(
+                "PythonMapPartitionsNode requires one input".into(),
+            ));
+        }
+        Ok(Some(Arc::new(PythonMapPartitionsExec::new(
+            Arc::clone(&physical_inputs[0]),
+            py_node.spec.clone(),
+        ))))
+    }
+}
+
+impl engine_cluster::LogicalNodeCodec for PythonMapPartitionsCodec {
+    fn encode(
+        &self,
+        node: &datafusion::logical_expr::Extension,
+    ) -> Option<datafusion::error::Result<Vec<u8>>> {
+        let py_node = node
+            .node
+            .as_any()
+            .downcast_ref::<PythonMapPartitionsNode>()?;
+        Some(self.encode_spec(&py_node.spec))
+    }
+
+    fn decode(
+        &self,
+        payload: &[u8],
+        inputs: &[datafusion::logical_expr::LogicalPlan],
+    ) -> Option<datafusion::error::Result<datafusion::logical_expr::Extension>> {
+        let is_ours = payload
+            .get(32..)
+            .is_some_and(|body| body.starts_with(PY_MAPPART_TAG));
+        if !is_ours {
+            return None;
+        }
+        let Some(input) = inputs.first().cloned() else {
+            return Some(Err(datafusion::error::DataFusionError::Internal(
+                "PythonMapPartitionsNode requires one input".into(),
+            )));
+        };
+        Some(self.decode_spec(payload).and_then(|spec| {
+            PythonMapPartitionsNode::try_new(input, spec).map(|node| {
+                datafusion::logical_expr::Extension {
+                    node: Arc::new(node),
+                }
+            })
+        }))
+    }
+}
+
+/// Register the distributed Python `MapPartitions` logical codec, physical node
+/// codec, and DataFusion extension planner (call once per process on driver,
+/// scheduler, and workers).
 pub fn register_cluster_codec() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
+        engine_sql::register_extension_planner(Arc::new(PythonMapPartitionsPlanner));
+        engine_cluster::register_logical_node_codec(Arc::new(PythonMapPartitionsCodec::new()));
         engine_cluster::register_physical_node_codec(Arc::new(PythonMapPartitionsCodec::new()));
     });
 }
@@ -1147,5 +1307,53 @@ mod distributed_exec_tests {
         }
         all_vals.sort();
         assert_eq!(all_vals, vec![0, 10, 20, 30, 40, 50]);
+    }
+
+    #[tokio::test]
+    async fn python_map_partitions_logical_codec_and_planner_round_trip() {
+        use engine_cluster::LogicalNodeCodec;
+
+        register_cluster_codec();
+        let session = engine_sql::NativeSession::new();
+        let input_query = session.sql("SELECT id FROM range(4)").await.unwrap();
+        let schema = Arc::new(Schema::new(vec![Field::new("y", DataType::Int64, false)]));
+        let spec = PythonMapPartitionsSpec {
+            name: "cluster_pandas".into(),
+            command: b"cloudpickle-logical-test".to_vec(),
+            python_version: "3.14".into(),
+            eval_type: MAP_PANDAS_ITER_UDF,
+            batch_rows: Some(128),
+            scalar_args: Vec::new(),
+            output_schema: Arc::clone(&schema),
+        };
+        let node = PythonMapPartitionsNode::try_new(input_query.logical_plan().clone(), spec)
+            .expect("build logical node");
+        let ext = datafusion::logical_expr::Extension {
+            node: Arc::new(node),
+        };
+
+        // Round-trip through HMAC-authenticated LogicalNodeCodec
+        let codec = PythonMapPartitionsCodec::with_secret(b"logical-secret-key".to_vec());
+        let encoded = LogicalNodeCodec::encode(&codec, &ext)
+            .expect("handled")
+            .expect("encode ok");
+        let decoded_ext =
+            LogicalNodeCodec::decode(&codec, &encoded, &[input_query.logical_plan().clone()])
+                .expect("handled")
+                .expect("decode ok");
+        let logical = datafusion::logical_expr::LogicalPlan::Extension(decoded_ext);
+
+        // Lower through NativeSession's ExtensionPlanner into PythonMapPartitionsExec
+        let physical = session
+            .session_state()
+            .create_physical_plan(&logical)
+            .await
+            .expect("planner lowers PythonMapPartitionsNode");
+        let exec = physical
+            .downcast_ref::<PythonMapPartitionsExec>()
+            .expect("physical root must be PythonMapPartitionsExec");
+        assert_eq!(exec.spec().name, "cluster_pandas");
+        assert_eq!(exec.spec().eval_type, MAP_PANDAS_ITER_UDF);
+        assert_eq!(exec.spec().output_schema, schema);
     }
 }

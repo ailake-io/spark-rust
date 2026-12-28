@@ -50,7 +50,7 @@ pub(super) async fn capture<T>(
 }
 
 impl Updates {
-    fn record(&self, values: Vec<String>) -> Result<(), ConnectError> {
+    pub(crate) fn record(&self, values: Vec<String>) -> Result<(), ConnectError> {
         if !self.enabled {
             return Ok(());
         }

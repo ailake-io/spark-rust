@@ -1050,4 +1050,56 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn distributed_linear_regression_with_weights_matches_spark_4_3() {
+        let rows: Vec<(MlVector, f64, f64)> = (1..=14)
+            .map(|i| {
+                let x = MlVector::Dense(vec![i as f64, ((i % 5) + 1) as f64]);
+                let y = (i as f64) * 2.5 + 1.0 + ((i % 3) as f64);
+                let w = ((i % 4) as f64) + 0.5;
+                (x, y, w)
+            })
+            .collect();
+        // Reference values recorded live from Apache Spark 4.3.0 WeightedLeastSquares
+        let expected: &[(bool, bool, f64, [f64; 2], f64)] = &[
+            (true, true, 0.0, [2.564890030502, -0.13552737197], 2.010146090865),
+            (true, true, 0.5, [2.443684107671, -0.074105732797], 2.726297267155),
+            (true, false, 0.0, [2.564890030502, -0.13552737197], 2.010146090865),
+            (true, false, 0.5, [2.556907150547, -0.128026688844], 2.047070765556),
+            (false, true, 0.0, [2.654238040545, 0.239499143866], 0.0),
+            (false, true, 0.5, [2.564596035976, 0.43119684091], 0.0),
+            (false, false, 0.0, [2.654238040545, 0.239499143866], 0.0),
+            (false, false, 0.5, [2.649522063547, 0.248611050678], 0.0),
+        ];
+
+        for &(fit_intercept, standardization, reg_param, exp_coef, exp_intercept) in expected {
+            let lr = LinearRegression::new()
+                .with_fit_intercept(fit_intercept)
+                .with_standardization(standardization)
+                .with_reg_param(reg_param)
+                .unwrap();
+
+            let mut merged = LinearRegressionPartitionSummary::new(fit_intercept);
+            for part_idx in 0..3 {
+                let mut part = LinearRegressionPartitionSummary::new(fit_intercept);
+                for (vec, label, weight) in rows.iter().skip(part_idx).step_by(3) {
+                    part.push(vec, *label, *weight).unwrap();
+                }
+                merged.merge(&part).unwrap();
+            }
+            let model = merged.finalize(&lr).unwrap();
+            for (got, exp) in model.coefficients().iter().zip(exp_coef.iter()) {
+                assert!(
+                    (got - exp).abs() < 1e-10,
+                    "fi={fit_intercept} std={standardization} rp={reg_param}: got {got} vs Spark {exp}"
+                );
+            }
+            assert!(
+                (model.intercept() - exp_intercept).abs() < 1e-10,
+                "fi={fit_intercept} std={standardization} rp={reg_param}: intercept got {} vs Spark {exp_intercept}",
+                model.intercept()
+            );
+        }
+    }
 }

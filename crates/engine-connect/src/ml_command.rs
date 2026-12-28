@@ -744,8 +744,14 @@ async fn distributed_fit_linear_regression(
     let schema = query.arrow_schema();
     let feat_idx = schema.index_of(features_col)?;
     let label_idx = schema.index_of(label_col)?;
+    let weight_col = param_string(params, "weightCol").filter(|s| !s.is_empty());
+    let weight_idx = weight_col
+        .as_deref()
+        .map(|col| schema.index_of(col))
+        .transpose()?;
     let fit_intercept = lr.fit_intercept();
     let label_name = label_col.to_owned();
+    let weight_name = weight_col.unwrap_or_default();
 
     let streams = query
         .execute_stream_partitioned()
@@ -753,17 +759,23 @@ async fn distributed_fit_linear_regression(
         .map_err(ConnectError::Sql)?;
     let tasks = streams.into_iter().map(|mut stream| {
         let label_name = label_name.clone();
+        let weight_name = weight_name.clone();
         async move {
             let mut summary = LinearRegressionPartitionSummary::new(fit_intercept);
             while let Some(batch) = stream.next().await {
                 let batch = batch.map_err(ConnectError::Sql)?;
                 let feat_col = batch.column(feat_idx);
                 let lbl_col = batch.column(label_idx);
+                let w_col = weight_idx.map(|idx| batch.column(idx));
                 for row in 0..batch.num_rows() {
                     let vec = arrow_row_to_ml_vector(feat_col, row)?;
                     let label = scalar_label_from_column(lbl_col, row, &label_name)?;
+                    let weight = match w_col {
+                        Some(col) => scalar_label_from_column(col, row, &weight_name)?,
+                        None => 1.0,
+                    };
                     summary
-                        .push(&vec, label, 1.0)
+                        .push(&vec, label, weight)
                         .map_err(|e| sql_exec_err(e.to_string()))?;
                 }
             }
@@ -2767,11 +2779,17 @@ impl ConnectSession {
                 if let Some(standardization) = param_bool(params, "standardization") {
                     lr = lr.with_standardization(standardization);
                 }
-                FittedMlModel::LinearRegression(lr.fit(&features, &labels, None).map_err(|e| {
-                    ConnectError::Sql(datafusion::common::DataFusionError::Execution(
-                        e.to_string(),
-                    ))
-                })?)
+                let weights = match param_string(params, "weightCol").filter(|s| !s.is_empty()) {
+                    Some(w_col) => Some(extract_labels(&schema, &batches, &w_col)?),
+                    None => None,
+                };
+                FittedMlModel::LinearRegression(
+                    lr.fit(&features, &labels, weights.as_deref()).map_err(|e| {
+                        ConnectError::Sql(datafusion::common::DataFusionError::Execution(
+                            e.to_string(),
+                        ))
+                    })?,
+                )
             }
             "org.apache.spark.ml.classification.LogisticRegression" => {
                 let mut config = LogisticRegressionConfig::default();
