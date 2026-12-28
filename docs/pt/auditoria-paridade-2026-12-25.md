@@ -134,18 +134,20 @@ Avro é implementado no motor Rust; a cobertura completa de opções e partiçõ
 - **Collations Unicode (ICU4X)**: chaves UCA e tailoring de locale (`sv`, `da`, `tr`, `is`, `zh`, `de_CI`, `UNICODE_CI`, ligadura `ﬁ`, `contains`, `replace`, `startswith`, `instr`, erro `locate`, sugestão `en_USA`) (`481a4e3`).
 - **LATERAL**: decorrelação SQL para `LIMIT`/`OFFSET`, agregações escalares, `FETCH FIRST/NEXT ... ROWS ONLY` e `SELECT *`/agregação escalar sobre derivadas sem alias (`7cd854e`, `1616cef`).
 
-## Fechamentos de 2026-12-27 (Paridade 100% Connect, MLlib, GraphX, Failover, LATERAL, Protobuf e RDD)
+## Entregas de 2026-12-27
 
-- **Protocolo Spark Connect 4.3.0 (100% de `CommandType` e `RelType`)**:
+A [revisão atual de compatibilidade](compatibilidade.md#diferenças-conhecidas) descreve os limites das entregas registradas abaixo e as pendências que permanecem no código.
+
+- **Protocolo Spark Connect 4.3.0**:
   - `PipelineCommand` completo (todos os 9 subcomandos: `CreateDataflowGraph`, `DropDataflowGraph`, `DefineOutput`, `DefineFlow`, `DefineSqlGraphElements`, `GetQueryFunctionExecutionSignalStream`, `DefineFlowQueryFunctionResult`, `StartRun` com validação de URI de storage do Spark 4.3.0, e `ExecuteOutputFlows`) (`8edb3ea`).
   - Python Data Source API completa (`RegisterDataSource`, `CommonInlineUserDefinedDataSource`, leitura e escrita com `DataSourceReader`, `DataSourceWriter`/`DataSourceArrowWriter`, `WriterCommitMessage` e `commit`/`abort`) (`18bd7b9`).
   - `ExecuteExternalCommand` roteado para o plugin JVM (`plugins/jvm-bridge`, `ExternalCommandProvider.java`) retornando `SqlCommandResult` Arrow IPC (`value: STRING`) igual ao Spark 4.3.0 (`36c53b2`).
-- **MLlib completo, persistência cruzada bidirecional e treinamento distribuído**:
-  - Fechadas todas as recusas de parâmetros (`LinearSVC fitIntercept=false`, `KMeans cosine`, `NaiveBayes bernoulli/complement/gaussian`, `MLP gd`, `GLR binomial/probit`, `OneVsRest` genérico com submodelos salvos em Parquet) e validada persistência Parquet bidirecional ao vivo contra o Spark 4.3.0 (`15003`) em 5 modelos (`f67e61e`).
+- **MLlib, persistência cruzada e treinamento em streaming**:
+  - Ampliado o suporte a parâmetros (`LinearSVC fitIntercept=false`, `KMeans cosine`, `NaiveBayes bernoulli/complement/gaussian`, `MLP gd`, `GLR binomial/probit`, `OneVsRest` genérico com submodelos salvos em Parquet) e validada persistência Parquet bidirecional ao vivo contra o Spark 4.3.0 (`15003`) em 5 modelos (`f67e61e`).
   - Treinamento streaming/partição-paralelo sem materialização `Vec<MlVector>` no driver (`engine-ml/src/distributed.rs`: TSQR `LinearRegression`, Lloyd em streaming `KMeans`, single-pass `NaiveBayes`), conectado ao `ml_command.rs` sobre `execute_stream_partitioned()` (`e0c2d2d`).
 - **GraphX distribuído**: runtime BSP/Pregel com `InProcessBspTransport` e `TcpBspTransport`/`TcpBspCluster` sobre sockets TCP reais, combiners locais no emissor e sincronização de réplicas de vértices (`21ad96e`).
-- **Execução distribuída de Python no Ballista**: `PhysicalNodeCodec`/`LogicalNodeCodec` em `engine-cluster/src/codec.rs` e `PythonMapPartitionsExec` + `PythonMapPartitionsCodec` autenticado por HMAC-SHA256 em `engine-connect/src/python_map_partitions.rs` (`e68673c`).
-- **Failover idempotente de escrita e Avro**: cache global de líder ativo (`ACTIVE_LEADER_CACHE`) em `ballista-core`, retry de escrita Avro durante troca de líder, `WriteCommitLedger` durável (local + object storage) integrado ao `WriteOperation` via `commitId` / `spark.rust.write.commitId`, e `avroSchemaUrl` HTTP/HTTPS/`file:` também na escrita Avro (`202ff22`).
+- **Nó físico e codec Python para Ballista**: `PhysicalNodeCodec`/`LogicalNodeCodec` em `engine-cluster/src/codec.rs` e `PythonMapPartitionsExec` + `PythonMapPartitionsCodec` autenticado por HMAC-SHA256 em `engine-connect/src/python_map_partitions.rs` (`e68673c`).
+- **Retentativas de escrita e Avro**: cache global de líder ativo (`ACTIVE_LEADER_CACHE`) em `ballista-core`, retry de escrita Avro durante troca de líder, `WriteCommitLedger` durável (local + object storage) integrado ao `WriteOperation` via `commitId` / `spark.rust.write.commitId`, e `avroSchemaUrl` HTTP/HTTPS/`file:` também na escrita Avro (`202ff22`).
 - **LATERAL, Protobuf Any e RDD**: decorrelação de `LATERAL ... FETCH FIRST/NEXT ... WITH TIES` via `RANK() OVER`, registro automático dos Google Protobuf Well-Known Types em `Descriptors::load` (`b6bdee5`), e detecção automática de perfil CPython 3.10 vs 3.11+ (`PySparkHashProfile::detect()` / `PySparkAutoPartitioner`) em `engine-rdd` (`683a2e5`).
 
 ## Diferenças encontradas na validação diferencial ao vivo (2026-12-27)
@@ -167,3 +169,18 @@ Na bateria diferencial ao vivo executada contra o Apache Spark 4.3.0 (`sc://127.
 - **`EXPLAIN` / `df.explain`**: exibe o plano lógico/físico real executado pelo DataFusion em vez do Catalyst/codegen Java.
 - **Ordem das linhas sem `ORDER BY`**: mesmas linhas do Spark com ordem própria determinística.
 - **Collations Unicode**: motor usa ICU4X e o Spark usa ICU4J; os casos e locais auditados batem com o Spark 4.3.0, podendo haver nuances pontuais de tabela Unicode fora da matriz verificada.
+
+## Fechamentos P0/P1/P2 de 2026-12-28
+
+Todos os gaps P0, P1 e P2 levantados na auditoria sobre `f5dab7a` foram corrigidos, testados unitariamente e validados ao vivo contra o Apache Spark 4.3.0 (`15003`):
+
+- **P0 — `WriteCommitLedger` em duas fases (`df52574`)**: lock exclusivo com lease (`O_CREAT|O_EXCL` local / `PutMode::Create` em object store), recuperação automática de leases expirados, manifesto `.pending.json` gravado antes da publicação, limpeza de arquivos órfãos após queda entre publicação e gravação de `<commit_id>.json`, e coordenação de retentativas concorrentes em todos os formatos de escrita (`WriteOperation`). Validado em 4/4 `write_commit_ledger_tests` (idempotência, crash-window, 4-way concorrência e S3 `InMemory` `PutMode::Create`).
+- **P1 — `LinearRegression` com `weightCol` e `PythonMapPartitionsNode` no Connect (`a21227e`)**: `weightCol` propagado no TSQR em streaming (`distributed_fit_linear_regression`) e no caminho em memória (`5/5` `engine-ml` + `8/8` combinações ao vivo contra Spark 4.3.0 com `max_diff = 3.91e-14`); `mapInPandas` no Connect conectado ao plano lógico `PythonMapPartitionsNode` → `PythonMapPartitionsPlanner` → `PythonMapPartitionsExec` (com codecs lógico e físico Ballista assinados por HMAC-SHA256 registrados em `connect`/`master`/`worker`; `5/5` unitários + `python/test_spark_rust_rdd_lineage.py`).
+- **P1 — GraphX multi-host/recuperação e RDD (`9c3878f`)**: `BspWorkerEndpoint`, `BspClusterPlacement`, `plan_cluster_placement`, `TcpBspCluster::bind_hosts`, `TcpBspCluster::from_scheduler_workers`, `SuperstepCheckpoint` e `distributed_pregel_fault_tolerant` (`5/5` `engine-graph`, incluindo crash injetado no meio de superstep + rollback + convergência); `python/spark_rust_rdd.py` com `cartesian` (`P_l * P_r` partições, reavaliação da linhagem direita por item esquerdo e atalho para esquerda vazia) e `saveAsTextFile` (`N` arquivos exatos inclusive partições vazias, `compressionCodecClass` e guarda `PATH_ALREADY_EXISTS`); `SPARK_RUST_PYSPARK_HASH_PROFILE` (`auto`/`siphash13`/`siphash24`) em `engine-rdd` (`16/16` testes de hash/SipHash-1-3/`subtractByKey`).
+- **P2 — `to_avro`, `LATERAL`, `semanticHash`, HTTPS/MinIO Avro e 13/13 MLlib (`b032bca`)**:
+  - `to_avro` sem schema usa `tighten_scalar_data_type` para literais escalares não nulos (`6/6` unitários + `6/6` comparações hexadecimais byte a byte com Spark 4.3.0).
+  - `SPARK_RUST_LATERAL_MAX_BINDINGS` agora controla o tamanho do cache de fallback (com despejo LRU/clear sem erro rígido acima de 10 mil chaves distintas; validado ao vivo com limite 3 e 15 chaves distintas contra Spark 4.3.0).
+  - `SemanticHash` trocado de `DefaultHasher` para hash determinístico entre processos (SHA-256 reduzido a `i32` positivo) e canonicalização ampliada (`Repartition`, `Drop`, `WithColumnsRenamed`, `Sample` e `canonical_logical_plan_key` antes do `Fallback`; `5/5` `same_semantics`).
+  - `avroSchemaUrl` HTTPS com suporte a CA PEM adicional via `SPARK_RUST_AVRO_SCHEMA_CA_CERT` / `SSL_CERT_FILE`; validado ao vivo contra Spark 4.3.0 lendo Avro particionado (`day=2026`) em MinIO S3 real (`s3://`) com `avroSchemaUrl` sobre servidor TLS `https://` real.
+  - `MlRead` corrigido para retornar `inputCol`/`outputCol` nos transformadores de features; **13/13** modelos MLlib validados ao vivo em persistência Parquet bidirecional Spark 4.3.0 ↔ `spark-rust`.
+  - `UNICODE_AI COUNT(DISTINCT)` (28 no Spark vs. 27 no `spark-rust`) permanece registrado como diferença aceita de versão/implementação ICU (ICU4J vs. ICU4X).

@@ -234,6 +234,8 @@ local, NFSv4).
 | `SPARK_RUST_DUCKDB` | connect | executável `duckdb` do plugin DuckDB/DuckLake |
 | `SPARK_RUST_DUCKDB_QUERY` | connect | `1` habilita `format("duckdb")` com SQL do cliente |
 | `SPARK_RUST_PYTHON_EXECUTABLE` | connect, worker | Python usado nas UDFs Python |
+| `SPARK_RUST_AVRO_SCHEMA_CA_CERT` | connect | certificado CA PEM adicional para `avroSchemaUrl` HTTPS (também lê `SSL_CERT_FILE`) |
+| `SPARK_RUST_PYSPARK_HASH_PROFILE` | connect, worker | perfil de hash CPython do `engine-rdd` (`auto`, `siphash13`, `siphash24`) |
 | `RUST_LOG` | todos | nível de log (`warn` por padrão) |
 
 ## Lacunas conhecidas
@@ -246,8 +248,12 @@ local, NFSv4).
   `SPARK_RUST_FAILOVER_TIMEOUT_SECS`, padrão 120); escritas em staging
   (Parquet, CSV, JSON, Avro) repetem automaticamente no novo líder via cache
   de líder ativo, e informar `commitId` (ou `spark.rust.write.commitId`)
-  habilita o `WriteCommitLedger` durável para retentativas idempotentes do
-  cliente. Consultas que já devolviam linhas falham e o cliente repete. Um
+  habilita o protocolo em duas fases do `WriteCommitLedger`: lock exclusivo
+  com lease (`O_CREAT|O_EXCL` local / `PutMode::Create` em object store)
+  coordenando tentativas concorrentes, manifesto `.pending.json` gravado
+  antes da publicação e limpeza automática de arquivos órfãos na recuperação
+  após queda entre publicação e gravação do marcador `<commit_id>.json`.
+  Consultas que já devolviam linhas falham e o cliente repete. Um
   master parado com SIGTERM antes termina as consultas em execução.
 - Código com `SparkContext`/RDD não tem forma Spark Connect; veja
   [código JVM legado](jvm-legado.md).

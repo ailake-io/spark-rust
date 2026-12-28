@@ -24,19 +24,20 @@ spark = SparkSession.builder.remote("sc://localhost:15002").getOrCreate()
 
 ## Highlights in `v1.0.0`
 
-- **Spark SQL & DataFrames (Spark 4.3.0 parity)** on Apache DataFusion and
+- **Spark SQL & DataFrames (Spark 4.3.0 compatibility)** on Apache DataFusion and
   Apache Arrow: ANSI arithmetic & overflow semantics, decimals, dates/timestamps
-  and time zones, windows, generators & `LATERAL`, JSON/XML, arrays/maps/structs,
-  Unicode collations (ICU4X), Avro (all 6 codecs, `avroSchema`/`avroSchemaUrl`),
-  Protobuf (including `Any` and Google Well-Known Types), sketches (HLL, Theta,
-  Tuple, KLL), and Spark-exact output column names and error classes.
-- **Full Spark Connect 4.3.0 server**: 100% of `CommandType` and `RelType`
-  variants—including ZSTD-compressed plans, reattachable execution
-  (`ReattachExecute`/`ReleaseExecute`), `sameSemantics`/`semanticHash`,
+  and time zones, windows, generators & `LATERAL` (decorrelated + bounded
+  fallback cache), JSON/XML, arrays/maps/structs, Unicode collations (ICU4X),
+  Avro (all 6 codecs, `avroSchema`/`avroSchemaUrl` over HTTP/HTTPS/`file:`,
+  partitioned `s3://` reads, Spark-exact `to_avro` bytes), Protobuf (including
+  `Any` and Google Well-Known Types), sketches (HLL, Theta, Tuple, KLL), and
+  Spark-exact output column names and error classes.
+- **Spark Connect 4.3.0 server** with support for ZSTD-compressed plans, reattachable execution
+  (`ReattachExecute`/`ReleaseExecute`), canonical `sameSemantics` and
+  cross-process deterministic `semanticHash`,
   `addArtifacts`, schema analysis, catalog commands, Python Data Source API
   (read & write), and Spark Declarative Pipelines (all 9 subcommands, including
-  AUTO CDC SCD1/SCD2). PySpark, Scala/Java and other Connect clients work
-  unchanged.
+  AUTO CDC SCD1/SCD2). [Compatibility and remaining gaps](docs/en/compatibility.md#known-differences).
 - **Files, lakehouse formats & object storage**: Parquet, CSV, JSON, ORC, Avro,
   XML, text, Arrow, **Delta Lake**, **Apache Iceberg** and JDBC on local disk,
   `s3://`, `gs://`, `abfss://` and `oci://`—with zero Hadoop dependencies.
@@ -47,20 +48,25 @@ spark = SparkSession.builder.remote("sc://localhost:15002").getOrCreate()
   disk and object storage (`s3://`, `gs://`, `abfss://`).
 - **MLlib, GraphX & Python workers**:
   - **MLlib**: streaming partition-parallel training (`LinearRegression` via
-    TSQR, `KMeans`, `NaiveBayes`) plus full estimator parity (`LinearSVC`,
-    `LogisticRegression`, `RandomForest`, `GBT`, `MLP`, `GLR`, `OneVsRest`,
-    feature transformers) and bidirectional Spark 4.3.0 Parquet model
-    persistence.
-  - **GraphX**: distributed BSP/Pregel execution over in-process and TCP
-    transports with sender-side combiners.
-  - **Python UDFs & RDD**: scalar, Arrow and pandas UDFs, `mapInPandas`,
-    `applyInPandas`, UDTFs and `python/spark_rust_rdd.py` running in parallel
-    Python workers, including distributed execution on Ballista executors via
-    HMAC-authenticated codecs.
+    weighted TSQR with `weightCol`, `KMeans`, `NaiveBayes`), support for
+    estimators (`LinearSVC`, `LogisticRegression`, `RandomForest`, `GBT`,
+    `MLP`, `GLR`, `OneVsRest`, feature transformers) and bidirectional Spark
+    4.3.0 Parquet model persistence verified live across **13 models**.
+  - **GraphX**: distributed BSP/Pregel execution over in-process and
+    multi-host TCP transports (`TcpBspCluster::bind_hosts` / scheduler worker
+    placement) with sender-side combiners and superstep checkpointing for
+    fault-tolerant worker recovery.
+  - **Python UDFs & RDD**: scalar, Arrow and pandas UDFs, `mapInPandas`
+    planned through `PythonMapPartitionsNode` → `PythonMapPartitionsPlanner` →
+    `PythonMapPartitionsExec` (with HMAC-SHA256 Ballista logical/physical
+    codecs), `applyInPandas`, UDTFs and `python/spark_rust_rdd.py` (with
+    Spark-exact `cartesian` and `saveAsTextFile` partition layouts and
+    configurable `SPARK_RUST_PYSPARK_HASH_PROFILE`).
 - **Cluster & high availability**: master + workers (Apache Ballista), Arrow
-  Flight shuffle, active leader failover cache with idempotent `WriteCommitLedger`
-  recovery, and ready-to-use Docker Compose and Kubernetes manifests—no YARN,
-  Hadoop or ZooKeeper.
+  Flight shuffle, active leader failover, staged write retries with a
+  two-phase `WriteCommitLedger` (exclusive leases, crash-window orphan
+  recovery and concurrent retry coordination), and ready-to-use Docker Compose
+  and Kubernetes manifests—no YARN, Hadoop or ZooKeeper.
 - **Lakehouse platform**: Unity Catalog (grants, groups, owners, row filters,
   column masks, lineage, personal access tokens and `admin`/`writer`/`reader`
   RBAC), Lakeflow-style declarative pipelines with expectations and CDC, DAG
@@ -83,23 +89,24 @@ median of 5 runs after 1 warm-up. All **14 queries produced identical results**
 across all three engines. `spark-rust` times include the full **Spark Connect
 gRPC + Arrow** client-server round trip, while Spark and DuckDB ran in-process:
 
-| Query | Spark 4.3.0 | spark-rust `v1.0.0` | DuckDB 1.5.3 | vs. Spark | vs. DuckDB |
+| Query | Spark 4.3.0 | spark-rust `v1.0.0` | DuckDB 2.0.1 | vs. Spark | vs. DuckDB |
 |---|---:|---:|---:|---:|---:|
-| aggregate, 10M rows | 222 ms | **36 ms** | 73 ms | **6.3×** | **2.0×** |
-| `GROUP BY` 1,000 keys, 10M rows | 267 ms | **52 ms** | 248 ms | **5.1×** | **4.7×** |
-| `GROUP BY` 1M keys, 10M rows | 1,646 ms | **355 ms** | 1,049 ms | **4.6×** | **3.0×** |
-| join 5M × 1.7M | 1,205 ms | **86 ms** | 252 ms | **14.0×** | **2.9×** |
-| sort 10M, `LIMIT 5` | 364 ms | **49 ms** | 232 ms | **7.4×** | **4.7×** |
-| string `concat` + `LIKE`, 5M rows | 366 ms | **100 ms** | 363 ms | **3.6×** | **3.6×** |
-| Parquet join 5M × 100k + aggregate | 375 ms | **62 ms** | 115 ms | **6.0×** | **1.8×** |
-| Parquet sort 5M, `LIMIT 10` | 331 ms | **14 ms** | 53 ms | **23.3×** | **3.7×** |
-| Parquet write 5M rows (Snappy) | 766 ms | **474 ms** | 706 ms | **1.6×** | **1.5×** |
-| **Peak RSS (`VmHWM`, full suite)** | 2,490 MB | **282 MB** | 798 MB | **8.8× less** | **2.8× less** |
+| aggregate, 10M rows | 216 ms | 49 ms | **39 ms** | **4.4×** | 0.8× |
+| `GROUP BY` 1,000 keys, 10M rows | 484 ms | **61 ms** | 147 ms | **8.0×** | **2.4×** |
+| `GROUP BY` 1M keys, 10M rows | 1,576 ms | **441 ms** | 845 ms | **3.6×** | **1.9×** |
+| join 5M × 1.7M | 1,242 ms | **109 ms** | 297 ms | **11.4×** | **2.7×** |
+| sort 10M, `LIMIT 5` | 366 ms | **53 ms** | 149 ms | **6.9×** | **2.8×** |
+| string `concat` + `LIKE`, 5M rows | 355 ms | **107 ms** | 363 ms | **3.3×** | **3.4×** |
+| Parquet join 5M × 100k + aggregate | 385 ms | **74 ms** | 118 ms | **5.2×** | **1.6×** |
+| Parquet sort 5M, `LIMIT 10` | 358 ms | **17 ms** | 53 ms | **21.7×** | **3.2×** |
+| Parquet write 5M rows (Snappy) | 661 ms | **585 ms** | 723 ms | **1.1×** | **1.2×** |
+| **Peak RSS (`VmHWM`, full suite)** | 2,608 MB | **270 MB** | 590 MB | **9.7× less** | **2.2× less** |
 
-- Fastest on **13 of 14 queries** overall (**10 of 10** over `range()` and
-  **3 of 4** over Parquet).
-- Faster than Apache Spark 4.3.0 on **14 of 14 queries** (1.2× to 23.3×), with
-  **8.8× lower peak memory**.
+- Fastest on **12 of 14 queries** overall against DuckDB 2.0.1 (**9 of 10**
+  over `range()` and **3 of 4** over Parquet; **13 of 14** against DuckDB
+  1.5.3).
+- Faster than Apache Spark 4.3.0 on **14 of 14 queries** (1.1× to 21.7×), with
+  **9.7× lower peak memory** (and **2.2× lower** than DuckDB 2.0.1).
 - Full 14-query tables, methodology and caveats:
   [compatibility and benchmarks](docs/en/compatibility.md).
 
@@ -154,6 +161,8 @@ Per-function audit logs and inventories live in
   logical plans rather than Catalyst/JVM codegen, and queries without
   `ORDER BY` use spark-rust's own deterministic row ordering.
 - **Unicode collations**: backed by ICU4X (Spark uses ICU4J); all 20 audited
-  locales/collations and 14 expressions match Spark 4.3.0, though minor ICU
-  version table differences may exist outside the audited matrix
+  locales/collations and 14 expressions match Spark 4.3.0, with one known
+  ICU4J vs. ICU4X edge case (`UNICODE_AI COUNT(DISTINCT)` 28 in Spark vs. 27
+  in ICU4X due to ICU4J's internal key/compare mismatch on `"ss"` vs. `"ß"`)
+  and possible minor ICU table differences outside the audited matrix
   ([details](docs/en/compatibility.md)).
