@@ -10669,9 +10669,12 @@ impl ConnectSession {
             None
         };
 
-        let (text_line_sep, text_compression) = if format == "text" {
+        let (text_line_sep, text_compression, text_rdd_layout, text_expected_partitions) = if format == "text" {
             for key in write_options.keys() {
-                if !key.eq_ignore_ascii_case("lineSep") && !key.eq_ignore_ascii_case("compression")
+                if !key.eq_ignore_ascii_case("lineSep")
+                    && !key.eq_ignore_ascii_case("compression")
+                    && !key.eq_ignore_ascii_case("spark.rust.text.rddLayout")
+                    && !key.eq_ignore_ascii_case("spark.rust.text.expectedPartitions")
                 {
                     return Err(ConnectError::UnsupportedPlan(format!(
                         "native text writer does not support option {key:?}"
@@ -10687,9 +10690,17 @@ impl ConnectSession {
                 .iter()
                 .find(|(key, _)| key.eq_ignore_ascii_case("compression"))
                 .map(|(_, value)| value.as_str());
-            (line_sep, compression)
+            let rdd_layout = write_options.iter().any(|(key, value)| {
+                key.eq_ignore_ascii_case("spark.rust.text.rddLayout")
+                    && value.eq_ignore_ascii_case("true")
+            });
+            let expected_partitions = write_options
+                .iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case("spark.rust.text.expectedPartitions"))
+                .and_then(|(_, value)| value.trim().parse::<usize>().ok());
+            (line_sep, compression, rdd_layout, expected_partitions)
         } else if format == "csv" {
-            ("\n", None)
+            ("\n", None, false, None)
         } else {
             // Spark ignores options a format does not use (`header` on a
             // Parquet write). Parquet/ORC options only pick codecs and
@@ -10718,7 +10729,7 @@ impl ConnectSession {
                     names.join(", ")
                 )));
             }
-            ("\n", None)
+            ("\n", None, false, None)
         };
         if format == "text"
             && (!write.partitioning_columns.is_empty() || !write.sort_column_names.is_empty())
@@ -11109,7 +11120,16 @@ impl ConnectSession {
                 return Ok(());
             }
             if format == "text" {
-                if mode == SaveMode::Append && exists && !remote && active_commit.is_none() {
+                if text_rdd_layout {
+                    query
+                        .write_text_rdd_with_options(
+                            write_target,
+                            text_line_sep,
+                            text_compression,
+                            text_expected_partitions,
+                        )
+                        .await?;
+                } else if mode == SaveMode::Append && exists && !remote && active_commit.is_none() {
                     let output_name = target_path_obj
                         .file_name()
                         .and_then(|name| name.to_str())

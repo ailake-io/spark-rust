@@ -146,6 +146,27 @@ pub struct Node {
     split: bool,
 }
 
+/// If `extension` is a `SparkLocalScan` logical node, return its `split` flag.
+pub fn local_scan_split(extension: &Extension) -> Option<bool> {
+    extension
+        .node
+        .as_any()
+        .downcast_ref::<Node>()
+        .map(|n| n.split)
+}
+
+/// Construct a `SparkLocalScan` logical extension node (for cluster codecs).
+pub fn make_local_scan_extension(input: LogicalPlan, split: bool) -> Extension {
+    let schema = Arc::clone(input.schema());
+    Extension {
+        node: Arc::new(Node {
+            input,
+            schema,
+            split,
+        }),
+    }
+}
+
 impl PartialOrd for Node {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
         self.input.partial_cmp(&other.input)

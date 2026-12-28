@@ -179,7 +179,6 @@ _EAGER_PYTHON_RELATIONS = {
     "common_inline_user_defined_data_source",
     "common_inline_user_defined_table_function",
     "group_map",
-    "map_partitions",
 }
 
 
@@ -1267,92 +1266,152 @@ class RDD:
             else None
         )
 
+        def _resolve_parts(src, known):
+            if known is not None:
+                return known
+            inferred = _known_dataframe_partition_count(src._df)
+            if inferred is not None:
+                return inferred
+
+            def _part_id(batches):
+                import os
+                import pandas as pd
+
+                for _ in batches:
+                    pass
+                yield pd.DataFrame({"pid": [int(os.environ.get("SPARK_RUST_PARTITION_ID", "0"))]})
+
+            ids = [
+                int(r["pid"])
+                for r in src._df.mapInPandas(_part_id, "pid int").collect()
+            ]
+            return (max(ids) + 1) if ids else 0
+
         def build():
             left_src, left_funcs = self._take_partition_source()
             right_src, right_funcs = other._take_partition_source()
-            # When both partition counts are known, emulate Spark's CartesianRDD:
-            # P_left * P_right partitions in (p_l, p_r) order, evaluating left's
-            # partition once per pair and re-evaluating right's partition once per
-            # left item (never evaluating right when left's partition is empty).
-            if (
-                p_left is not None
-                and p_right is not None
-                and p_left > 0
-                and p_right > 0
-            ):
-                # Materialize raw source items per partition (without running the
-                # fused map/mapPartitionsWithIndex lineage functions yet).
-                left_tagged = (
-                    left_src._df.select(
-                        F.spark_partition_id().alias("lp"), F.col("v").alias("lv")
-                    )
+            nl = _resolve_parts(left_src, p_left)
+            nr = _resolve_parts(right_src, p_right)
+            if nl == 0 or nr == 0:
+                return self.context._spark.range(0, 0, 1, 1).selectExpr(
+                    "CAST(NULL AS BINARY) AS v"
                 )
-                right_tagged = (
-                    right_src._df.select(
-                        F.spark_partition_id().alias("rp"), F.col("v").alias("rv")
-                    )
-                )
-                left_rows = {}
-                for row in left_tagged.collect():
-                    val = row["lv"]
-                    if isinstance(val, (bytes, bytearray)) and bytes(val)[:4] == _ACC:
-                        continue
-                    left_rows.setdefault(int(row["lp"]), []).append(bytes(val))
-                right_rows = {}
-                for row in right_tagged.collect():
-                    val = row["rv"]
-                    if isinstance(val, (bytes, bytearray)) and bytes(val)[:4] == _ACC:
-                        continue
-                    right_rows.setdefault(int(row["rp"]), []).append(bytes(val))
 
-                num_right = p_right
-                l_funcs = left_funcs
-                r_funcs = right_funcs
+            n_out = nl * nr
+            keys = _placement_keys(n_out)
+            num_left = nl
+            num_right = nr
+            l_funcs = left_funcs
+            r_funcs = right_funcs
 
-                def run_cartesian_partition(batches):
-                    import os
-                    import pandas as pd
+            # Distributed CartesianRDD without driver data collection:
+            # replicate each left partition lp -> (lp * nr + rp) and each right
+            # partition rp -> (lp * nr + rp), then evaluate left's lineage once
+            # per (lp, rp) pair and re-evaluate right's lineage once per left item
+            # (never evaluating right when left's partition yields zero items).
+            def tag_left(batches):
+                import os
 
-                    # Consume input range batch cleanly
-                    for _ in batches:
-                        pass
-                    pid = int(os.environ.get("SPARK_RUST_PARTITION_ID", "0"))
-                    lp = pid // num_right
-                    rp = pid % num_right
-                    l_raw = [_loads(b) for b in left_rows.get(lp, ())]
-                    r_raw = [_loads(b) for b in right_rows.get(rp, ())]
+                lp = int(os.environ.get("SPARK_RUST_PARTITION_ID", "0"))
+                upstream = []
+                raw_items = []
+                for batch in batches:
+                    for b in batch["v"]:
+                        raw = bytes(b)
+                        if raw[:4] == _ACC:
+                            upstream.append(raw)
+                        else:
+                            raw_items.append(raw)
+                rows = []
+                for rp in range(num_right):
+                    target = keys[lp * num_right + rp]
+                    # Sentinel ensures every (lp, rp) output partition runs even when empty
+                    rows.append((target, -1, -1, b""))
+                    for seq, raw in enumerate(raw_items):
+                        rows.append((target, 0, seq, raw))
+                if upstream:
+                    target = keys[lp * num_right]
+                    for seq, ctrl in enumerate(upstream):
+                        rows.append((target, 2, seq, ctrl))
+                yield from _chunks(rows, ["p", "side", "seq", "v"])
 
-                    # Evaluate left lineage with left partition index
-                    os.environ["SPARK_RUST_PARTITION_ID"] = str(lp)
-                    l_iter = iter(l_raw)
-                    for fn in l_funcs:
-                        l_iter = iter(fn(l_iter))
+            def tag_right(batches):
+                import os
 
-                    pairs = []
-                    for l_item in l_iter:
-                        os.environ["SPARK_RUST_PARTITION_ID"] = str(rp)
-                        r_iter = iter(r_raw)
-                        for fn in r_funcs:
-                            r_iter = iter(fn(r_iter))
-                        for r_item in r_iter:
-                            pairs.append((_dumps((l_item, r_item)),))
+                rp = int(os.environ.get("SPARK_RUST_PARTITION_ID", "0"))
+                upstream = []
+                raw_items = []
+                for batch in batches:
+                    for b in batch["v"]:
+                        raw = bytes(b)
+                        if raw[:4] == _ACC:
+                            upstream.append(raw)
+                        else:
+                            raw_items.append(raw)
+                rows = []
+                for lp in range(num_left):
+                    target = keys[lp * num_right + rp]
+                    for seq, raw in enumerate(raw_items):
+                        rows.append((target, 1, seq, raw))
+                if upstream:
+                    target = keys[rp]
+                    for seq, ctrl in enumerate(upstream):
+                        rows.append((target, 2, seq, ctrl))
+                if rows:
+                    yield from _chunks(rows, ["p", "side", "seq", "v"])
 
-                    os.environ["SPARK_RUST_PARTITION_ID"] = str(pid)
-                    if pairs:
-                        yield from _chunks(pairs, ["v"])
-                    terminal = []
-                    _drain(terminal)
-                    if terminal:
-                        yield _control_frame(terminal, ["v"])
+            def run_cartesian_partition(batches):
+                import os
 
-                grid = self.context._spark.range(0, out_parts, 1, out_parts)
-                return grid.mapInPandas(run_cartesian_partition, _SCHEMA)
+                pid = int(os.environ.get("SPARK_RUST_PARTITION_ID", "0"))
+                lp = pid // num_right
+                rp = pid % num_right
+                l_raw = []
+                r_raw = []
+                upstream_ctrl = []
+                for batch in batches:
+                    for side, raw in zip(batch["side"], batch["v"]):
+                        s = int(side)
+                        if s == 0:
+                            l_raw.append(_loads(bytes(raw)))
+                        elif s == 1:
+                            r_raw.append(_loads(bytes(raw)))
+                        elif s == 2:
+                            upstream_ctrl.append(bytes(raw))
 
-            return (
-                self._df.withColumnRenamed("v", "a")
-                .crossJoin(other._df.withColumnRenamed("v", "b"))
-                .mapInPandas(_cartesian_pairs, _SCHEMA)
+                os.environ["SPARK_RUST_PARTITION_ID"] = str(lp)
+                l_iter = iter(l_raw)
+                for fn in l_funcs:
+                    l_iter = iter(fn(l_iter))
+
+                pairs = []
+                for l_item in l_iter:
+                    os.environ["SPARK_RUST_PARTITION_ID"] = str(rp)
+                    r_iter = iter(r_raw)
+                    for fn in r_funcs:
+                        r_iter = iter(fn(r_iter))
+                    for r_item in r_iter:
+                        pairs.append((_dumps((l_item, r_item)),))
+
+                os.environ["SPARK_RUST_PARTITION_ID"] = str(pid)
+                terminal = []
+                _drain(terminal)
+                for ctrl in upstream_ctrl:
+                    pairs.append((ctrl,))
+                for ctrl in terminal:
+                    pairs.append((ctrl,))
+                if pairs:
+                    yield from _chunks(pairs, ["v"])
+
+            part_schema = "p long, side int, seq long, v binary"
+            left_expanded = left_src._df.mapInPandas(tag_left, part_schema)
+            right_expanded = right_src._df.mapInPandas(tag_right, part_schema)
+            combined = (
+                left_expanded.unionAll(right_expanded)
+                .repartition(n_out, "p")
+                .sortWithinPartitions("side", "seq")
             )
+            return combined.mapInPandas(run_cartesian_partition, _SCHEMA)
 
         return self._derived(build, partition_count=out_parts, other=other)
 
@@ -2062,104 +2121,33 @@ class RDD:
         return self._partition_count
 
     def saveAsTextFile(self, path, compressionCodecClass=None):
-        import bz2
-        import gzip
-        import os
-        import shutil
-        import uuid
-        import zlib
-
-        def _codec_info(codec_class):
+        def _codec_name(codec_class):
             if not codec_class:
-                return None, ""
+                return None
             low = str(codec_class).lower()
             if "gzip" in low or low == "gz":
-                return "gzip", ".gz"
+                return "gzip"
             if "bzip2" in low or low == "bz2":
-                return "bzip2", ".bz2"
+                return "bzip2"
             if "deflate" in low or "defaultcodec" in low:
-                return "deflate", ".deflate"
+                return "deflate"
             if "snappy" in low:
-                return "snappy", ".snappy"
+                return "snappy"
             if "lz4" in low:
-                return "lz4", ".lz4"
+                return "lz4"
             if "zstd" in low or "zstandard" in low:
-                return "zstd", ".zst"
-            return str(codec_class), ""
+                return "zstd"
+            return str(codec_class)
 
-        codec_name, ext = _codec_info(compressionCodecClass)
-        is_remote = any(
-            str(path).startswith(prefix)
-            for prefix in ("s3://", "s3a://", "gs://", "abfss://", "oci://")
-        )
-        if is_remote or codec_name in ("snappy", "lz4", "zstd"):
-            writer = self.toTextDF().write
-            if codec_name:
-                writer = writer.option("compression", codec_name)
-            writer.text(path)
-            return
-
-        dest = str(path)
-        if dest.startswith("file://"):
-            dest = dest[7:]
-        elif dest.startswith("file:"):
-            dest = dest[5:]
-        if os.path.exists(dest):
-            raise FileExistsError(
-                f"[PATH_ALREADY_EXISTS] Path {path} already exists. "
-                "Set mode as \"overwrite\" to overwrite the existing path."
+        codec = _codec_name(compressionCodecClass)
+        writer = self.toTextDF().write.option("spark.rust.text.rddLayout", "true")
+        if self._partition_count is not None:
+            writer = writer.option(
+                "spark.rust.text.expectedPartitions", str(self._partition_count)
             )
-
-        parent = os.path.dirname(os.path.abspath(dest))
-        os.makedirs(parent, exist_ok=True)
-        staging = os.path.join(
-            parent, f".{os.path.basename(dest)}.spark-rust-text-{uuid.uuid4().hex}"
-        )
-        os.makedirs(staging, exist_ok=True)
-        try:
-            def _write_partition(pid, iterator):
-                part_path = os.path.join(staging, f"part-{pid:05d}{ext}")
-                lines = [f"{item}\n".encode("utf-8") for item in iterator]
-                payload = b"".join(lines)
-                if codec_name == "gzip":
-                    with gzip.open(part_path, "wb") as handle:
-                        handle.write(payload)
-                elif codec_name == "bzip2":
-                    with bz2.open(part_path, "wb") as handle:
-                        handle.write(payload)
-                elif codec_name == "deflate":
-                    with open(part_path, "wb") as handle:
-                        handle.write(zlib.compress(payload))
-                else:
-                    with open(part_path, "wb") as handle:
-                        handle.write(payload)
-                return [pid]
-
-            written_pids = set(self.mapPartitionsWithIndex(_write_partition).collect())
-            # Ensure every expected partition 0..N-1 has a part file (even if empty)
-            expected = self._partition_count
-            if expected is not None:
-                for pid in range(expected):
-                    if pid not in written_pids:
-                        part_path = os.path.join(staging, f"part-{pid:05d}{ext}")
-                        if codec_name == "gzip":
-                            with gzip.open(part_path, "wb") as handle:
-                                handle.write(b"")
-                        elif codec_name == "bzip2":
-                            with bz2.open(part_path, "wb") as handle:
-                                handle.write(b"")
-                        elif codec_name == "deflate":
-                            with open(part_path, "wb") as handle:
-                                handle.write(zlib.compress(b""))
-                        else:
-                            with open(part_path, "wb") as handle:
-                                handle.write(b"")
-            with open(os.path.join(staging, "_SUCCESS"), "wb"):
-                pass
-            os.rename(staging, dest)
-        except Exception:
-            shutil.rmtree(staging, ignore_errors=True)
-            raise
+        if codec:
+            writer = writer.option("compression", codec)
+        writer.text(str(path))
 
     def _hadoop_df(self):
         """The pairs as `part, key, value` rows (tagged JSON) for the bridge."""
@@ -2319,8 +2307,11 @@ class SparkContext:
     _system_properties = {}
 
     def __init__(self, spark):
+        import sys
         import time
 
+        cloudpickle.register_pickle_by_value(sys.modules[__name__])
+        _install_accumulator_metrics()
         self._spark = spark
         self.appName = "spark-rust"
         self.master = "spark-rust"

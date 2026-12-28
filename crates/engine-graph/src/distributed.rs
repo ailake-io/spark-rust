@@ -278,6 +278,7 @@ pub struct TcpBspTransport {
     partition_id: usize,
     listener: TcpListener,
     peers: Vec<SocketAddr>,
+    timeout: Duration,
     frames_sent: AtomicU64,
     bytes_sent: AtomicU64,
     supersteps: AtomicU64,
@@ -298,10 +299,16 @@ impl TcpBspTransport {
             partition_id,
             listener,
             peers,
+            timeout: Duration::from_secs(10),
             frames_sent: AtomicU64::new(0),
             bytes_sent: AtomicU64::new(0),
             supersteps: AtomicU64::new(0),
         })
+    }
+
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout.max(Duration::from_millis(50));
+        self
     }
 
     pub fn local_addr(&self) -> Result<SocketAddr, GraphError> {
@@ -362,9 +369,10 @@ impl TcpBspTransport {
         Ok((round, src, flag, entries))
     }
 
-    fn send_to_peer(addr: SocketAddr, frame: &[u8]) -> Result<(), GraphError> {
-        let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(10))
+    fn send_to_peer(addr: SocketAddr, frame: &[u8], timeout: Duration) -> Result<(), GraphError> {
+        let mut stream = TcpStream::connect_timeout(&addr, timeout)
             .map_err(|e| GraphError::DistributedTransport(format!("tcp connect {addr}: {e}")))?;
+        let _ = stream.set_write_timeout(Some(timeout));
         stream
             .write_all(frame)
             .map_err(|e| GraphError::DistributedTransport(format!("tcp write {addr}: {e}")))?;
@@ -372,6 +380,39 @@ impl TcpBspTransport {
             .flush()
             .map_err(|e| GraphError::DistributedTransport(format!("tcp flush {addr}: {e}")))?;
         Ok(())
+    }
+
+    fn accept_with_timeout(
+        listener: &TcpListener,
+        timeout: Duration,
+    ) -> Result<TcpStream, GraphError> {
+        let deadline = std::time::Instant::now() + timeout;
+        listener
+            .set_nonblocking(true)
+            .map_err(|e| GraphError::DistributedTransport(format!("tcp nonblocking: {e}")))?;
+        loop {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(timeout));
+                    return Ok(stream);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if std::time::Instant::now() >= deadline {
+                        return Err(GraphError::DistributedTransport(format!(
+                            "tcp accept timed out after {}ms waiting for peer",
+                            timeout.as_millis()
+                        )));
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => {
+                    return Err(GraphError::DistributedTransport(format!(
+                        "tcp accept: {e}"
+                    )));
+                }
+            }
+        }
     }
 
     /// Execute one real TCP all-to-all round between this worker and all `peers`.
@@ -398,13 +439,14 @@ impl TcpBspTransport {
         let frames_sent = &self.frames_sent;
         let bytes_sent = &self.bytes_sent;
         let listener = &self.listener;
+        let timeout = self.timeout;
 
         let (send_res, recv_res) = std::thread::scope(|scope| {
             let sender = scope.spawn(move || -> Result<(), GraphError> {
                 for (addr, frame) in peers_to_send {
                     frames_sent.fetch_add(1, Ordering::Relaxed);
                     bytes_sent.fetch_add(frame.len() as u64, Ordering::Relaxed);
-                    Self::send_to_peer(addr, &frame)?;
+                    Self::send_to_peer(addr, &frame, timeout)?;
                 }
                 Ok(())
             });
@@ -412,9 +454,7 @@ impl TcpBspTransport {
                 let mut inbox = Vec::new();
                 let mut remote_flag = false;
                 for _ in 0..expected_incoming {
-                    let (mut stream, _) = listener.accept().map_err(|e| {
-                        GraphError::DistributedTransport(format!("tcp accept: {e}"))
-                    })?;
+                    let mut stream = Self::accept_with_timeout(listener, timeout)?;
                     let (_r, _src, f, entries) = Self::read_frame(&mut stream)?;
                     if f != 0 {
                         remote_flag = true;

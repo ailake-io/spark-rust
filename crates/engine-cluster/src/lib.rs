@@ -22,6 +22,27 @@ use datafusion::prelude::SessionConfig;
 use datafusion_proto::protobuf::{LogicalPlanNode, PhysicalPlanNode};
 use engine_sql::NativeSession;
 
+/// Hook for downstream crates to slice custom `ExecutionPlan` nodes across
+/// Ballista tasks while preserving global partition IDs.
+pub trait PartitionSlicer: Send + Sync {
+    fn restrict_to_partitions(
+        &self,
+        plan: &Arc<dyn datafusion::physical_plan::ExecutionPlan>,
+        children: &[Arc<dyn datafusion::physical_plan::ExecutionPlan>],
+        partitions: &[usize],
+    ) -> Option<Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>>>;
+}
+
+static PARTITION_SLICERS: std::sync::RwLock<Vec<Arc<dyn PartitionSlicer>>> =
+    std::sync::RwLock::new(Vec::new());
+
+pub fn register_partition_slicer(slicer: Arc<dyn PartitionSlicer>) {
+    PARTITION_SLICERS
+        .write()
+        .expect("partition slicers lock")
+        .push(slicer);
+}
+
 /// Lets the scheduler give a task only some partitions of Spark's own leaf
 /// and partition-id nodes, keeping their global partition numbers.
 #[derive(Debug)]
@@ -38,6 +59,15 @@ impl ballista_core::execution_plans::plan_algebra::PartitionSliceableResolver
     ) -> Option<Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>>> {
         use engine_sql::spark_partition_id::PartitionIdExec;
         use engine_sql::spark_range::SparkRangeExec;
+        for slicer in PARTITION_SLICERS
+            .read()
+            .expect("partition slicers lock")
+            .iter()
+        {
+            if let Some(res) = slicer.restrict_to_partitions(plan, &children, partitions) {
+                return Some(res);
+            }
+        }
         if let Some(range) = plan.downcast_ref::<SparkRangeExec>() {
             return Some(Ok(Arc::new(SparkRangeExec::with_partition_ids(
                 range.range,
@@ -297,6 +327,24 @@ pub async fn run_master_until<F: std::future::Future>(
     config.override_logical_codec = Some(Arc::new(codec::SparkLogicalCodec::default()));
     config.override_physical_codec = Some(Arc::new(codec::SparkPhysicalCodec::default()));
     config = config.with_partition_sliceable_resolver(Arc::new(SparkPartitionSlicer));
+    if let Some(timeout) = std::env::var("SPARK_RUST_EXECUTOR_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&v| v > 0)
+    {
+        config.executor_timeout_seconds = timeout;
+        config.no_executors_grace_period_seconds = timeout;
+        if config.expire_dead_executor_interval_seconds >= timeout {
+            config.expire_dead_executor_interval_seconds = (timeout / 3).max(1);
+        }
+    }
+    if let Some(interval) = std::env::var("SPARK_RUST_EXPIRE_DEAD_EXECUTOR_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&v| v > 0 && v < config.executor_timeout_seconds)
+    {
+        config.expire_dead_executor_interval_seconds = interval;
+    }
     config.validate().map_err(external)?;
     let grace = std::time::Duration::from_secs(config.graceful_shutdown_timeout_seconds);
     let cluster = BallistaCluster::new_from_config(&config)
@@ -599,7 +647,7 @@ pub async fn run_worker(options: WorkerOptions) -> Result<()> {
         .rsplit_once(':')
         .expect("scheduler_url always has a port");
     let state = spark_state(None);
-    let config = ExecutorProcessConfig {
+    let mut config = ExecutorProcessConfig {
         bind_host: options.bind_host,
         external_host: options.external_host,
         port: options.port,
@@ -621,6 +669,13 @@ pub async fn run_worker(options: WorkerOptions) -> Result<()> {
         override_physical_codec: Some(Arc::new(codec::SparkPhysicalCodec::default())),
         ..Default::default()
     };
+    if let Some(hb) = std::env::var("SPARK_RUST_EXECUTOR_HEARTBEAT_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&v| v > 0)
+    {
+        config.executor_heartbeat_interval_seconds = hb;
+    }
     start_executor_process(Arc::new(config))
         .await
         .map_err(external)

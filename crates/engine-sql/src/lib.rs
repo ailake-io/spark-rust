@@ -70,7 +70,10 @@ mod replace;
 mod reverse;
 mod schema_of_json;
 mod sort_within_partitions;
-pub use sort_within_partitions::register_extension_planner;
+pub use sort_within_partitions::{
+    make_sort_within_partitions_extension, register_extension_planner,
+    sort_within_partitions_order,
+};
 mod soundex;
 mod space;
 mod spark_aes;
@@ -263,6 +266,7 @@ mod spark_sentences;
 mod spark_string_datetime_cast;
 mod spark_sketch_hll;
 mod spark_stable_sort;
+pub use spark_stable_sort::{kept_sort_order, make_kept_sort_extension};
 mod spark_variance;
 mod spark_sketch_kll;
 mod spark_sketch_kmv;
@@ -23868,9 +23872,12 @@ impl NativeQuery {
             .map(str::to_ascii_lowercase)
             .filter(|codec| !matches!(codec.as_str(), "none" | "uncompressed"));
         if let Some(codec) = compression.as_deref() {
-            if !matches!(codec, "gzip" | "gzipcodec" | "bzip2" | "deflate" | "lz4" | "snappy") {
+            if !matches!(
+                codec,
+                "gzip" | "gzipcodec" | "bzip2" | "deflate" | "defaultcodec" | "lz4" | "snappy" | "zstd" | "zstandard"
+            ) {
                 return Err(DataFusionError::Plan(format!(
-                    "[CODEC_NOT_AVAILABLE.WITH_AVAILABLE_CODECS_SUGGESTION] The codec {codec} is not available. Available codecs are bzip2, deflate, uncompressed, snappy, none, lz4, gzip. SQLSTATE: 56038"
+                    "[CODEC_NOT_AVAILABLE.WITH_AVAILABLE_CODECS_SUGGESTION] The codec {codec} is not available. Available codecs are bzip2, deflate, uncompressed, snappy, none, lz4, gzip, zstd. SQLSTATE: 56038"
                 )));
             }
         }
@@ -23927,6 +23934,131 @@ impl NativeQuery {
             )));
         }
         Ok(batches)
+    }
+
+    /// Write one text file per physical partition (`part-00000[ext]` .. `part-(N-1)[ext]`),
+    /// including empty partitions, plus `_SUCCESS`, on both local FS and remote object stores
+    /// (`s3://`, `gs://`, `abfss://`, `oci://`). Used by `RDD.saveAsTextFile`.
+    pub async fn write_text_rdd_with_options(
+        &self,
+        path: &str,
+        line_sep: &str,
+        compression: Option<&str>,
+        expected_partitions: Option<usize>,
+    ) -> Result<Vec<RecordBatch>> {
+        use futures::TryStreamExt;
+
+        if line_sep.is_empty() {
+            return Err(DataFusionError::Plan(
+                "text data source lineSep cannot be empty".into(),
+            ));
+        }
+        let compression = compression
+            .map(str::to_ascii_lowercase)
+            .filter(|codec| !matches!(codec.as_str(), "none" | "uncompressed"));
+        let rdd_ext = match compression.as_deref() {
+            None => "",
+            Some("gzip" | "gzipcodec") => ".gz",
+            Some("bzip2") => ".bz2",
+            Some("deflate" | "defaultcodec") => ".deflate",
+            Some("lz4") => ".lz4",
+            Some("snappy") => ".snappy",
+            Some("zstd" | "zstandard") => ".zst",
+            Some(codec) => {
+                return Err(DataFusionError::Plan(format!(
+                    "[CODEC_NOT_AVAILABLE.WITH_AVAILABLE_CODECS_SUGGESTION] The codec {codec} is not available. Available codecs are bzip2, deflate, uncompressed, snappy, none, lz4, gzip, zstd. SQLSTATE: 56038"
+                )));
+            }
+        };
+        let remote = spark_object_store::is_object_store_path(path);
+        let local_path = path.strip_prefix("file://").unwrap_or(path);
+        if local_path.is_empty() || (local_path.contains("://") && !remote) {
+            return Err(DataFusionError::Plan(format!(
+                "native text writer supports local and object storage paths, got {path:?}"
+            )));
+        }
+        let schema = self.arrow_schema();
+        if schema.fields().len() != 1
+            || !matches!(
+                schema.field(0).data_type(),
+                DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+            )
+        {
+            return Err(DataFusionError::Plan(
+                "text data source requires exactly one string column".into(),
+            ));
+        }
+
+        // Execute every physical partition independently so empty partitions
+        // still produce their own `part-NNNNN[ext]` file.
+        let streams = self.0.clone().execute_stream_partitioned().await?;
+        let mut all_batches = Vec::new();
+        let mut part_payloads: Vec<(usize, Vec<u8>)> = Vec::with_capacity(streams.len());
+        if expected_partitions == Some(0) {
+            // `emptyRDD().saveAsTextFile(path)` writes `_SUCCESS` with zero part files.
+            for stream in streams {
+                let _ = stream.try_collect::<Vec<RecordBatch>>().await?;
+            }
+        } else {
+            for (pid, stream) in streams.into_iter().enumerate() {
+                let part_batches: Vec<RecordBatch> = stream.try_collect().await?;
+                let (_, content) =
+                    text_file_content(&part_batches, line_sep, compression.as_deref())
+                        .map_err(|error| DataFusionError::Execution(error.to_string()))?;
+                part_payloads.push((pid, content));
+                all_batches.extend(part_batches);
+            }
+            if let Some(expected) = expected_partitions {
+                if part_payloads.len() < expected {
+                    let (_, empty_content) =
+                        text_file_content(&[], line_sep, compression.as_deref())
+                            .map_err(|error| DataFusionError::Execution(error.to_string()))?;
+                    for pid in part_payloads.len()..expected {
+                        part_payloads.push((pid, empty_content.clone()));
+                    }
+                }
+            }
+        }
+
+        if remote {
+            let base = path.trim_end_matches('/');
+            let runtime = self.0.task_ctx().runtime_env();
+            let mut written_keys: Vec<String> = Vec::with_capacity(part_payloads.len());
+            for (pid, content) in part_payloads {
+                let file = format!("{base}/part-{pid:05}{rdd_ext}");
+                if let Err(err) = spark_object_store::put(&runtime, &file, content).await {
+                    for key in written_keys {
+                        let _ = spark_object_store::delete_one(&runtime, &key).await;
+                    }
+                    return Err(err);
+                }
+                written_keys.push(file);
+            }
+            spark_object_store::put(&runtime, &format!("{base}/_SUCCESS"), Vec::new()).await?;
+            return Ok(all_batches);
+        }
+
+        let output_dir = std::path::Path::new(local_path);
+        std::fs::create_dir_all(output_dir).map_err(|error| {
+            DataFusionError::Execution(format!(
+                "could not create text output directory {local_path:?}: {error}"
+            ))
+        })?;
+        let result = (|| -> std::io::Result<()> {
+            for (pid, content) in part_payloads {
+                let name = format!("part-{pid:05}{rdd_ext}");
+                std::fs::write(output_dir.join(name), content)?;
+            }
+            std::fs::File::create(output_dir.join("_SUCCESS"))?;
+            Ok(())
+        })();
+        if let Err(error) = result {
+            let _ = std::fs::remove_dir_all(output_dir);
+            return Err(DataFusionError::Execution(format!(
+                "could not write text output at {local_path:?}: {error}"
+            )));
+        }
+        Ok(all_batches)
     }
 
     /// Grava em um formato de arquivo nativo do DataFusion, mantendo a execução
@@ -24544,6 +24676,14 @@ fn text_file_content(
                 bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::default());
             encoder.write_all(&content)?;
             Ok(("txt.bz2", encoder.finish()?))
+        }
+        Some("zstd" | "zstandard") => {
+            let packed = zstd::stream::encode_all(content.as_slice(), 0)?;
+            Ok(("txt.zst", packed))
+        }
+        Some("defaultcodec") => {
+            let packed = hadoop_codec::Codec::Deflate.compress(&content)?;
+            Ok(("txt.deflate", packed))
         }
         Some(name) => match hadoop_codec::Codec::from_name(name) {
             Some(codec) => {

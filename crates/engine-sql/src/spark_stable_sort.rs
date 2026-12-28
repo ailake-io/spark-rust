@@ -480,6 +480,22 @@ pub(crate) struct KeptSort {
     order: Vec<SortExpr>,
 }
 
+/// If `extension` is a `KeptSort` logical node, return its sort order.
+pub fn kept_sort_order(extension: &Extension) -> Option<&[SortExpr]> {
+    extension
+        .node
+        .as_any()
+        .downcast_ref::<KeptSort>()
+        .map(|n| n.order.as_slice())
+}
+
+/// Construct a `KeptSort` logical extension node (for cluster codecs).
+pub fn make_kept_sort_extension(input: LogicalPlan, order: Vec<SortExpr>) -> Extension {
+    Extension {
+        node: Arc::new(KeptSort { input, order }),
+    }
+}
+
 impl UserDefinedLogicalNodeCore for KeptSort {
     fn name(&self) -> &str {
         "KeptSort"

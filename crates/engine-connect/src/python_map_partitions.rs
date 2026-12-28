@@ -651,6 +651,7 @@ pub struct PythonMapPartitionsSpec {
 pub struct PythonMapPartitionsExec {
     input: Arc<dyn datafusion::physical_plan::ExecutionPlan>,
     spec: PythonMapPartitionsSpec,
+    partition_ids: Option<Vec<usize>>,
     properties: Arc<datafusion::physical_plan::PlanProperties>,
 }
 
@@ -658,6 +659,14 @@ impl PythonMapPartitionsExec {
     pub fn new(
         input: Arc<dyn datafusion::physical_plan::ExecutionPlan>,
         spec: PythonMapPartitionsSpec,
+    ) -> Self {
+        Self::with_partition_ids(input, spec, None)
+    }
+
+    pub fn with_partition_ids(
+        input: Arc<dyn datafusion::physical_plan::ExecutionPlan>,
+        spec: PythonMapPartitionsSpec,
+        partition_ids: Option<Vec<usize>>,
     ) -> Self {
         let input_props = input.properties();
         let properties = Arc::new(datafusion::physical_plan::PlanProperties::new(
@@ -669,6 +678,7 @@ impl PythonMapPartitionsExec {
         Self {
             input,
             spec,
+            partition_ids,
             properties,
         }
     }
@@ -727,7 +737,11 @@ impl datafusion::physical_plan::ExecutionPlan for PythonMapPartitionsExec {
         mut children: Vec<Arc<dyn datafusion::physical_plan::ExecutionPlan>>,
     ) -> datafusion::error::Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
         match (children.pop(), children.is_empty()) {
-            (Some(input), true) => Ok(Arc::new(Self::new(input, self.spec.clone()))),
+            (Some(input), true) => Ok(Arc::new(Self::with_partition_ids(
+                input,
+                self.spec.clone(),
+                self.partition_ids.clone(),
+            ))),
             _ => Err(datafusion::error::DataFusionError::Internal(
                 "PythonMapPartitionsExec requires exactly one child".into(),
             )),
@@ -739,7 +753,12 @@ impl datafusion::physical_plan::ExecutionPlan for PythonMapPartitionsExec {
         partition: usize,
         context: Arc<datafusion::execution::TaskContext>,
     ) -> datafusion::error::Result<datafusion::physical_plan::SendableRecordBatchStream> {
-        let input_stream = self.input.execute(partition, context)?;
+        let global_partition = self
+            .partition_ids
+            .as_ref()
+            .and_then(|ids| ids.get(partition).copied())
+            .unwrap_or(partition);
+        let input_stream = self.input.execute(partition, Arc::clone(&context))?;
         let input_schema = self.input.schema();
         let output_schema = Arc::clone(&self.spec.output_schema);
         let schema_ipc = encode_schema(&output_schema)
@@ -757,10 +776,14 @@ impl datafusion::physical_plan::ExecutionPlan for PythonMapPartitionsExec {
             output_schema: Arc::clone(&output_schema),
         };
         let runtime = tokio::runtime::Handle::current();
-        let acc_updates = crate::rdd_accumulator_updates::current();
+        let acc_updates = context
+            .session_config()
+            .get_extension::<crate::rdd_accumulator_updates::Updates>()
+            .unwrap_or_else(crate::rdd_accumulator_updates::current);
         let stream = futures::stream::once(async move {
-            let (batches, controls) =
-                tokio::task::spawn_blocking(move || worker.run(partition, input_stream, &runtime))
+            let (batches, controls) = tokio::task::spawn_blocking(move || {
+                worker.run(global_partition, input_stream, &runtime)
+            })
                     .await
                     .map_err(|e| {
                         datafusion::error::DataFusionError::Execution(format!(
@@ -794,6 +817,8 @@ struct WirePythonMapPartitionsMeta {
     eval_type: i32,
     batch_rows: Option<usize>,
     scalar_args: Vec<serde_json::Value>,
+    #[serde(default)]
+    partition_ids: Option<Vec<usize>>,
 }
 
 fn py_cluster_secret(override_secret: Option<&[u8]>) -> Option<Vec<u8>> {
@@ -847,6 +872,14 @@ impl PythonMapPartitionsCodec {
     }
 
     pub fn encode_spec(&self, spec: &PythonMapPartitionsSpec) -> datafusion::error::Result<Vec<u8>> {
+        self.encode_spec_with_partitions(spec, None)
+    }
+
+    pub fn encode_spec_with_partitions(
+        &self,
+        spec: &PythonMapPartitionsSpec,
+        partition_ids: Option<&[usize]>,
+    ) -> datafusion::error::Result<Vec<u8>> {
         let secret = py_cluster_secret(self.secret_override.as_deref()).ok_or_else(|| {
             datafusion::error::DataFusionError::Execution(
                 "Distributed Python MapPartitions requires SPARK_RUST_TOKEN or SPARK_RUST_CLUSTER_SECRET on every node".into(),
@@ -858,6 +891,7 @@ impl PythonMapPartitionsCodec {
             eval_type: spec.eval_type,
             batch_rows: spec.batch_rows,
             scalar_args: spec.scalar_args.clone(),
+            partition_ids: partition_ids.map(|ids| ids.to_vec()),
         };
         let meta_bytes = serde_json::to_vec(&meta)
             .map_err(|e| datafusion::error::DataFusionError::Execution(e.to_string()))?;
@@ -878,6 +912,13 @@ impl PythonMapPartitionsCodec {
     }
 
     pub fn decode_spec(&self, payload: &[u8]) -> datafusion::error::Result<PythonMapPartitionsSpec> {
+        self.decode_spec_with_partitions(payload).map(|(spec, _)| spec)
+    }
+
+    pub fn decode_spec_with_partitions(
+        &self,
+        payload: &[u8],
+    ) -> datafusion::error::Result<(PythonMapPartitionsSpec, Option<Vec<usize>>)> {
         use subtle::ConstantTimeEq;
         let secret = py_cluster_secret(self.secret_override.as_deref()).ok_or_else(|| {
             datafusion::error::DataFusionError::Execution(
@@ -921,15 +962,18 @@ impl PythonMapPartitionsCodec {
         let command = rest[schema_len..].to_vec();
         let reader = StreamReader::try_new(std::io::Cursor::new(schema_ipc), None)?;
         let output_schema = reader.schema();
-        Ok(PythonMapPartitionsSpec {
-            name: meta.name,
-            command,
-            python_version: meta.python_version,
-            eval_type: meta.eval_type,
-            batch_rows: meta.batch_rows,
-            scalar_args: meta.scalar_args,
-            output_schema,
-        })
+        Ok((
+            PythonMapPartitionsSpec {
+                name: meta.name,
+                command,
+                python_version: meta.python_version,
+                eval_type: meta.eval_type,
+                batch_rows: meta.batch_rows,
+                scalar_args: meta.scalar_args,
+                output_schema,
+            },
+            meta.partition_ids,
+        ))
     }
 }
 
@@ -945,7 +989,7 @@ impl engine_cluster::PhysicalNodeCodec for PythonMapPartitionsCodec {
         node: &Arc<dyn datafusion::physical_plan::ExecutionPlan>,
     ) -> Option<datafusion::error::Result<Vec<u8>>> {
         let exec = node.downcast_ref::<PythonMapPartitionsExec>()?;
-        Some(self.encode_spec(&exec.spec))
+        Some(self.encode_spec_with_partitions(&exec.spec, exec.partition_ids.as_deref()))
     }
 
     fn decode(
@@ -965,8 +1009,14 @@ impl engine_cluster::PhysicalNodeCodec for PythonMapPartitionsCodec {
             )));
         };
         Some(
-            self.decode_spec(payload)
-                .map(|spec| Arc::new(PythonMapPartitionsExec::new(input, spec)) as Arc<dyn datafusion::physical_plan::ExecutionPlan>),
+            self.decode_spec_with_partitions(payload)
+                .map(|(spec, partition_ids)| {
+                    Arc::new(PythonMapPartitionsExec::with_partition_ids(
+                        input,
+                        spec,
+                        partition_ids,
+                    )) as Arc<dyn datafusion::physical_plan::ExecutionPlan>
+                }),
         )
     }
 }
@@ -1150,15 +1200,42 @@ impl engine_cluster::LogicalNodeCodec for PythonMapPartitionsCodec {
     }
 }
 
+struct PythonMapPartitionsSlicer;
+
+impl engine_cluster::PartitionSlicer for PythonMapPartitionsSlicer {
+    fn restrict_to_partitions(
+        &self,
+        plan: &Arc<dyn datafusion::physical_plan::ExecutionPlan>,
+        children: &[Arc<dyn datafusion::physical_plan::ExecutionPlan>],
+        partitions: &[usize],
+    ) -> Option<datafusion::error::Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>>> {
+        let exec = plan.downcast_ref::<PythonMapPartitionsExec>()?;
+        let input = children.first().cloned()?;
+        let mapped: Vec<usize> = match &exec.partition_ids {
+            Some(existing) => partitions
+                .iter()
+                .map(|&p| existing.get(p).copied().unwrap_or(p))
+                .collect(),
+            None => partitions.to_vec(),
+        };
+        Some(Ok(Arc::new(PythonMapPartitionsExec::with_partition_ids(
+            input,
+            exec.spec.clone(),
+            Some(mapped),
+        ))))
+    }
+}
+
 /// Register the distributed Python `MapPartitions` logical codec, physical node
-/// codec, and DataFusion extension planner (call once per process on driver,
-/// scheduler, and workers).
+/// codec, partition slicer, and DataFusion extension planner (call once per
+/// process on driver, scheduler, and workers).
 pub fn register_cluster_codec() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         engine_sql::register_extension_planner(Arc::new(PythonMapPartitionsPlanner));
         engine_cluster::register_logical_node_codec(Arc::new(PythonMapPartitionsCodec::new()));
         engine_cluster::register_physical_node_codec(Arc::new(PythonMapPartitionsCodec::new()));
+        engine_cluster::register_partition_slicer(Arc::new(PythonMapPartitionsSlicer));
     });
 }
 

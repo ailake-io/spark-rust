@@ -29,6 +29,25 @@ impl Node {
     }
 }
 
+/// If `extension` is a `SortWithinPartitions` logical node, return its sort order.
+pub fn sort_within_partitions_order(extension: &Extension) -> Option<&[SortExpr]> {
+    extension
+        .node
+        .as_any()
+        .downcast_ref::<Node>()
+        .map(|n| n.order.as_slice())
+}
+
+/// Construct a `SortWithinPartitions` logical extension node (for cluster codecs).
+pub fn make_sort_within_partitions_extension(
+    input: LogicalPlan,
+    order: Vec<SortExpr>,
+) -> Extension {
+    Extension {
+        node: Arc::new(Node { input, order }),
+    }
+}
+
 impl UserDefinedLogicalNodeCore for Node {
     fn name(&self) -> &str {
         "SortWithinPartitions"
