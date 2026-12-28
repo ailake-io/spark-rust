@@ -17,8 +17,9 @@ pub mod distributed;
 pub mod generators;
 pub mod graph_loader;
 pub use distributed::{
-    BspExchangeStats, BspTransport, InProcessBspTransport, MessageCodec, TcpBspCluster,
-    TcpBspTransport,
+    BspClusterPlacement, BspExchangeStats, BspTransport, BspWorkerEndpoint,
+    FaultTolerantPregelConfig, FaultTolerantPregelReport, InProcessBspTransport, MessageCodec,
+    SuperstepCheckpoint, TcpBspCluster, TcpBspTransport, plan_cluster_placement,
 };
 pub use graph_loader::GraphLoader;
 mod shortest_paths;

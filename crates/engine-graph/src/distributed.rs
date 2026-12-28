@@ -454,7 +454,78 @@ impl TcpBspTransport {
     }
 }
 
-/// A cluster of `P` TCP BSP worker endpoints bound on local or configured sockets.
+/// Endpoint descriptor for a cluster worker participating in GraphX BSP/Pregel.
+///
+/// Maps directly from Ballista scheduler worker records (`host`, `bsp_port`) so
+/// GraphX partitions can run across multiple distinct hosts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BspWorkerEndpoint {
+    pub worker_id: String,
+    pub host: String,
+    pub bsp_port: u16,
+}
+
+impl BspWorkerEndpoint {
+    pub fn new(worker_id: impl Into<String>, host: impl Into<String>, bsp_port: u16) -> Self {
+        Self {
+            worker_id: worker_id.into(),
+            host: host.into(),
+            bsp_port,
+        }
+    }
+
+    /// Resolve `host:bsp_port` into a [`SocketAddr`].
+    pub fn resolve_addr(&self) -> Result<SocketAddr, GraphError> {
+        use std::net::ToSocketAddrs;
+        let target = format!("{}:{}", self.host, self.bsp_port);
+        target
+            .to_socket_addrs()
+            .map_err(|e| GraphError::DistributedTransport(format!("resolve {target}: {e}")))?
+            .next()
+            .ok_or_else(|| GraphError::DistributedTransport(format!("no address for {target}")))
+    }
+}
+
+/// Partition-to-worker placement produced from scheduler worker metadata.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BspClusterPlacement {
+    pub partition_workers: Vec<BspWorkerEndpoint>,
+    pub peer_addrs: Vec<SocketAddr>,
+}
+
+/// Compute round-robin partition placement across Ballista scheduler workers.
+pub fn plan_cluster_placement(
+    workers: &[BspWorkerEndpoint],
+    num_partitions: usize,
+) -> Result<BspClusterPlacement, GraphError> {
+    if workers.is_empty() || num_partitions == 0 {
+        return Err(GraphError::InvalidPartitionCount);
+    }
+    let mut partition_workers = Vec::with_capacity(num_partitions);
+    let mut peer_addrs = Vec::with_capacity(num_partitions);
+    for pid in 0..num_partitions {
+        let base = &workers[pid % workers.len()];
+        let port_offset = (pid / workers.len()) as u16;
+        let endpoint = BspWorkerEndpoint {
+            worker_id: base.worker_id.clone(),
+            host: base.host.clone(),
+            bsp_port: if base.bsp_port == 0 {
+                0
+            } else {
+                base.bsp_port.saturating_add(port_offset)
+            },
+        };
+        let addr = endpoint.resolve_addr()?;
+        partition_workers.push(endpoint);
+        peer_addrs.push(addr);
+    }
+    Ok(BspClusterPlacement {
+        partition_workers,
+        peer_addrs,
+    })
+}
+
+/// A cluster of `P` TCP BSP worker endpoints bound on local or multi-host sockets.
 pub struct TcpBspCluster {
     workers: Vec<TcpBspTransport>,
     barrier: Barrier,
@@ -463,30 +534,67 @@ pub struct TcpBspCluster {
 impl TcpBspCluster {
     /// Bind `num_partitions` real TCP worker sockets on `127.0.0.1:0`.
     pub fn bind_local(num_partitions: usize) -> Result<Self, GraphError> {
+        let addrs: Vec<SocketAddr> = (0..num_partitions)
+            .map(|_| SocketAddr::from(([127, 0, 0, 1], 0)))
+            .collect();
+        Self::bind_hosts(&addrs, None)
+    }
+
+    /// Bind TCP worker sockets on explicit bind addresses (supporting distinct
+    /// hosts/interfaces) and optional advertised peer addresses (for NAT/multi-host).
+    pub fn bind_hosts(
+        bind_addrs: &[SocketAddr],
+        advertised_peers: Option<Vec<SocketAddr>>,
+    ) -> Result<Self, GraphError> {
+        let num_partitions = bind_addrs.len();
         if num_partitions == 0 {
             return Err(GraphError::InvalidPartitionCount);
         }
         let mut listeners = Vec::with_capacity(num_partitions);
-        let mut addrs = Vec::with_capacity(num_partitions);
-        for _ in 0..num_partitions {
-            let listener = TcpListener::bind(("127.0.0.1", 0)).map_err(|e| {
-                GraphError::DistributedTransport(format!("tcp bind local worker: {e}"))
+        let mut bound_addrs = Vec::with_capacity(num_partitions);
+        for &bind_addr in bind_addrs {
+            let listener = TcpListener::bind(bind_addr).map_err(|e| {
+                GraphError::DistributedTransport(format!("tcp bind {bind_addr}: {e}"))
             })?;
             let addr = listener.local_addr().map_err(|e| {
                 GraphError::DistributedTransport(format!("tcp local_addr: {e}"))
             })?;
             listeners.push(listener);
-            addrs.push(addr);
+            bound_addrs.push(addr);
         }
+        let peers = match advertised_peers {
+            Some(adv) => {
+                if adv.len() != num_partitions {
+                    return Err(GraphError::InvalidPartitionCount);
+                }
+                adv
+            }
+            None => bound_addrs,
+        };
         let workers = listeners
             .into_iter()
             .enumerate()
-            .map(|(pid, listener)| TcpBspTransport::new(pid, listener, addrs.clone()))
+            .map(|(pid, listener)| TcpBspTransport::new(pid, listener, peers.clone()))
             .collect::<Result<Vec<_>, _>>()?;
         Ok(Self {
             workers,
             barrier: Barrier::new(num_partitions),
         })
+    }
+
+    /// Bind a cluster directly from scheduler-discovered [`BspWorkerEndpoint`]s.
+    pub fn from_scheduler_workers(
+        workers: &[BspWorkerEndpoint],
+        num_partitions: usize,
+    ) -> Result<(Self, BspClusterPlacement), GraphError> {
+        let placement = plan_cluster_placement(workers, num_partitions)?;
+        let cluster = Self::bind_hosts(&placement.peer_addrs, None)?;
+        let actual = cluster.peer_addrs();
+        let resolved = BspClusterPlacement {
+            partition_workers: placement.partition_workers,
+            peer_addrs: actual,
+        };
+        Ok((cluster, resolved))
     }
 
     pub fn peer_addrs(&self) -> Vec<SocketAddr> {
@@ -890,6 +998,320 @@ impl<V, E> PartitionedGraph<V, E> {
     }
 }
 
+/// Durable snapshot of a completed Pregel superstep for worker failure recovery.
+#[derive(Clone, Debug)]
+pub struct SuperstepCheckpoint<V> {
+    pub superstep: usize,
+    pub vertices: BTreeMap<VertexId, V>,
+    pub active_vertices: BTreeSet<VertexId>,
+}
+
+/// Configuration for fault-tolerant distributed Pregel execution.
+#[derive(Clone, Copy, Debug)]
+pub struct FaultTolerantPregelConfig {
+    /// Save a superstep checkpoint every `checkpoint_interval` supersteps (>= 1).
+    pub checkpoint_interval: usize,
+    /// Maximum worker/transport failure recoveries before failing the job.
+    pub max_retries: usize,
+}
+
+impl Default for FaultTolerantPregelConfig {
+    fn default() -> Self {
+        Self {
+            checkpoint_interval: 1,
+            max_retries: 3,
+        }
+    }
+}
+
+/// Execution telemetry from a fault-tolerant distributed Pregel run.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FaultTolerantPregelReport {
+    pub supersteps_completed: usize,
+    pub checkpoints_saved: usize,
+    pub recoveries_performed: usize,
+    pub stats: BspExchangeStats,
+}
+
+impl<V, E> PartitionedGraph<V, E> {
+    /// Fault-tolerant distributed Pregel with periodic superstep checkpointing
+    /// and automatic worker/transport failover.
+    ///
+    /// On any [`GraphError::DistributedTransport`] failure mid-superstep (such
+    /// as a dropped peer socket or crashed worker), rolls back all partitions to
+    /// the latest completed [`SuperstepCheckpoint`], invokes `build_transport`
+    /// with the next attempt index to rebind/reassign healthy workers, and
+    /// resumes cleanly from the checkpointed superstep until convergence.
+    #[allow(clippy::too_many_arguments)]
+    pub fn distributed_pregel_fault_tolerant<
+        T,
+        BuildTransport,
+        M,
+        VProg,
+        SendMsg,
+        MergeMsg,
+        VCodec,
+        MCodec,
+    >(
+        &self,
+        config: FaultTolerantPregelConfig,
+        mut build_transport: BuildTransport,
+        vertex_codec: &VCodec,
+        msg_codec: &MCodec,
+        initial_message: M,
+        max_iterations: i32,
+        active_direction: ActiveDirection,
+        vertex_program: VProg,
+        send_message: SendMsg,
+        merge_message: MergeMsg,
+    ) -> Result<(Graph<V, E>, FaultTolerantPregelReport), GraphError>
+    where
+        T: BspTransport,
+        BuildTransport: FnMut(usize) -> Result<T, GraphError>,
+        V: Clone + Send + Sync,
+        E: Clone + Send + Sync,
+        M: Clone + Send + Sync,
+        VProg: Fn(VertexId, &V, &M) -> V + Sync,
+        SendMsg: Fn(EdgeTriplet<'_, V, E>) -> Vec<(VertexId, M)> + Sync,
+        MergeMsg: Fn(M, M) -> M + Sync,
+        VCodec: MessageCodec<V>,
+        MCodec: MessageCodec<M>,
+    {
+        if max_iterations <= 0 {
+            return Err(GraphError::InvalidPregelIterationCount(max_iterations));
+        }
+        let num_partitions = self.num_partitions();
+        let checkpoint_interval = config.checkpoint_interval.max(1);
+
+        // Superstep 0: initialize vertex attributes with `initial_message`
+        let mut initial_vertices: BTreeMap<VertexId, V> = BTreeMap::new();
+        for part in self.partitions() {
+            for (&vid, val) in part.vertices() {
+                initial_vertices
+                    .entry(vid)
+                    .or_insert_with(|| vertex_program(vid, val, &initial_message));
+            }
+        }
+        let mut checkpoint = SuperstepCheckpoint {
+            superstep: 0,
+            vertices: initial_vertices,
+            active_vertices: BTreeSet::new(),
+        };
+        checkpoint.active_vertices = checkpoint.vertices.keys().copied().collect();
+
+        let routing = build_replica_routing(self.partitions());
+        let mut report = FaultTolerantPregelReport::default();
+        let mut attempt = 0usize;
+
+        loop {
+            let transport = build_transport(attempt)?;
+            if transport.num_partitions() != num_partitions {
+                return Err(GraphError::InvalidPartitionCount);
+            }
+            let mut vertices = checkpoint.vertices.clone();
+            let mut active = checkpoint.active_vertices.clone();
+            let mut step = checkpoint.superstep;
+            let mut round = (step as u64) * 3;
+            let mut failed: Option<GraphError> = None;
+
+            while (step as i32) < max_iterations {
+                // Execute one BSP superstep across all partitions in parallel.
+                let step_result: Result<
+                    (BTreeMap<VertexId, V>, BTreeSet<VertexId>, bool),
+                    GraphError,
+                > = (|| {
+                    let worker_outcomes: Vec<
+                        Result<(BTreeMap<VertexId, V>, BTreeSet<VertexId>, bool), GraphError>,
+                    > = std::thread::scope(|scope| {
+                        let mut handles = Vec::with_capacity(num_partitions);
+                        for pid in 0..num_partitions {
+                            let part = &self.partitions()[pid];
+                            let routing_ref = &routing;
+                            let transport_ref = &transport;
+                            let vprog_ref = &vertex_program;
+                            let send_ref = &send_message;
+                            let merge_ref = &merge_message;
+                            let v_ref = &vertices;
+                            let a_ref = &active;
+
+                            handles.push(scope.spawn(move || {
+                                // 1. Edge-partition send_message + sender-side combiner
+                                let mut combined: BTreeMap<(usize, VertexId), M> = BTreeMap::new();
+                                for edge in part.edges() {
+                                    let src_active = a_ref.contains(&edge.src_id);
+                                    let dst_active = a_ref.contains(&edge.dst_id);
+                                    let should_send = match active_direction {
+                                        ActiveDirection::Out => src_active,
+                                        ActiveDirection::In => dst_active,
+                                        ActiveDirection::Either => src_active || dst_active,
+                                        ActiveDirection::Both => src_active && dst_active,
+                                    };
+                                    if !should_send {
+                                        continue;
+                                    }
+                                    let (Some(src_attr), Some(dst_attr)) =
+                                        (v_ref.get(&edge.src_id), v_ref.get(&edge.dst_id))
+                                    else {
+                                        continue;
+                                    };
+                                    let triplet = EdgeTriplet {
+                                        src_id: edge.src_id,
+                                        dst_id: edge.dst_id,
+                                        src_attr,
+                                        dst_attr,
+                                        edge_attr: &edge.attr,
+                                    };
+                                    for (dst_vid, msg) in send_ref(triplet) {
+                                        let owner = vertex_owner_partition(dst_vid, num_partitions);
+                                        match combined.entry((owner, dst_vid)) {
+                                            std::collections::btree_map::Entry::Vacant(slot) => {
+                                                slot.insert(msg);
+                                            }
+                                            std::collections::btree_map::Entry::Occupied(
+                                                mut slot,
+                                            ) => {
+                                                let prev = slot.get().clone();
+                                                slot.insert(merge_ref(prev, msg));
+                                            }
+                                        }
+                                    }
+                                }
+
+                                let mut outgoing: BTreeMap<usize, Vec<(VertexId, Vec<u8>)>> =
+                                    BTreeMap::new();
+                                for ((owner, dst_vid), msg) in combined {
+                                    outgoing
+                                        .entry(owner)
+                                        .or_default()
+                                        .push((dst_vid, msg_codec.encode(&msg)?));
+                                }
+
+                                // 2. Exchange messages across transport
+                                let inbox = transport_ref.exchange_bytes(pid, round, outgoing)?;
+                                let mut local_msgs: BTreeMap<VertexId, M> = BTreeMap::new();
+                                for (dst_vid, bytes) in inbox {
+                                    let msg = msg_codec.decode(&bytes)?;
+                                    match local_msgs.entry(dst_vid) {
+                                        std::collections::btree_map::Entry::Vacant(slot) => {
+                                            slot.insert(msg);
+                                        }
+                                        std::collections::btree_map::Entry::Occupied(mut slot) => {
+                                            let prev = slot.get().clone();
+                                            slot.insert(merge_ref(prev, msg));
+                                        }
+                                    }
+                                }
+
+                                let any_active = transport_ref.all_reduce_any_active(
+                                    pid,
+                                    round + 1,
+                                    !local_msgs.is_empty(),
+                                );
+                                if !any_active {
+                                    return Ok((BTreeMap::new(), BTreeSet::new(), false));
+                                }
+
+                                // 3. Apply vertex_program on owned vertices & exchange updates
+                                let mut owned_updates: BTreeMap<VertexId, V> = BTreeMap::new();
+                                let mut next_active: BTreeSet<VertexId> = BTreeSet::new();
+                                let mut replica_msgs: BTreeMap<usize, Vec<(VertexId, Vec<u8>)>> =
+                                    BTreeMap::new();
+                                for (vid, msg) in local_msgs {
+                                    if let Some(old_val) = v_ref.get(&vid) {
+                                        let new_val = vprog_ref(vid, old_val, &msg);
+                                        let encoded = vertex_codec.encode(&new_val)?;
+                                        if let Some(targets) = routing_ref.get(&vid) {
+                                            for &target_pid in targets {
+                                                replica_msgs
+                                                    .entry(target_pid)
+                                                    .or_default()
+                                                    .push((vid, encoded.clone()));
+                                            }
+                                        }
+                                        owned_updates.insert(vid, new_val);
+                                        next_active.insert(vid);
+                                    }
+                                }
+                                let _synced =
+                                    transport_ref.exchange_bytes(pid, round + 2, replica_msgs)?;
+                                Ok((owned_updates, next_active, true))
+                            }));
+                        }
+                        handles
+                            .into_iter()
+                            .map(|h| {
+                                h.join().map_err(|_| {
+                                    GraphError::DistributedTransport(
+                                        "pregel worker panicked".into(),
+                                    )
+                                })?
+                            })
+                            .collect()
+                    });
+
+                    let mut next_vertices = vertices.clone();
+                    let mut next_active = BTreeSet::new();
+                    let mut continued = false;
+                    for outcome in worker_outcomes {
+                        let (updates, act, any) = outcome?;
+                        next_vertices.extend(updates);
+                        next_active.extend(act);
+                        continued |= any;
+                    }
+                    Ok((next_vertices, next_active, continued))
+                })();
+
+                match step_result {
+                    Ok((next_v, next_a, continued)) => {
+                        round += 3;
+                        if !continued {
+                            break;
+                        }
+                        vertices = next_v;
+                        active = next_a;
+                        step += 1;
+                        report.supersteps_completed = step;
+                        if step % checkpoint_interval == 0 {
+                            checkpoint = SuperstepCheckpoint {
+                                superstep: step,
+                                vertices: vertices.clone(),
+                                active_vertices: active.clone(),
+                            };
+                            report.checkpoints_saved += 1;
+                        }
+                    }
+                    Err(err @ GraphError::DistributedTransport(_)) => {
+                        failed = Some(err);
+                        break;
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+
+            let t_stats = transport.stats();
+            report.stats.frames_sent += t_stats.frames_sent;
+            report.stats.bytes_sent += t_stats.bytes_sent;
+            report.stats.supersteps += t_stats.supersteps;
+
+            if let Some(err) = failed {
+                if report.recoveries_performed >= config.max_retries {
+                    return Err(err);
+                }
+                report.recoveries_performed += 1;
+                attempt += 1;
+                continue;
+            }
+
+            let final_edges: Vec<Edge<E>> = self
+                .partitions()
+                .iter()
+                .flat_map(|p| p.edges().iter().cloned())
+                .collect();
+            return Ok((Graph::from_raw_parts(vertices, final_edges), report));
+        }
+    }
+}
+
 impl<V, E> Graph<V, E> {
     /// Partition this graph using `strategy` and run distributed Pregel over
     /// real localhost TCP worker sockets (`TcpBspCluster`), returning both the
@@ -1123,5 +1545,169 @@ mod tests {
 
         assert_eq!(dist.vertices(), local.vertices());
         assert!(stats.frames_sent > 0);
+    }
+
+    #[test]
+    fn multi_host_bind_and_scheduler_worker_placement_execute_pregel() {
+        let workers = vec![
+            BspWorkerEndpoint::new("worker-a", "127.0.0.1", 0),
+            BspWorkerEndpoint::new("worker-b", "127.0.0.1", 0),
+        ];
+        let (cluster, placement) =
+            TcpBspCluster::from_scheduler_workers(&workers, 4).expect("bind scheduler workers");
+        assert_eq!(placement.partition_workers.len(), 4);
+        assert_eq!(placement.partition_workers[0].worker_id, "worker-a");
+        assert_eq!(placement.partition_workers[1].worker_id, "worker-b");
+        assert_eq!(placement.partition_workers[2].worker_id, "worker-a");
+        assert_eq!(placement.partition_workers[3].worker_id, "worker-b");
+        assert_eq!(placement.peer_addrs.len(), 4);
+        assert!(placement.peer_addrs.iter().all(|a| a.port() != 0));
+
+        let g = sample_graph();
+        let local = g
+            .pregel(
+                i64::MAX,
+                10,
+                ActiveDirection::Either,
+                |_id, attr, msg| (*attr).min(*msg),
+                |t| {
+                    let mut out = Vec::new();
+                    if t.src_attr < t.dst_attr {
+                        out.push((t.dst_id, *t.src_attr));
+                    } else if t.dst_attr < t.src_attr {
+                        out.push((t.src_id, *t.dst_attr));
+                    }
+                    out
+                },
+                |a, b| a.min(b),
+            )
+            .unwrap();
+
+        let partitioned = g.partition_by(PartitionStrategy::EdgePartition2D, 4).unwrap();
+        let dist = partitioned
+            .distributed_pregel(
+                &cluster,
+                &I64Codec,
+                &I64Codec,
+                i64::MAX,
+                10,
+                ActiveDirection::Either,
+                |_id, attr, msg| (*attr).min(*msg),
+                |t| {
+                    let mut out = Vec::new();
+                    if t.src_attr < t.dst_attr {
+                        out.push((t.dst_id, *t.src_attr));
+                    } else if t.dst_attr < t.src_attr {
+                        out.push((t.src_id, *t.dst_attr));
+                    }
+                    out
+                },
+                |a, b| a.min(b),
+            )
+            .unwrap();
+        assert_eq!(dist.vertices(), local.vertices());
+        assert!(cluster.stats().frames_sent > 0);
+    }
+
+    #[test]
+    fn fault_tolerant_pregel_recovers_from_mid_superstep_worker_crash() {
+        /// Wraps a real `TcpBspCluster` and injects a simulated worker socket
+        /// failure on round >= 3 during attempt 0 so recovery must roll back
+        /// to the superstep checkpoint and converge on a freshly bound cluster.
+        struct CrashInjectingTransport {
+            inner: TcpBspCluster,
+            fail_on_round: Option<u64>,
+        }
+
+        impl BspTransport for CrashInjectingTransport {
+            fn num_partitions(&self) -> usize {
+                self.inner.num_partitions()
+            }
+
+            fn exchange_bytes(
+                &self,
+                partition_id: usize,
+                round: u64,
+                outgoing: BTreeMap<usize, Vec<(VertexId, Vec<u8>)>>,
+            ) -> Result<Vec<(VertexId, Vec<u8>)>, GraphError> {
+                if self.fail_on_round.is_some_and(|r| round >= r) {
+                    return Err(GraphError::DistributedTransport(format!(
+                        "simulated worker crash on partition {partition_id} round {round}"
+                    )));
+                }
+                self.inner.exchange_bytes(partition_id, round, outgoing)
+            }
+
+            fn all_reduce_any_active(
+                &self,
+                partition_id: usize,
+                round: u64,
+                local_active: bool,
+            ) -> bool {
+                self.inner
+                    .all_reduce_any_active(partition_id, round, local_active)
+            }
+
+            fn stats(&self) -> BspExchangeStats {
+                self.inner.stats()
+            }
+        }
+
+        let g = sample_graph();
+        let local = g
+            .pregel(
+                i64::MAX,
+                10,
+                ActiveDirection::Either,
+                |_id, attr, msg| (*attr).min(*msg),
+                |t| {
+                    let mut out = Vec::new();
+                    if t.src_attr < t.dst_attr {
+                        out.push((t.dst_id, *t.src_attr));
+                    } else if t.dst_attr < t.src_attr {
+                        out.push((t.src_id, *t.dst_attr));
+                    }
+                    out
+                },
+                |a, b| a.min(b),
+            )
+            .unwrap();
+
+        let partitioned = g.partition_by(PartitionStrategy::EdgePartition2D, 3).unwrap();
+        let (recovered, report) = partitioned
+            .distributed_pregel_fault_tolerant(
+                FaultTolerantPregelConfig {
+                    checkpoint_interval: 1,
+                    max_retries: 2,
+                },
+                |attempt| {
+                    Ok(CrashInjectingTransport {
+                        inner: TcpBspCluster::bind_local(3)?,
+                        fail_on_round: if attempt == 0 { Some(3) } else { None },
+                    })
+                },
+                &I64Codec,
+                &I64Codec,
+                i64::MAX,
+                10,
+                ActiveDirection::Either,
+                |_id, attr, msg| (*attr).min(*msg),
+                |t| {
+                    let mut out = Vec::new();
+                    if t.src_attr < t.dst_attr {
+                        out.push((t.dst_id, *t.src_attr));
+                    } else if t.dst_attr < t.src_attr {
+                        out.push((t.src_id, *t.dst_attr));
+                    }
+                    out
+                },
+                |a, b| a.min(b),
+            )
+            .expect("fault-tolerant pregel recovers and converges");
+
+        assert_eq!(recovered.vertices(), local.vertices());
+        assert_eq!(report.recoveries_performed, 1);
+        assert!(report.checkpoints_saved >= 1);
+        assert!(report.stats.frames_sent > 0);
     }
 }

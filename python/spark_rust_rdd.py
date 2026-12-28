@@ -1257,11 +1257,104 @@ class RDD:
 
 
     def cartesian(self, other):
-        return self._derived(
-            lambda: self._df.withColumnRenamed("v", "a").crossJoin(other._df.withColumnRenamed("v", "b"))
-                .mapInPandas(_cartesian_pairs, _SCHEMA),
-            other=other,
+        from pyspark.sql import functions as F
+
+        p_left = self._partition_count
+        p_right = other._partition_count
+        out_parts = (
+            p_left * p_right
+            if p_left is not None and p_right is not None
+            else None
         )
+
+        def build():
+            left_src, left_funcs = self._take_partition_source()
+            right_src, right_funcs = other._take_partition_source()
+            # When both partition counts are known, emulate Spark's CartesianRDD:
+            # P_left * P_right partitions in (p_l, p_r) order, evaluating left's
+            # partition once per pair and re-evaluating right's partition once per
+            # left item (never evaluating right when left's partition is empty).
+            if (
+                p_left is not None
+                and p_right is not None
+                and p_left > 0
+                and p_right > 0
+            ):
+                # Materialize raw source items per partition (without running the
+                # fused map/mapPartitionsWithIndex lineage functions yet).
+                left_tagged = (
+                    left_src._df.select(
+                        F.spark_partition_id().alias("lp"), F.col("v").alias("lv")
+                    )
+                )
+                right_tagged = (
+                    right_src._df.select(
+                        F.spark_partition_id().alias("rp"), F.col("v").alias("rv")
+                    )
+                )
+                left_rows = {}
+                for row in left_tagged.collect():
+                    val = row["lv"]
+                    if isinstance(val, (bytes, bytearray)) and bytes(val)[:4] == _ACC:
+                        continue
+                    left_rows.setdefault(int(row["lp"]), []).append(bytes(val))
+                right_rows = {}
+                for row in right_tagged.collect():
+                    val = row["rv"]
+                    if isinstance(val, (bytes, bytearray)) and bytes(val)[:4] == _ACC:
+                        continue
+                    right_rows.setdefault(int(row["rp"]), []).append(bytes(val))
+
+                num_right = p_right
+                l_funcs = left_funcs
+                r_funcs = right_funcs
+
+                def run_cartesian_partition(batches):
+                    import os
+                    import pandas as pd
+
+                    # Consume input range batch cleanly
+                    for _ in batches:
+                        pass
+                    pid = int(os.environ.get("SPARK_RUST_PARTITION_ID", "0"))
+                    lp = pid // num_right
+                    rp = pid % num_right
+                    l_raw = [_loads(b) for b in left_rows.get(lp, ())]
+                    r_raw = [_loads(b) for b in right_rows.get(rp, ())]
+
+                    # Evaluate left lineage with left partition index
+                    os.environ["SPARK_RUST_PARTITION_ID"] = str(lp)
+                    l_iter = iter(l_raw)
+                    for fn in l_funcs:
+                        l_iter = iter(fn(l_iter))
+
+                    pairs = []
+                    for l_item in l_iter:
+                        os.environ["SPARK_RUST_PARTITION_ID"] = str(rp)
+                        r_iter = iter(r_raw)
+                        for fn in r_funcs:
+                            r_iter = iter(fn(r_iter))
+                        for r_item in r_iter:
+                            pairs.append((_dumps((l_item, r_item)),))
+
+                    os.environ["SPARK_RUST_PARTITION_ID"] = str(pid)
+                    if pairs:
+                        yield from _chunks(pairs, ["v"])
+                    terminal = []
+                    _drain(terminal)
+                    if terminal:
+                        yield _control_frame(terminal, ["v"])
+
+                grid = self.context._spark.range(0, out_parts, 1, out_parts)
+                return grid.mapInPandas(run_cartesian_partition, _SCHEMA)
+
+            return (
+                self._df.withColumnRenamed("v", "a")
+                .crossJoin(other._df.withColumnRenamed("v", "b"))
+                .mapInPandas(_cartesian_pairs, _SCHEMA)
+            )
+
+        return self._derived(build, partition_count=out_parts, other=other)
 
     def zipWithIndex(self):
         counts = self.mapPartitionsWithIndex(
@@ -1969,7 +2062,104 @@ class RDD:
         return self._partition_count
 
     def saveAsTextFile(self, path, compressionCodecClass=None):
-        self.toTextDF().write.text(path)
+        import bz2
+        import gzip
+        import os
+        import shutil
+        import uuid
+        import zlib
+
+        def _codec_info(codec_class):
+            if not codec_class:
+                return None, ""
+            low = str(codec_class).lower()
+            if "gzip" in low or low == "gz":
+                return "gzip", ".gz"
+            if "bzip2" in low or low == "bz2":
+                return "bzip2", ".bz2"
+            if "deflate" in low or "defaultcodec" in low:
+                return "deflate", ".deflate"
+            if "snappy" in low:
+                return "snappy", ".snappy"
+            if "lz4" in low:
+                return "lz4", ".lz4"
+            if "zstd" in low or "zstandard" in low:
+                return "zstd", ".zst"
+            return str(codec_class), ""
+
+        codec_name, ext = _codec_info(compressionCodecClass)
+        is_remote = any(
+            str(path).startswith(prefix)
+            for prefix in ("s3://", "s3a://", "gs://", "abfss://", "oci://")
+        )
+        if is_remote or codec_name in ("snappy", "lz4", "zstd"):
+            writer = self.toTextDF().write
+            if codec_name:
+                writer = writer.option("compression", codec_name)
+            writer.text(path)
+            return
+
+        dest = str(path)
+        if dest.startswith("file://"):
+            dest = dest[7:]
+        elif dest.startswith("file:"):
+            dest = dest[5:]
+        if os.path.exists(dest):
+            raise FileExistsError(
+                f"[PATH_ALREADY_EXISTS] Path {path} already exists. "
+                "Set mode as \"overwrite\" to overwrite the existing path."
+            )
+
+        parent = os.path.dirname(os.path.abspath(dest))
+        os.makedirs(parent, exist_ok=True)
+        staging = os.path.join(
+            parent, f".{os.path.basename(dest)}.spark-rust-text-{uuid.uuid4().hex}"
+        )
+        os.makedirs(staging, exist_ok=True)
+        try:
+            def _write_partition(pid, iterator):
+                part_path = os.path.join(staging, f"part-{pid:05d}{ext}")
+                lines = [f"{item}\n".encode("utf-8") for item in iterator]
+                payload = b"".join(lines)
+                if codec_name == "gzip":
+                    with gzip.open(part_path, "wb") as handle:
+                        handle.write(payload)
+                elif codec_name == "bzip2":
+                    with bz2.open(part_path, "wb") as handle:
+                        handle.write(payload)
+                elif codec_name == "deflate":
+                    with open(part_path, "wb") as handle:
+                        handle.write(zlib.compress(payload))
+                else:
+                    with open(part_path, "wb") as handle:
+                        handle.write(payload)
+                return [pid]
+
+            written_pids = set(self.mapPartitionsWithIndex(_write_partition).collect())
+            # Ensure every expected partition 0..N-1 has a part file (even if empty)
+            expected = self._partition_count
+            if expected is not None:
+                for pid in range(expected):
+                    if pid not in written_pids:
+                        part_path = os.path.join(staging, f"part-{pid:05d}{ext}")
+                        if codec_name == "gzip":
+                            with gzip.open(part_path, "wb") as handle:
+                                handle.write(b"")
+                        elif codec_name == "bzip2":
+                            with bz2.open(part_path, "wb") as handle:
+                                handle.write(b"")
+                        elif codec_name == "deflate":
+                            with open(part_path, "wb") as handle:
+                                handle.write(zlib.compress(b""))
+                        else:
+                            with open(part_path, "wb") as handle:
+                                handle.write(b"")
+            with open(os.path.join(staging, "_SUCCESS"), "wb"):
+                pass
+            os.rename(staging, dest)
+        except Exception:
+            shutil.rmtree(staging, ignore_errors=True)
+            raise
 
     def _hadoop_df(self):
         """The pairs as `part, key, value` rows (tagged JSON) for the bridge."""

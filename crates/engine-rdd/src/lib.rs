@@ -310,7 +310,15 @@ impl<K: RddSparkValueKey> RddPartitioner<K> for PySparkHashPartitioner {
     }
 
     fn try_get_partition(&self, key: &K) -> Result<usize, RddError> {
-        rdd_value_partition(key, self.partitions)
+        match PySparkHashProfile::configured() {
+            PySparkHashProfile::SipHash24 => rdd_value_partition(key, self.partitions),
+            PySparkHashProfile::SipHash13 => {
+                let hash = key
+                    .spark_portable_hash_siphash13()
+                    .ok_or(RddError::UnsupportedSparkValueKey)?;
+                Ok(hash.rem_euclid(self.partitions as i64) as usize)
+            }
+        }
     }
 }
 
@@ -361,6 +369,36 @@ impl PySparkHashProfile {
         } else {
             Self::SipHash24
         }
+    }
+
+    /// Parses an explicit profile selector (`"auto"`, `"siphash13"`, `"siphash24"`,
+    /// or `"3.10"` / `"3.11"`).
+    pub fn from_selector(value: &str) -> Option<Self> {
+        let low = value.trim().to_ascii_lowercase();
+        match low.as_str() {
+            "auto" => Some(Self::detect()),
+            "siphash13" | "siphash-1-3" | "13" => Some(Self::SipHash13),
+            "siphash24" | "siphash-2-4" | "24" => Some(Self::SipHash24),
+            _ => {
+                let mut parts = low.split('.');
+                let major = parts.next()?.parse::<u32>().ok()?;
+                let minor = parts.next()?.parse::<u32>().ok()?;
+                Some(Self::from_python_version(major, minor))
+            }
+        }
+    }
+
+    /// Returns the active process profile for default PySpark pair operators.
+    /// Honors `SPARK_RUST_PYSPARK_HASH_PROFILE` (`auto`, `siphash13`, `siphash24`,
+    /// or `major.minor`); defaults to `SipHash24` for backward compatibility with
+    /// Spark 3.x/Python 3.10 fixtures unless configured.
+    pub fn configured() -> Self {
+        if let Ok(val) = std::env::var("SPARK_RUST_PYSPARK_HASH_PROFILE") {
+            if let Some(profile) = Self::from_selector(&val) {
+                return profile;
+            }
+        }
+        Self::SipHash24
     }
 
     /// Detects the active CPython hash profile by probing `SPARK_RUST_PYTHON_EXECUTABLE`
