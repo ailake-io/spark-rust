@@ -2008,7 +2008,15 @@ impl KMeans {
                     continue;
                 }
                 let scale = 1.0 / counts[cluster] as f64;
-                let center = sums[cluster].iter().map(|sum| sum * scale).collect::<Vec<_>>();
+                let mut center = sums[cluster].iter().map(|sum| sum * scale).collect::<Vec<_>>();
+                if measure == KMeansDistanceMeasure::Cosine {
+                    let norm = l2_norm(&center);
+                    if norm > 0.0 {
+                        for value in &mut center {
+                            *value /= norm;
+                        }
+                    }
+                }
                 let movement = match measure {
                     KMeansDistanceMeasure::Euclidean => {
                         squared_distance_dense(&centroids[cluster], &center)?.sqrt()
@@ -2825,13 +2833,7 @@ impl NaiveBayes {
                             }
                         })
                         .collect();
-                    let norm: f64 = raw_w.iter().map(|v| v.abs()).sum();
-                    let normalized = if norm > 0.0 {
-                        raw_w.into_iter().map(|v| v / norm).collect()
-                    } else {
-                        raw_w
-                    };
-                    theta.push(normalized);
+                    theta.push(raw_w);
                 }
                 (theta, Vec::new())
             }
@@ -3566,6 +3568,14 @@ impl NaiveBayesModel {
                         *score += value * self.log_feature_probabilities[class][index];
                     }
                 });
+                if !scores.is_empty() {
+                    let max_val = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                    let sum_exp: f64 = scores.iter().map(|&s| (s - max_val).exp()).sum();
+                    let log_sum_exp = sum_exp.ln() + max_val;
+                    for s in &mut scores {
+                        *s -= log_sum_exp;
+                    }
+                }
                 scores
             }
             NaiveBayesModelType::Gaussian => {

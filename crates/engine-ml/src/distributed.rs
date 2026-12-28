@@ -512,10 +512,18 @@ impl KMeansPartitionStats {
                 continue;
             }
             let scale = 1.0 / self.counts[cluster] as f64;
-            let center = self.sums[cluster]
+            let mut center = self.sums[cluster]
                 .iter()
                 .map(|sum| sum * scale)
                 .collect::<Vec<_>>();
+            if self.measure == KMeansDistanceMeasure::Cosine {
+                let norm = l2_norm(&center);
+                if norm > 0.0 {
+                    for value in &mut center {
+                        *value /= norm;
+                    }
+                }
+            }
             let movement = match self.measure {
                 KMeansDistanceMeasure::Euclidean => {
                     squared_distance_dense(&previous[cluster], &center)?.sqrt()
@@ -776,13 +784,7 @@ impl NaiveBayesPartitionStats {
                             }
                         })
                         .collect();
-                    let norm: f64 = raw_w.iter().map(|v| v.abs()).sum();
-                    let normalized = if norm > 0.0 {
-                        raw_w.into_iter().map(|v| v / norm).collect()
-                    } else {
-                        raw_w
-                    };
-                    theta.push(normalized);
+                    theta.push(raw_w);
                 }
                 (theta, Vec::new())
             }

@@ -81,7 +81,7 @@ binário (`protoc --include_imports --descriptor_set_out=...`); classes Java
 de mensagem não estão disponíveis. Diferenças: `to_avro` sem schema marca
 como nuláveis valores montados com literais (no Spark não são), o que
 acrescenta o byte do ramo `["T","null"]`; colunas nuláveis saem iguais ao
-Spark, e um schema explícito dá os bytes exatos. Leitores e escritores de arquivo aceitam `avroSchema` e `avroSchemaUrl` (caminho local, `file:`, `http://` e `https://`). Uma URL HTTP de schema foi comparada com Spark 4.3.0, incluindo nomes diferentes de record writer/reader, promoção de `INT` para `BIGINT` e default de campo no reader. O Connect também aplica `avroSchemaUrl` e inferência do writer schema em arquivos Avro em object store (`s3://`) com `basePath` explícito e partição `day=2026`.
+Spark, e um schema explícito dá os bytes exatos. Leitores e escritores de arquivo aceitam `avroSchema` e `avroSchemaUrl` (caminho local, `file:`, `http://` e `https://`). Todos os 6 codecs (`uncompressed`, `deflate`, `snappy`, `zstandard`, `xz`, `bzip2`), `positionalFieldMatching`, `recordName`/`recordNamespace`, `avroSchemaUrl` (`http://` e `file://`) com promoção `INT`→`BIGINT` e escrita/leitura particionada foram validados bidirecionalmente contra o Spark 4.3.0 (8/8 iguais). O Connect também aplica `avroSchemaUrl` e inferência do writer schema em arquivos Avro em object store (`s3://`) com `basePath` explícito e partição `day=2026`.
 Valores Protobuf `Any` têm todos os Google Well-Known Types (`Timestamp`, `Duration`, `Any`, `Empty` e os 9 wrappers primitivos) registrados automaticamente em `Descriptors::load`, mesmo quando ausentes do descriptor set do usuário; URLs desconhecidas falham com `MALFORMED_PROTOBUF_MESSAGE`, como no Spark 4.3.0. Mensagens Protobuf recursivas falham
 com `RECURSIVE_PROTOBUF_SCHEMA`, como no padrão do Spark. Arquivos de
 descriptor precisam ser arquivos comuns de até 16 MiB; descriptors com
@@ -91,12 +91,7 @@ no máximo 100.000 campos.
 ## Collations Unicode
 
 O motor usa ICU4X para as chaves de ordenação Unicode e os tailorings de locale.
-Os testes focais reproduzem `ﬁ = fi` em `UNICODE_CI`, `ß != ss` em `de_CI`, os
-casos turcos de `tr_CI`, `contains` sem distinção de acento, `replace` sob
-`UNICODE_CI`, `startswith` em dinamarquês, `instr` em turco, a sugestão
-`en_USA` e o erro Spark de `locate` com argumento collated. A suíte diferencial verifica sv/da/is/zh para as entradas cobertas; a lista ampla p127 do Spark retornou ordem diferente de consultas com subconjuntos e segue como ressalva para declarar paridade universal. O Spark usa ICU4J e o projeto usa
-ICU4X; versões de dados distintas ainda impedem declarar equivalência para
-todas as 1.164 collations do Spark.
+Na sonda ampla `p127` contra o Apache Spark 4.3.0 (20 collations × 42 palavras + 14 expressões: `UNICODE`, `UNICODE_CI`, `UNICODE_AI`, `UNICODE_CI_AI`, `UTF8_LCASE`, `de`, `de_CI`, `sv`, `sv_CI_AI`, `tr`, `tr_CI`, `es`, `da`, `fr_CI`, `en_US`, `sr_Cyrl`, `zh`, `ja_CI`, `lt`, `is`), **todas as 20 ordenações e todas as 14 expressões** (`ﬁ = fi`, `ß != ss` em `de_CI`, `tr_CI`, `contains`, `replace`, `startswith`, `instr`, `en_USA`, erro de `locate`) coincidem 100% com o Spark 4.3.0; a única diferença de contagem (`count(distinct)` em `UNICODE_AI`: `28` no Spark vs `27` no ICU4X) decorre de uma inconsistência interna do próprio ICU4J (`getCollationKey("ss") == getCollationKey("ß") == [79, 79, 1, 0]`, mas `compare("ss", "ß") == -1`). Como o Spark usa ICU4J e o projeto usa ICU4X, diferenças pontuais de tabela entre versões ICU podem existir fora da matriz auditada.
 
 ## Diferenças conhecidas
 

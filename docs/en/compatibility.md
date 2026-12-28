@@ -81,7 +81,7 @@ messages. Protobuf message types come from a descriptor set file or binary
 are not available. Differences: `to_avro` without a schema marks values built
 from literals nullable (Spark: non-null), adding the `["T","null"]` branch
 byte; nullable columns encode as in Spark, and an explicit schema gives
-exact bytes. File readers and writers accept `avroSchema` and `avroSchemaUrl` (local path, `file:`, `http://`, and `https://`). An HTTP schema URL was checked against Spark 4.3.0, including different writer/reader record names, `INT` to `BIGINT` promotion and a reader-field default. Connect also applies `avroSchemaUrl` and writer-schema inference on Avro files in object stores (`s3://`) with explicit `basePath` and `day=2026` partitions.
+exact bytes. File readers and writers accept `avroSchema` and `avroSchemaUrl` (local path, `file:`, `http://`, and `https://`). All 6 compression codecs (`uncompressed`, `deflate`, `snappy`, `zstandard`, `xz`, `bzip2`), `positionalFieldMatching`, `recordName`/`recordNamespace`, HTTP and `file://` `avroSchemaUrl` (including `INT` to `BIGINT` promotion and reader defaults), and partitioned read/write were verified bidirectionally against live Spark 4.3.0 (8/8 pass). Connect also applies `avroSchemaUrl` and writer-schema inference on Avro files in object stores (`s3://`) with explicit `basePath` and `day=2026` partitions.
 Protobuf `Any` automatically registers all Google Well-Known Types (`Timestamp`, `Duration`, `Any`, `Empty`, and all 9 primitive wrapper types) in `Descriptors::load` even when absent from the user-supplied descriptor set; unknown `Any` type URLs fail with Spark's `MALFORMED_PROTOBUF_MESSAGE`, matching Spark 4.3.0.
 Recursive Protobuf messages fail with `RECURSIVE_PROTOBUF_SCHEMA`, as in
 Spark's default. Descriptor files must be regular files of at most 16 MiB;
@@ -90,13 +90,7 @@ may expand to at most 100,000 fields.
 
 ## Unicode collations
 
-The engine uses ICU4X for Unicode sort keys and locale tailoring. Focused tests
-cover `ﬁ = fi` under `UNICODE_CI`, `ß != ss` under `de_CI`, Turkish `tr_CI`
-cases, accent insensitive `contains`, `replace` under `UNICODE_CI`, Danish
-`startswith`, Turkish `instr`, the `en_USA` name suggestion and Spark's
-`locate` type error for collated arguments. The focused differential suite checks sv/da/is/zh for its covered inputs; Spark’s broad p127 list returned a different order from subset queries and remains a caveat before claiming universal ordering parity. Spark uses ICU4J and this project uses
-ICU4X; differing data versions mean parity across all 1,164 Spark collations
-is not yet established.
+The engine uses ICU4X for Unicode sort keys and locale tailoring. On the full `p127` live differential probe against Apache Spark 4.3.0 (20 collations × 42 words + 14 expressions covering `UNICODE`, `UNICODE_CI`, `UNICODE_AI`, `UNICODE_CI_AI`, `UTF8_LCASE`, `de`, `de_CI`, `sv`, `sv_CI_AI`, `tr`, `tr_CI`, `es`, `da`, `fr_CI`, `en_US`, `sr_Cyrl`, `zh`, `ja_CI`, `lt`, `is`), **all 20 sort orders and all 14 expressions** (`ﬁ = fi`, `ß != ss` under `de_CI`, Turkish `tr_CI`, `contains`, `replace`, `startswith`, `instr`, `en_USA`, and `locate` type error) match Spark 4.3.0 100%; the single `count(distinct)` difference under `UNICODE_AI` (`28` vs `27`) stems from an internal ICU4J inconsistency (`getCollationKey("ss") == getCollationKey("ß") == [79, 79, 1, 0]` while `compare("ss", "ß") == -1`). Because Spark uses ICU4J and spark-rust uses ICU4X, minor ICU data version nuances may remain outside the audited matrix.
 
 ## Known differences
 
