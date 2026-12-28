@@ -24823,12 +24823,15 @@ pub enum CommitAttempt {
 pub struct WriteCommitGuard {
     commit_id: String,
     owner: String,
+    expires_at_ms: u64,
+    generation: u64,
 }
 
 #[derive(Debug)]
 struct CommitLockRecord {
     owner: String,
     expires_at_ms: u64,
+    generation: u64,
 }
 
 impl CommitLockRecord {
@@ -24836,6 +24839,7 @@ impl CommitLockRecord {
         serde_json::json!({
             "owner": self.owner,
             "expires_at_ms": self.expires_at_ms,
+            "generation": self.generation,
         })
         .to_string()
         .into_bytes()
@@ -24846,6 +24850,7 @@ impl CommitLockRecord {
         Some(Self {
             owner: v.get("owner")?.as_str()?.to_owned(),
             expires_at_ms: v.get("expires_at_ms")?.as_u64()?,
+            generation: v.get("generation").and_then(|g| g.as_u64()).unwrap_or(1),
         })
     }
 }
@@ -24853,6 +24858,7 @@ impl CommitLockRecord {
 #[derive(Debug)]
 struct PendingCommitManifest {
     commit_id: String,
+    owner: String,
     format: String,
     files: Vec<String>,
     staged_dir: Option<String>,
@@ -24863,6 +24869,7 @@ impl PendingCommitManifest {
     fn to_json_bytes(&self) -> Vec<u8> {
         serde_json::json!({
             "commit_id": self.commit_id,
+            "owner": self.owner,
             "format": self.format,
             "files": self.files,
             "staged_dir": self.staged_dir,
@@ -24882,6 +24889,11 @@ impl PendingCommitManifest {
             .collect();
         Some(Self {
             commit_id: v.get("commit_id")?.as_str()?.to_owned(),
+            owner: v
+                .get("owner")
+                .and_then(|s| s.as_str())
+                .unwrap_or_default()
+                .to_owned(),
             format: v.get("format")?.as_str()?.to_owned(),
             files,
             staged_dir: v
@@ -25265,13 +25277,205 @@ impl WriteCommitLedger {
         &self,
         runtime: &Arc<datafusion::execution::runtime_env::RuntimeEnv>,
         commit_id: &str,
+        expected_owner: Option<&str>,
     ) {
+        if let Some(owner) = expected_owner {
+            if let Some(current) = self.read_pending(runtime, commit_id).await {
+                if !current.owner.is_empty() && current.owner != owner {
+                    return;
+                }
+            }
+        }
         let pending = self.pending_path(commit_id);
         if self.remote {
             let _ = spark_object_store::delete_one(runtime, &pending).await;
         } else {
             let _ = std::fs::remove_file(&pending);
         }
+    }
+
+    async fn cleanup_staging_dir(
+        &self,
+        runtime: &Arc<datafusion::execution::runtime_env::RuntimeEnv>,
+        staged_dir: &str,
+    ) {
+        if self.remote {
+            let _ = spark_object_store::delete_all(runtime, staged_dir).await;
+        } else {
+            let staged_path = std::path::Path::new(staged_dir);
+            let _ = std::fs::remove_dir_all(staged_path);
+            if let Some(tmp_parent) = staged_path.parent() {
+                let _ = std::fs::remove_dir(tmp_parent);
+            }
+        }
+    }
+
+    /// Verify that `guard` still exclusively holds a live, non-expired lease
+    /// and that `commit_id` has not already been finalized by another writer.
+    pub async fn verify_active_lease(
+        &self,
+        runtime: &Arc<datafusion::execution::runtime_env::RuntimeEnv>,
+        guard: &WriteCommitGuard,
+    ) -> Result<()> {
+        if guard.commit_id.trim().is_empty() {
+            return Ok(());
+        }
+        if self.is_committed(runtime, &guard.commit_id).await {
+            return Err(DataFusionError::Execution(format!(
+                "write commit lease fenced: commit_id={} was already committed by another writer",
+                guard.commit_id
+            )));
+        }
+        let now = now_epoch_ms();
+        if now >= guard.expires_at_ms {
+            return Err(DataFusionError::Execution(format!(
+                "write commit lease expired for commit_id={} (owner={}, generation={})",
+                guard.commit_id, guard.owner, guard.generation
+            )));
+        }
+        let Some(current) = self.read_lock(runtime, &guard.commit_id).await else {
+            return Err(DataFusionError::Execution(format!(
+                "write commit lease lost: lock missing for commit_id={}",
+                guard.commit_id
+            )));
+        };
+        if current.owner != guard.owner || current.generation != guard.generation {
+            return Err(DataFusionError::Execution(format!(
+                "write commit lease fenced: commit_id={} lock now owned by {} (generation={}), expected {} (generation={})",
+                guard.commit_id,
+                current.owner,
+                current.generation,
+                guard.owner,
+                guard.generation
+            )));
+        }
+        if now >= current.expires_at_ms {
+            return Err(DataFusionError::Execution(format!(
+                "write commit lease expired for commit_id={} (owner={}, generation={})",
+                guard.commit_id, guard.owner, guard.generation
+            )));
+        }
+        Ok(())
+    }
+
+    /// Atomically renew an active lease for a healthy long-running write.
+    /// Fails if the lease has already expired or been reclaimed by another writer.
+    pub async fn renew_lease(
+        &self,
+        runtime: &Arc<datafusion::execution::runtime_env::RuntimeEnv>,
+        guard: &mut WriteCommitGuard,
+    ) -> Result<()> {
+        if guard.commit_id.trim().is_empty() {
+            return Ok(());
+        }
+        self.verify_active_lease(runtime, guard).await?;
+        let new_expires = now_epoch_ms().saturating_add(self.lease_ttl_ms);
+        let updated = CommitLockRecord {
+            owner: guard.owner.clone(),
+            expires_at_ms: new_expires,
+            generation: guard.generation,
+        };
+        let lock = self.lock_path(&guard.commit_id);
+        if self.remote {
+            let (bytes, version) = spark_object_store::get_bytes_with_version(runtime, &lock, 64 * 1024)
+                .await
+                .map_err(|_| {
+                    DataFusionError::Execution(format!(
+                        "write commit lease lost during renew for commit_id={}",
+                        guard.commit_id
+                    ))
+                })?;
+            let current = CommitLockRecord::from_json_bytes(&bytes).ok_or_else(|| {
+                DataFusionError::Execution(format!(
+                    "write commit lease corrupted during renew for commit_id={}",
+                    guard.commit_id
+                ))
+            })?;
+            if current.owner != guard.owner
+                || current.generation != guard.generation
+                || now_epoch_ms() >= current.expires_at_ms
+            {
+                return Err(DataFusionError::Execution(format!(
+                    "write commit lease fenced during renew for commit_id={}",
+                    guard.commit_id
+                )));
+            }
+            let ok = spark_object_store::put_if_match(
+                runtime,
+                &lock,
+                updated.to_json_bytes(),
+                version,
+            )
+            .await?;
+            if !ok {
+                return Err(DataFusionError::Execution(format!(
+                    "write commit lease fenced during conditional renew for commit_id={}",
+                    guard.commit_id
+                )));
+            }
+        } else {
+            use std::io::{Read, Seek, SeekFrom, Write};
+            let path = std::path::Path::new(&lock);
+            let mut file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(path)
+                .map_err(|e| {
+                    DataFusionError::Execution(format!(
+                        "write commit lease lost during renew for commit_id={}: {e}",
+                        guard.commit_id
+                    ))
+                })?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let fd_meta = file.metadata().map_err(|e| {
+                    DataFusionError::Execution(format!("lease renew metadata failed: {e}"))
+                })?;
+                let path_meta = std::fs::metadata(path).map_err(|e| {
+                    DataFusionError::Execution(format!(
+                        "write commit lease lost during renew for commit_id={}: {e}",
+                        guard.commit_id
+                    ))
+                })?;
+                if fd_meta.ino() != path_meta.ino() || fd_meta.dev() != path_meta.dev() {
+                    return Err(DataFusionError::Execution(format!(
+                        "write commit lease fenced: lock file replaced for commit_id={}",
+                        guard.commit_id
+                    )));
+                }
+            }
+            let mut buf = Vec::new();
+            file.read_to_end(&mut buf).map_err(|e| {
+                DataFusionError::Execution(format!("could not read commit lock during renew: {e}"))
+            })?;
+            let current = CommitLockRecord::from_json_bytes(&buf).ok_or_else(|| {
+                DataFusionError::Execution(format!(
+                    "write commit lease corrupted during renew for commit_id={}",
+                    guard.commit_id
+                ))
+            })?;
+            if current.owner != guard.owner
+                || current.generation != guard.generation
+                || now_epoch_ms() >= current.expires_at_ms
+            {
+                return Err(DataFusionError::Execution(format!(
+                    "write commit lease fenced during renew for commit_id={}",
+                    guard.commit_id
+                )));
+            }
+            file.seek(SeekFrom::Start(0)).and_then(|_| {
+                file.set_len(0)?;
+                file.write_all(&updated.to_json_bytes())?;
+                file.sync_all()
+            })
+            .map_err(|e| {
+                DataFusionError::Execution(format!("could not update commit lock during renew: {e}"))
+            })?;
+        }
+        guard.expires_at_ms = new_expires;
+        self.verify_active_lease(runtime, guard).await?;
+        Ok(())
     }
 
     /// Clean up any uncommitted published files recorded by an earlier attempt
@@ -25305,7 +25509,7 @@ impl WriteCommitLedger {
                 let _ = std::fs::remove_dir_all(staged);
             }
         }
-        self.remove_pending(runtime, commit_id).await;
+        self.remove_pending(runtime, commit_id, None).await;
         Ok(())
     }
 
@@ -25320,6 +25524,8 @@ impl WriteCommitLedger {
             return Ok(CommitAttempt::Acquired(WriteCommitGuard {
                 commit_id: String::new(),
                 owner: uuid_v4_string(),
+                expires_at_ms: u64::MAX,
+                generation: 1,
             }));
         }
         if self.is_committed(runtime, commit_id).await {
@@ -25328,13 +25534,16 @@ impl WriteCommitLedger {
         let owner = uuid_v4_string();
         let deadline = now_epoch_ms().saturating_add(self.wait_timeout_ms);
         let mut backoff_ms = 20u64;
+        let mut next_generation = 1u64;
         loop {
             if self.is_committed(runtime, commit_id).await {
                 return Ok(CommitAttempt::AlreadyCommitted);
             }
+            let expires_at_ms = now_epoch_ms().saturating_add(self.lease_ttl_ms);
             let record = CommitLockRecord {
                 owner: owner.clone(),
-                expires_at_ms: now_epoch_ms().saturating_add(self.lease_ttl_ms),
+                expires_at_ms,
+                generation: next_generation,
             };
             if self.try_create_lock(runtime, commit_id, &record).await? {
                 // Re-check commit marker after acquiring lock in case a peer
@@ -25350,11 +25559,14 @@ impl WriteCommitLedger {
                 return Ok(CommitAttempt::Acquired(WriteCommitGuard {
                     commit_id: commit_id.to_owned(),
                     owner,
+                    expires_at_ms,
+                    generation: next_generation,
                 }));
             }
             // Another writer holds the lock. Check whether its lease expired.
             if let Some(existing) = self.read_lock(runtime, commit_id).await {
                 if now_epoch_ms() > existing.expires_at_ms {
+                    next_generation = existing.generation.saturating_add(1);
                     self.release_lock(runtime, commit_id, Some(&existing.owner))
                         .await;
                     continue;
@@ -25370,12 +25582,15 @@ impl WriteCommitLedger {
         }
     }
 
-    /// Two-phase promotion under an active [`WriteCommitGuard`]:
-    /// 1. Records all staged relative file paths in `<commit_id>.pending.json`
-    ///    *before* publishing a single file into `<target>`.
-    /// 2. Promotes staged files into `<target>` and cleans up `staged_dir`.
-    /// 3. Atomically records `<commit_id>.json`, removes `.pending.json`, and
-    ///    releases `.lock`.
+    /// Two-phase fenced promotion under an active [`WriteCommitGuard`]:
+    /// 1. Verifies the writer still holds an unexpired lease and no peer has committed.
+    /// 2. Records all staged relative file paths in `<commit_id>.pending.json`
+    ///    *before* publishing a single file into `<target>`, then re-verifies the lease.
+    /// 3. Promotes staged files one-by-one into `<target>`, re-verifying the lease
+    ///    before every file so a stalled writer whose lease expired is fenced before
+    ///    polluting `<target>`.
+    /// 4. Exclusively creates `<commit_id>.json` (`O_CREAT|O_EXCL` / `PutMode::Create`),
+    ///    removes its own `.pending.json`, and releases its `.lock`.
     pub async fn promote_and_commit(
         &self,
         runtime: &Arc<datafusion::execution::runtime_env::RuntimeEnv>,
@@ -25383,6 +25598,12 @@ impl WriteCommitLedger {
         format: &str,
         staged_dir: &str,
     ) -> Result<()> {
+        // Fencing Check 1: never publish or overwrite `.pending.json` if lease was lost/expired.
+        if let Err(err) = self.verify_active_lease(runtime, &guard).await {
+            self.cleanup_staging_dir(runtime, staged_dir).await;
+            return Err(err);
+        }
+
         let files = if self.remote {
             spark_object_store::list_relative(runtime, staged_dir).await?
         } else {
@@ -25404,10 +25625,16 @@ impl WriteCommitLedger {
             .collect();
 
         if !guard.commit_id.is_empty() {
+            // Fencing Check 1b right before writing `.pending.json`.
+            if let Err(err) = self.verify_active_lease(runtime, &guard).await {
+                self.cleanup_staging_dir(runtime, staged_dir).await;
+                return Err(err);
+            }
             let manifest = PendingCommitManifest {
                 commit_id: guard.commit_id.clone(),
+                owner: guard.owner.clone(),
                 format: format.to_owned(),
-                files: data_files,
+                files: data_files.clone(),
                 staged_dir: Some(staged_dir.to_owned()),
                 created_at_ms: now_epoch_ms(),
             };
@@ -25416,44 +25643,141 @@ impl WriteCommitLedger {
                     .await;
                 return Err(err);
             }
+            // Fencing Check 2: confirm lease is still ours after recording `.pending.json`
+            // and before moving a single file into `<target>`.
+            if let Err(err) = self.verify_active_lease(runtime, &guard).await {
+                self.remove_pending(runtime, &guard.commit_id, Some(&guard.owner))
+                    .await;
+                self.cleanup_staging_dir(runtime, staged_dir).await;
+                return Err(err);
+            }
         }
 
-        let promote_res = if self.remote {
-            let res = spark_object_store::promote(runtime, staged_dir, &self.root, None, None).await;
-            let _ = spark_object_store::delete_all(runtime, staged_dir).await;
-            res
-        } else {
-            let staged_path = std::path::Path::new(staged_dir);
-            let target_root = std::path::Path::new(&self.root);
-            let res = promote_staged_output(staged_path, target_root).map_err(|e| {
-                DataFusionError::Execution(format!(
-                    "could not promote staged commit output to {}: {e}",
-                    target_root.display()
-                ))
-            });
-            let _ = std::fs::remove_dir_all(staged_path);
-            if let Some(tmp_parent) = staged_path.parent() {
-                let _ = std::fs::remove_dir(tmp_parent);
+        // Promote staged files one-by-one with lease fencing before each file.
+        let mut promoted_files: Vec<String> = Vec::with_capacity(files.len());
+        let promote_res: Result<()> = async {
+            if self.remote {
+                for rel in &files {
+                    self.verify_active_lease(runtime, &guard).await?;
+                    spark_object_store::rename_relative(runtime, staged_dir, &self.root, rel)
+                        .await?;
+                    promoted_files.push(rel.clone());
+                }
+            } else {
+                let staged_path = std::path::Path::new(staged_dir);
+                let target_root = std::path::Path::new(&self.root);
+                std::fs::create_dir_all(target_root).map_err(|e| {
+                    DataFusionError::Execution(format!(
+                        "could not create commit target directory {}: {e}",
+                        target_root.display()
+                    ))
+                })?;
+                for rel in &files {
+                    self.verify_active_lease(runtime, &guard).await?;
+                    let src = staged_path.join(rel);
+                    let dst = target_root.join(rel);
+                    if let Some(parent) = dst.parent() {
+                        std::fs::create_dir_all(parent).map_err(|e| {
+                            DataFusionError::Execution(format!(
+                                "could not create target parent {}: {e}",
+                                parent.display()
+                            ))
+                        })?;
+                    }
+                    if let Err(rename_err) = std::fs::rename(&src, &dst) {
+                        std::fs::copy(&src, &dst).map_err(|copy_err| {
+                            DataFusionError::Execution(format!(
+                                "could not promote staged file {} to {}: {rename_err}; copy fallback failed: {copy_err}",
+                                src.display(),
+                                dst.display()
+                            ))
+                        })?;
+                        let _ = std::fs::remove_file(&src);
+                    }
+                    promoted_files.push(rel.clone());
+                }
             }
-            res
-        };
+            Ok(())
+        }
+        .await;
+
+        self.cleanup_staging_dir(runtime, staged_dir).await;
 
         if let Err(err) = promote_res {
-            // Leave `.pending.json` intact so a subsequent retry purges any
-            // partially promoted files before re-running.
+            // If we got fenced mid-promotion, remove only any files WE just
+            // promoted that are not `_SUCCESS` so we never leave partial debris,
+            // while leaving any peer's lock/commit untouched.
+            if self.verify_active_lease(runtime, &guard).await.is_err() {
+                for rel in &promoted_files {
+                    if rel == "_SUCCESS" || rel.ends_with("/_SUCCESS") {
+                        continue;
+                    }
+                    if self.remote {
+                        let _ = spark_object_store::delete_one(
+                            runtime,
+                            &format!("{}/{}", self.root, rel),
+                        )
+                        .await;
+                    } else {
+                        let _ = std::fs::remove_file(std::path::Path::new(&self.root).join(rel));
+                    }
+                }
+                self.remove_pending(runtime, &guard.commit_id, Some(&guard.owner))
+                    .await;
+                return Err(err);
+            }
+            // Still own the lock (genuine IO error): leave `.pending.json`
+            // intact so a subsequent retry cleans up and replays cleanly.
             self.release_lock(runtime, &guard.commit_id, Some(&guard.owner))
                 .await;
             return Err(err);
         }
 
-        if let Err(err) = self.record_commit(runtime, &guard.commit_id, format).await {
-            // Leave `.pending.json` intact so a retry cleans up the published
-            // files and replays cleanly.
-            self.release_lock(runtime, &guard.commit_id, Some(&guard.owner))
+        // Fencing Check 3: verify lease one final time and atomically create `<commit_id>.json`
+        // exclusively (`O_CREAT|O_EXCL` / `PutMode::Create`).
+        if let Err(err) = self.verify_active_lease(runtime, &guard).await {
+            for rel in &data_files {
+                if self.remote {
+                    let _ = spark_object_store::delete_one(
+                        runtime,
+                        &format!("{}/{}", self.root, rel),
+                    )
+                    .await;
+                } else {
+                    let _ = std::fs::remove_file(std::path::Path::new(&self.root).join(rel));
+                }
+            }
+            self.remove_pending(runtime, &guard.commit_id, Some(&guard.owner))
                 .await;
             return Err(err);
         }
-        self.remove_pending(runtime, &guard.commit_id).await;
+
+        let created = match self
+            .try_record_commit_exclusive(runtime, &guard.commit_id, &guard.owner, format)
+            .await
+        {
+            Ok(created) => created,
+            Err(err) => {
+                // Leave `.pending.json` intact so a retry cleans up the published
+                // files and replays cleanly.
+                self.release_lock(runtime, &guard.commit_id, Some(&guard.owner))
+                    .await;
+                return Err(err);
+            }
+        };
+        if !created {
+            // Another writer won the exclusive commit marker creation.
+            self.remove_pending(runtime, &guard.commit_id, Some(&guard.owner))
+                .await;
+            self.release_lock(runtime, &guard.commit_id, Some(&guard.owner))
+                .await;
+            return Err(DataFusionError::Execution(format!(
+                "write commit lease fenced: commit marker for commit_id={} already exists",
+                guard.commit_id
+            )));
+        }
+        self.remove_pending(runtime, &guard.commit_id, Some(&guard.owner))
+            .await;
         self.release_lock(runtime, &guard.commit_id, Some(&guard.owner))
             .await;
         Ok(())
@@ -25467,38 +25791,34 @@ impl WriteCommitLedger {
         staged_dir: Option<&str>,
     ) {
         if let Some(staged) = staged_dir {
-            if self.remote {
-                let _ = spark_object_store::delete_all(runtime, staged).await;
-            } else {
-                let staged_path = std::path::Path::new(staged);
-                let _ = std::fs::remove_dir_all(staged_path);
-                if let Some(tmp_parent) = staged_path.parent() {
-                    let _ = std::fs::remove_dir(tmp_parent);
-                }
-            }
+            self.cleanup_staging_dir(runtime, staged).await;
         }
         self.release_lock(runtime, &guard.commit_id, Some(&guard.owner))
             .await;
     }
 
-    pub async fn record_commit(
+    async fn try_record_commit_exclusive(
         &self,
         runtime: &Arc<datafusion::execution::runtime_env::RuntimeEnv>,
         commit_id: &str,
+        owner: &str,
         format: &str,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         if commit_id.trim().is_empty() {
-            return Ok(());
+            return Ok(true);
         }
         let now_ms = now_epoch_ms();
-        let payload = format!(
-            "{{\"commit_id\":\"{}\",\"format\":\"{}\",\"committed_at_ms\":{now_ms}}}\n",
-            Self::sanitize_id(commit_id),
-            format
-        );
+        let payload = serde_json::json!({
+            "commit_id": Self::sanitize_id(commit_id),
+            "owner": owner,
+            "format": format,
+            "committed_at_ms": now_ms,
+        })
+        .to_string()
+        .into_bytes();
         let marker = self.marker_path(commit_id);
         if self.remote {
-            spark_object_store::put(runtime, &marker, payload.into_bytes()).await
+            spark_object_store::put_if_not_exists(runtime, &marker, payload).await
         } else {
             let path = std::path::Path::new(&marker);
             if let Some(parent) = path.parent() {
@@ -25509,22 +25829,43 @@ impl WriteCommitLedger {
                     ))
                 })?;
             }
-            let tmp = path.with_extension(format!("json.{}.tmp", uuid_v4_string()));
-            std::fs::write(&tmp, payload.as_bytes()).map_err(|e| {
-                DataFusionError::Execution(format!(
-                    "could not write commit ledger marker {}: {e}",
-                    tmp.display()
-                ))
-            })?;
-            std::fs::rename(&tmp, path).map_err(|e| {
-                let _ = std::fs::remove_file(&tmp);
-                DataFusionError::Execution(format!(
-                    "could not commit ledger marker {}: {e}",
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)
+            {
+                Ok(mut file) => {
+                    use std::io::Write;
+                    file.write_all(&payload)
+                        .and_then(|_| file.sync_all())
+                        .map_err(|e| {
+                            let _ = std::fs::remove_file(path);
+                            DataFusionError::Execution(format!(
+                                "could not write commit ledger marker {}: {e}",
+                                path.display()
+                            ))
+                        })?;
+                    Ok(true)
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+                Err(e) => Err(DataFusionError::Execution(format!(
+                    "could not create commit ledger marker {}: {e}",
                     path.display()
-                ))
-            })?;
-            Ok(())
+                ))),
+            }
         }
+    }
+
+    pub async fn record_commit(
+        &self,
+        runtime: &Arc<datafusion::execution::runtime_env::RuntimeEnv>,
+        commit_id: &str,
+        format: &str,
+    ) -> Result<()> {
+        let _ = self
+            .try_record_commit_exclusive(runtime, commit_id, "", format)
+            .await?;
+        Ok(())
     }
 }
 
@@ -25596,6 +25937,7 @@ mod write_commit_ledger_tests {
                 &runtime,
                 &PendingCommitManifest {
                     commit_id: commit_id.to_owned(),
+                    owner: "dead-worker".to_owned(),
                     format: "parquet".to_owned(),
                     files: vec!["part-00000-crashed-attempt.parquet".to_owned()],
                     staged_dir: None,
@@ -25611,6 +25953,7 @@ mod write_commit_ledger_tests {
                 &CommitLockRecord {
                     owner: "dead-worker".to_owned(),
                     expires_at_ms: now_epoch_ms().saturating_sub(100),
+                    generation: 1,
                 },
             )
             .await
@@ -25714,6 +26057,7 @@ mod write_commit_ledger_tests {
                 &runtime,
                 &PendingCommitManifest {
                     commit_id: commit_id.to_owned(),
+                    owner: "crashed-leader".to_owned(),
                     format: "parquet".to_owned(),
                     files: vec!["part-00000-orphan.parquet".to_owned()],
                     staged_dir: None,
@@ -25730,6 +26074,7 @@ mod write_commit_ledger_tests {
                     &CommitLockRecord {
                         owner: "crashed-leader".to_owned(),
                         expires_at_ms: now_epoch_ms().saturating_sub(100),
+                        generation: 1,
                     },
                 )
                 .await
@@ -25756,6 +26101,7 @@ mod write_commit_ledger_tests {
                     &CommitLockRecord {
                         owner: "peer".to_owned(),
                         expires_at_ms: now_epoch_ms() + 60_000,
+                        generation: 2,
                     },
                 )
                 .await
@@ -25779,5 +26125,232 @@ mod write_commit_ledger_tests {
             ledger.begin_commit(&runtime, commit_id).await.unwrap(),
             CommitAttempt::AlreadyCommitted
         ));
+    }
+
+    #[tokio::test]
+    async fn expired_lease_fences_slow_writer_when_retry_commits_first() {
+        let session = NativeSession::new();
+        let dir = std::env::temp_dir().join(format!("spark_rust_fence_after_{}", uuid_v4_string()));
+        let dir_str = dir.to_string_lossy().into_owned();
+        let runtime = session.session_state().runtime_env().clone();
+        let ledger = WriteCommitLedger::for_path(&dir_str).with_timeouts(60, 5_000);
+        let commit_id = "op-expired-lease-after";
+
+        // Writer A acquires lease and begins a slow staged write.
+        let guard_a = match ledger.begin_commit(&runtime, commit_id).await.unwrap() {
+            CommitAttempt::Acquired(g) => g,
+            CommitAttempt::AlreadyCommitted => panic!("expected fresh lease for A"),
+        };
+        let staged_a = ledger.staging_dir_for(&guard_a);
+        std::fs::create_dir_all(&staged_a).unwrap();
+        std::fs::write(
+            std::path::Path::new(&staged_a).join("part-00000-writer-a.parquet"),
+            b"stale-writer-a-payload",
+        )
+        .unwrap();
+
+        // Simulate Writer A stalling past its lease TTL.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+        // Writer B reclaims the expired lease, stages its own output, and commits.
+        let guard_b = match ledger.begin_commit(&runtime, commit_id).await.unwrap() {
+            CommitAttempt::Acquired(g) => g,
+            CommitAttempt::AlreadyCommitted => panic!("expected reclaimed lease for B"),
+        };
+        assert_eq!(guard_b.generation, guard_a.generation + 1);
+        let staged_b = ledger.staging_dir_for(&guard_b);
+        std::fs::create_dir_all(&staged_b).unwrap();
+        std::fs::write(
+            std::path::Path::new(&staged_b).join("part-00000-writer-b.parquet"),
+            b"winning-writer-b-payload",
+        )
+        .unwrap();
+        ledger
+            .promote_and_commit(&runtime, guard_b, "parquet", &staged_b)
+            .await
+            .expect("writer B must commit cleanly");
+
+        // Now stalled Writer A wakes up and attempts to publish its staged output.
+        let err = ledger
+            .promote_and_commit(&runtime, guard_a, "parquet", &staged_a)
+            .await
+            .expect_err("stale writer A must be fenced and prevented from publishing");
+        assert!(
+            err.to_string().contains("fenced") || err.to_string().contains("expired"),
+            "unexpected error: {err}"
+        );
+
+        // Verify ONLY Writer B's single complete output exists in `<target>`.
+        assert!(!dir.join("part-00000-writer-a.parquet").exists());
+        assert!(!std::path::Path::new(&staged_a).exists());
+        assert_eq!(
+            std::fs::read(dir.join("part-00000-writer-b.parquet")).unwrap(),
+            b"winning-writer-b-payload"
+        );
+        let pq_files: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().extension().is_some_and(|ext| ext == "parquet"))
+            .collect();
+        assert_eq!(pq_files.len(), 1, "only Writer B output must be published");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn expired_lease_fences_slow_writer_while_retry_is_in_flight() {
+        let session = NativeSession::new();
+        let dir =
+            std::env::temp_dir().join(format!("spark_rust_fence_inflight_{}", uuid_v4_string()));
+        let dir_str = dir.to_string_lossy().into_owned();
+        let runtime = session.session_state().runtime_env().clone();
+        let ledger = WriteCommitLedger::for_path(&dir_str).with_timeouts(80, 5_000);
+        let commit_id = "op-expired-lease-inflight";
+
+        // Writer A acquires lease and stages output, then stalls past TTL.
+        let guard_a = match ledger.begin_commit(&runtime, commit_id).await.unwrap() {
+            CommitAttempt::Acquired(g) => g,
+            CommitAttempt::AlreadyCommitted => panic!("expected lease for A"),
+        };
+        let staged_a = ledger.staging_dir_for(&guard_a);
+        std::fs::create_dir_all(&staged_a).unwrap();
+        std::fs::write(
+            std::path::Path::new(&staged_a).join("part-00000-writer-a.parquet"),
+            b"stale-writer-a",
+        )
+        .unwrap();
+
+        tokio::time::sleep(std::time::Duration::from_millis(110)).await;
+
+        // Writer B reclaims the lock and is STILL IN FLIGHT (has not committed yet).
+        let mut guard_b = match ledger.begin_commit(&runtime, commit_id).await.unwrap() {
+            CommitAttempt::Acquired(g) => g,
+            CommitAttempt::AlreadyCommitted => panic!("expected lease for B"),
+        };
+        let staged_b = ledger.staging_dir_for(&guard_b);
+        std::fs::create_dir_all(&staged_b).unwrap();
+        std::fs::write(
+            std::path::Path::new(&staged_b).join("part-00000-writer-b.parquet"),
+            b"winning-writer-b",
+        )
+        .unwrap();
+
+        // Writer A wakes up while Writer B holds the lock: A must be fenced without
+        // publishing anything OR disturbing B's active lock.
+        let err = ledger
+            .promote_and_commit(&runtime, guard_a, "parquet", &staged_a)
+            .await
+            .expect_err("stale writer A must be fenced while B holds lock");
+        assert!(
+            err.to_string().contains("fenced") || err.to_string().contains("expired"),
+            "unexpected error: {err}"
+        );
+        assert!(!dir.join("part-00000-writer-a.parquet").exists());
+
+        // Healthy Writer B can renew its active lease and commit cleanly.
+        ledger
+            .renew_lease(&runtime, &mut guard_b)
+            .await
+            .expect("active owner B can renew lease");
+        ledger
+            .promote_and_commit(&runtime, guard_b, "parquet", &staged_b)
+            .await
+            .expect("writer B commits after fencing A");
+
+        let pq_files: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().extension().is_some_and(|ext| ext == "parquet"))
+            .collect();
+        assert_eq!(pq_files.len(), 1);
+        assert_eq!(
+            std::fs::read(dir.join("part-00000-writer-b.parquet")).unwrap(),
+            b"winning-writer-b"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn expired_lease_fences_slow_writer_on_object_store_s3() {
+        use object_store::memory::InMemory;
+        let store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+        let session = NativeSession::new();
+        session
+            .session_state()
+            .runtime_env()
+            .register_object_store(
+                &url::Url::parse("s3://fence-bucket").unwrap(),
+                Arc::clone(&store),
+            );
+        let runtime = session.session_state().runtime_env().clone();
+        let root = "s3://fence-bucket/out";
+        let ledger = WriteCommitLedger::for_path(root).with_timeouts(70, 5_000);
+        let commit_id = "s3-fence-1";
+
+        let mut guard_a = match ledger.begin_commit(&runtime, commit_id).await.unwrap() {
+            CommitAttempt::Acquired(g) => g,
+            CommitAttempt::AlreadyCommitted => panic!("expected lease for A"),
+        };
+        let staged_a = ledger.staging_dir_for(&guard_a);
+        spark_object_store::put(
+            &runtime,
+            &format!("{staged_a}/part-00000-writer-a.parquet"),
+            b"stale-s3-a".to_vec(),
+        )
+        .await
+        .unwrap();
+
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+        let mut guard_b = match ledger.begin_commit(&runtime, commit_id).await.unwrap() {
+            CommitAttempt::Acquired(g) => g,
+            CommitAttempt::AlreadyCommitted => panic!("expected lease for B"),
+        };
+        let staged_b = ledger.staging_dir_for(&guard_b);
+        spark_object_store::put(
+            &runtime,
+            &format!("{staged_b}/part-00000-writer-b.parquet"),
+            b"winner-s3-b".to_vec(),
+        )
+        .await
+        .unwrap();
+
+        // Stale A cannot renew and cannot publish on S3.
+        assert!(ledger.renew_lease(&runtime, &mut guard_a).await.is_err());
+        assert!(
+            ledger
+                .promote_and_commit(&runtime, guard_a, "parquet", &staged_a)
+                .await
+                .is_err()
+        );
+        assert!(
+            !spark_object_store::exists(&runtime, &format!("{root}/part-00000-writer-a.parquet"))
+                .await
+                .unwrap()
+        );
+
+        // Active B renews via conditional PutMode::Update and commits cleanly.
+        ledger
+            .renew_lease(&runtime, &mut guard_b)
+            .await
+            .expect("S3 conditional renew succeeds for B");
+        ledger
+            .promote_and_commit(&runtime, guard_b, "parquet", &staged_b)
+            .await
+            .expect("S3 writer B commits cleanly");
+
+        assert!(
+            spark_object_store::exists(&runtime, &format!("{root}/part-00000-writer-b.parquet"))
+                .await
+                .unwrap()
+        );
+        let published: Vec<_> = spark_object_store::list_relative(&runtime, root)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|r| !r.starts_with("_spark_rust_commits/") && !r.starts_with("_temporary/"))
+            .collect();
+        assert_eq!(published, vec!["part-00000-writer-b.parquet".to_owned()]);
     }
 }

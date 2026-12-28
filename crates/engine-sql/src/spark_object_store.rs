@@ -644,6 +644,76 @@ pub(crate) async fn put_if_not_exists(
     }
 }
 
+/// Conditional update (`If-Match` / `PutMode::Update`). Returns `Ok(true)` if
+/// the object matched `version` and was updated, `Ok(false)` if another writer
+/// modified or deleted it concurrently.
+pub(crate) async fn put_if_match(
+    runtime: &RuntimeEnv,
+    path: &str,
+    bytes: Vec<u8>,
+    version: object_store::UpdateVersion,
+) -> Result<bool> {
+    let (store, key) = resolve(runtime, path)?;
+    let opts = object_store::PutOptions::from(object_store::PutMode::Update(version));
+    match store.put_opts(&key, bytes.into(), opts).await {
+        Ok(_) => Ok(true),
+        Err(object_store::Error::Precondition { .. } | object_store::Error::NotFound { .. }) => {
+            Ok(false)
+        }
+        Err(error) => Err(store_error(error)),
+    }
+}
+
+/// Read one object together with its version metadata for conditional updates.
+pub(crate) async fn get_bytes_with_version(
+    runtime: &RuntimeEnv,
+    path: &str,
+    max_bytes: u64,
+) -> Result<(bytes::Bytes, object_store::UpdateVersion)> {
+    let (store, key) = resolve(runtime, path)?;
+    let result = object_store::ObjectStoreExt::get(store.as_ref(), &key)
+        .await
+        .map_err(store_error)?;
+    let version = object_store::UpdateVersion {
+        e_tag: result.meta.e_tag.clone(),
+        version: result.meta.version.clone(),
+    };
+    let too_big = || {
+        DataFusionError::Execution(format!(
+            "object {path:?} is over the {max_bytes} bytes limit for in-memory reads"
+        ))
+    };
+    if result.meta.size > max_bytes {
+        return Err(too_big());
+    }
+    let mut stream = result.into_stream();
+    let mut buffer = Vec::new();
+    while let Some(chunk) = futures::StreamExt::next(&mut stream).await {
+        let chunk = chunk.map_err(store_error)?;
+        if (buffer.len() + chunk.len()) as u64 > max_bytes {
+            return Err(too_big());
+        }
+        buffer.extend_from_slice(&chunk);
+    }
+    Ok((buffer.into(), version))
+}
+
+/// Move one staged object `<staged_root>/<rel>` to `<target_root>/<rel>`.
+pub(crate) async fn rename_relative(
+    runtime: &RuntimeEnv,
+    staged_root: &str,
+    target_root: &str,
+    rel: &str,
+) -> Result<()> {
+    let src = format!("{}/{}", staged_root.trim_end_matches('/'), rel);
+    let dst = format!("{}/{}", target_root.trim_end_matches('/'), rel);
+    let (store, src_key) = resolve(runtime, &src)?;
+    let (_, dst_key) = resolve(runtime, &dst)?;
+    object_store::ObjectStoreExt::rename(store.as_ref(), &src_key, &dst_key)
+        .await
+        .map_err(store_error)
+}
+
 /// Delete a single object, ignoring `NotFound`.
 pub(crate) async fn delete_one(runtime: &RuntimeEnv, path: &str) -> Result<()> {
     let (store, key) = resolve(runtime, path)?;
