@@ -22231,10 +22231,12 @@ impl NativeSession {
                         .collect::<Result<Vec<_>>>()?
                 };
                 if !cache.contains_key(&key) {
+                    // Use `max_bindings` as a bounded cache capacity (evict on
+                    // saturation) instead of rejecting queries with >10k
+                    // distinct outer values; output size remains bounded by
+                    // `max_rows` and `max_bytes`.
                     if cache.len() >= max_bindings {
-                        return Err(DataFusionError::Plan(format!(
-                            "correlated LATERAL subquery supports at most {max_bindings} distinct outer values per query"
-                        )));
+                        cache.clear();
                     }
                     let planned = Box::pin(self.sql_normalized_with_lateral(&bound)).await?;
                     right_schema.get_or_insert_with(|| planned.arrow_schema());

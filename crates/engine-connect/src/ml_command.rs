@@ -7961,45 +7961,57 @@ impl ConnectSession {
                 let model =
                     CountVectorizerModel::load(path).map_err(|e| sql_exec_err(e.to_string()))?;
                 let uid = model.uid().to_string();
-                let params =
-                    model_params_proto(model.input_col(), "label", model.output_col(), None);
+                let params = string_params_proto([
+                    ("inputCol", model.input_col()),
+                    ("outputCol", model.output_col()),
+                ]);
                 (FittedMlModel::CountVectorizer(model), uid, params)
             }
             "org.apache.spark.ml.feature.IDFModel" => {
                 let model = IDFModel::load(path).map_err(|e| sql_exec_err(e.to_string()))?;
                 let uid = model.uid().to_string();
-                let params =
-                    model_params_proto(model.input_col(), "label", model.output_col(), None);
+                let params = string_params_proto([
+                    ("inputCol", model.input_col()),
+                    ("outputCol", model.output_col()),
+                ]);
                 (FittedMlModel::IDF(model), uid, params)
             }
             "org.apache.spark.ml.feature.Word2VecModel" => {
                 let model = Word2VecModel::load(path).map_err(|e| sql_exec_err(e.to_string()))?;
                 let uid = model.uid().to_string();
-                let params =
-                    model_params_proto(model.input_col(), "label", model.output_col(), None);
+                let params = string_params_proto([
+                    ("inputCol", model.input_col()),
+                    ("outputCol", model.output_col()),
+                ]);
                 (FittedMlModel::Word2Vec(model), uid, params)
             }
             "org.apache.spark.ml.feature.MinMaxScalerModel" => {
                 let model =
                     FittedMinMaxScaler::load(path).map_err(|e| sql_exec_err(e.to_string()))?;
                 let uid = model.uid().to_string();
-                let params =
-                    model_params_proto(model.input_col(), "label", model.output_col(), None);
+                let params = string_params_proto([
+                    ("inputCol", model.input_col()),
+                    ("outputCol", model.output_col()),
+                ]);
                 (FittedMlModel::MinMaxScaler(model), uid, params)
             }
             "org.apache.spark.ml.feature.PCAModel" => {
                 let model = PCAModel::load(path).map_err(|e| sql_exec_err(e.to_string()))?;
                 let uid = model.uid().to_string();
-                let params =
-                    model_params_proto(model.input_col(), "label", model.output_col(), None);
+                let params = string_params_proto([
+                    ("inputCol", model.input_col()),
+                    ("outputCol", model.output_col()),
+                ]);
                 (FittedMlModel::PCA(model), uid, params)
             }
             "org.apache.spark.ml.feature.QuantileDiscretizerModel" => {
                 let model = QuantileDiscretizerModel::load(path)
                     .map_err(|e| sql_exec_err(e.to_string()))?;
                 let uid = model.uid().to_string();
-                let params =
-                    model_params_proto(model.input_col(), "label", model.output_col(), None);
+                let params = string_params_proto([
+                    ("inputCol", model.input_col()),
+                    ("outputCol", model.output_col()),
+                ]);
                 (FittedMlModel::QuantileDiscretizer(model), uid, params)
             }
             other => {
@@ -9539,6 +9551,17 @@ fn double_array_param_result(values: &[f64]) -> Result<proto::MlCommandResult, C
             },
         )),
     })
+}
+
+fn string_params_proto<'a>(pairs: impl IntoIterator<Item = (&'a str, &'a str)>) -> proto::MlParams {
+    let mut params = std::collections::HashMap::new();
+    for (key, value) in pairs {
+        if let Ok(literal) = scalar_to_connect_literal(ScalarValue::Utf8(Some(value.to_string())))
+        {
+            params.insert(key.to_string(), literal);
+        }
+    }
+    proto::MlParams { params }
 }
 
 fn model_params_proto(

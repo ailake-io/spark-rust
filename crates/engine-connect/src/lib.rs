@@ -18709,10 +18709,12 @@ async fn execute_correlated_lateral_join(
             let batches = match bound_results.get(&binding) {
                 Some(batches) => batches.clone(),
                 None => {
+                    // Use `max_bindings` as a bounded memoization cache (evict
+                    // on saturation) instead of rejecting queries with >10k
+                    // distinct outer values; output volume remains bounded by
+                    // `max_rows` and `max_bytes`.
                     if bound_results.len() >= max_bindings {
-                        return Err(ConnectError::UnsupportedPlan(format!(
-                            "correlated LateralJoin currently supports at most {max_bindings} distinct outer values per query"
-                        )));
+                        bound_results.clear();
                     }
                     let query = session.plan_relation(&right).await?;
                     let schema = query.arrow_schema();

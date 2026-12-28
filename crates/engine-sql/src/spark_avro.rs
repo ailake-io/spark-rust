@@ -1032,6 +1032,79 @@ pub(crate) fn retype(data: ArrayData, target: &DataType) -> Result<ArrayData> {
 }
 
 /// Spark's default Avro schema for a value of `data_type`
+/// Tightens Arrow nested field nullability for constant/literal scalar inputs
+/// so `to_avro` without an explicit schema matches Spark 4.3.0 (where literals
+/// and non-null `named_struct`/`array`/`map` literals omit redundant
+/// `["T","null"]` union branches).
+fn tighten_scalar_data_type(array: &dyn Array, data_type: &DataType) -> DataType {
+    match data_type {
+        DataType::Struct(fields) => {
+            if let Some(struct_arr) = array.as_any().downcast_ref::<StructArray>() {
+                let tightened: Vec<Arc<Field>> = fields
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, f)| {
+                        let col = struct_arr.column(idx);
+                        let nullable = col.null_count() > 0;
+                        let child_dt = tighten_scalar_data_type(col.as_ref(), f.data_type());
+                        Arc::new(Field::new(f.name(), child_dt, nullable))
+                    })
+                    .collect();
+                return DataType::Struct(tightened.into());
+            }
+            data_type.clone()
+        }
+        DataType::List(item) => {
+            if let Some(list_arr) = array.as_any().downcast_ref::<ListArray>() {
+                let vals = list_arr.values();
+                let nullable = vals.null_count() > 0;
+                let child_dt = tighten_scalar_data_type(vals.as_ref(), item.data_type());
+                return DataType::List(Arc::new(Field::new(item.name(), child_dt, nullable)));
+            }
+            data_type.clone()
+        }
+        DataType::LargeList(item) => {
+            if let Some(list_arr) = array
+                .as_any()
+                .downcast_ref::<datafusion::arrow::array::LargeListArray>()
+            {
+                let vals = list_arr.values();
+                let nullable = vals.null_count() > 0;
+                let child_dt = tighten_scalar_data_type(vals.as_ref(), item.data_type());
+                return DataType::LargeList(Arc::new(Field::new(item.name(), child_dt, nullable)));
+            }
+            data_type.clone()
+        }
+        DataType::Map(entries, sorted) => {
+            if let Some(map_arr) = array.as_any().downcast_ref::<MapArray>() {
+                if let DataType::Struct(kv) = entries.data_type() {
+                    if kv.len() == 2 {
+                        let keys = map_arr.keys();
+                        let vals = map_arr.values();
+                        let key_dt = tighten_scalar_data_type(keys.as_ref(), kv[0].data_type());
+                        let val_dt = tighten_scalar_data_type(vals.as_ref(), kv[1].data_type());
+                        let val_nullable = vals.null_count() > 0;
+                        let new_entries = Field::new(
+                            entries.name(),
+                            DataType::Struct(
+                                vec![
+                                    Arc::new(Field::new(kv[0].name(), key_dt, false)),
+                                    Arc::new(Field::new(kv[1].name(), val_dt, val_nullable)),
+                                ]
+                                .into(),
+                            ),
+                            false,
+                        );
+                        return DataType::Map(Arc::new(new_entries), *sorted);
+                    }
+                }
+            }
+            data_type.clone()
+        }
+        _ => data_type.clone(),
+    }
+}
+
 /// (`SchemaConverters.toAvroType`): nullable values are `[T, "null"]`.
 fn avro_type(data_type: &DataType, nullable: bool, names: &mut usize) -> Result<serde_json::Value> {
     use serde_json::json;
@@ -1328,6 +1401,12 @@ impl ScalarUDFImpl for ToAvroFunction {
             builder.append_nulls(rows);
             return Ok(ColumnarValue::Array(Arc::new(builder.finish())));
         }
+        let is_non_null_scalar = matches!(&args.args[0], ColumnarValue::Scalar(s) if !s.is_null());
+        let (inferred_type, top_nullable) = if is_non_null_scalar {
+            (tighten_scalar_data_type(input.as_ref(), input.data_type()), false)
+        } else {
+            (input.data_type().clone(), input_field.is_nullable())
+        };
         let avro = match args.args.get(1) {
             Some(ColumnarValue::Scalar(value)) => serde_json::from_str::<serde_json::Value>(
                 &constant_string(Some(value), "to_avro jsonFormatSchema")?,
@@ -1336,7 +1415,7 @@ impl ScalarUDFImpl for ToAvroFunction {
                 DataFusionError::Execution(format!("[INVALID_AVRO_SCHEMA] {error}"))
             })?,
             Some(_) => return Err(plan_error("to_avro jsonFormatSchema must be a constant")),
-            None => avro_type(input.data_type(), input_field.is_nullable(), &mut 0)?,
+            None => avro_type(&inferred_type, top_nullable, &mut 0)?,
         };
         let record = serde_json::json!({
             "type": "record",
@@ -1356,7 +1435,7 @@ impl ScalarUDFImpl for ToAvroFunction {
         let schema = Schema::new(vec![Field::new(
             WRAPPER_FIELD,
             values.data_type().clone(),
-            input_field.is_nullable(),
+            top_nullable,
         )])
         .with_metadata(
             [(SCHEMA_METADATA_KEY.to_string(), record.to_string())]
@@ -1570,6 +1649,26 @@ mod tests {
         assert_eq!(
             run("SELECT encode(to_avro(CAST(1 AS INT)), 'hex')").await,
             ["02"]
+        );
+        assert_eq!(
+            run("SELECT encode(to_avro('x'), 'hex')").await,
+            ["0278"]
+        );
+        assert_eq!(
+            run("SELECT encode(to_avro(named_struct('a', CAST(1 AS INT), 'b', 'x')), 'hex')").await,
+            ["020278"]
+        );
+        assert_eq!(
+            run("SELECT encode(to_avro(make_array(CAST(1 AS INT), CAST(2 AS INT))), 'hex')").await,
+            ["04020400"]
+        );
+        assert_eq!(
+            run("SELECT encode(to_avro(make_array(CAST(1 AS INT), NULL)), 'hex')").await,
+            ["0400020200"]
+        );
+        assert_eq!(
+            run("SELECT encode(to_avro(map(make_array('k'), make_array(CAST(1 AS INT)))), 'hex')").await,
+            ["02026b0200"]
         );
         assert_eq!(
             run("SELECT encode(to_avro(a), 'hex') FROM (VALUES (CAST(1 AS INT)), (NULL)) t(a)")

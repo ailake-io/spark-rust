@@ -2742,24 +2742,18 @@ impl proto::spark_connect_service_server::SparkConnectService for SparkConnectSe
                     .query_for_plan(plan)
                     .await
                     .map_err(connect_status)?;
-                let mut hasher = std::collections::hash_map::DefaultHasher::new();
-                match semantics_fingerprint(plan, query.logical_plan()) {
-                    SemanticsFingerprint::Canonical(bytes) => {
-                        std::hash::Hash::hash(&bytes, &mut hasher);
-                    }
+                let hash_i32 = match semantics_fingerprint(plan, query.logical_plan()) {
+                    SemanticsFingerprint::Canonical(bytes) => stable_semantic_hash(&bytes),
                     SemanticsFingerprint::NonDeterministic => {
-                        std::hash::Hash::hash(Uuid::new_v4().as_bytes(), &mut hasher);
+                        stable_semantic_hash(Uuid::new_v4().as_bytes())
                     }
                     SemanticsFingerprint::Fallback => {
-                        std::hash::Hash::hash(query.logical_plan(), &mut hasher);
+                        let fallback_key = format!("{}", query.logical_plan().display_indent());
+                        stable_semantic_hash(fallback_key.as_bytes())
                     }
-                }
+                };
                 proto::analyze_plan_response::Result::SemanticHash(
-                    proto::analyze_plan_response::SemanticHash {
-                        // Spark's Catalyst hashCode is not reproduced here;
-                        // this value is consistent with native semantic equality.
-                        result: std::hash::Hasher::finish(&hasher) as i32,
-                    },
+                    proto::analyze_plan_response::SemanticHash { result: hash_i32 },
                 )
             }
             _ => {
@@ -3388,6 +3382,16 @@ enum SemanticsFingerprint {
     Fallback,
 }
 
+/// Cross-process deterministic 31-bit semantic hash (SHA-256 folded to `i32`),
+/// guaranteed consistent with [`semantics_fingerprint`] across Rust versions
+/// and runs.
+fn stable_semantic_hash(bytes: &[u8]) -> i32 {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(bytes);
+    let raw = u32::from_le_bytes([digest[0], digest[1], digest[2], digest[3]]);
+    (raw & 0x7fff_ffff) as i32
+}
+
 fn semantics_fingerprint(
     plan: &proto::Plan,
     logical_plan: &datafusion::logical_expr::LogicalPlan,
@@ -3399,21 +3403,15 @@ fn semantics_fingerprint(
             SemanticsFingerprint::Canonical(bytes)
         }
         Some(SemanticsProtoKey::NonDeterministic) => SemanticsFingerprint::NonDeterministic,
-        None => {
-            if is_sql_root_plan(plan) {
-                match canonical_logical_plan_key(logical_plan) {
-                    LogicalPlanKey::Canonical(key) => {
-                        let mut bytes = b"sql-lp:".to_vec();
-                        bytes.extend_from_slice(key.as_bytes());
-                        SemanticsFingerprint::Canonical(bytes)
-                    }
-                    LogicalPlanKey::NonDeterministic => SemanticsFingerprint::NonDeterministic,
-                    LogicalPlanKey::Unsupported => SemanticsFingerprint::Fallback,
-                }
-            } else {
-                SemanticsFingerprint::Fallback
+        None => match canonical_logical_plan_key(logical_plan) {
+            LogicalPlanKey::Canonical(key) => {
+                let mut bytes = b"lp:".to_vec();
+                bytes.extend_from_slice(key.as_bytes());
+                SemanticsFingerprint::Canonical(bytes)
             }
-        }
+            LogicalPlanKey::NonDeterministic => SemanticsFingerprint::NonDeterministic,
+            LogicalPlanKey::Unsupported => SemanticsFingerprint::Fallback,
+        },
     }
 }
 
@@ -3552,6 +3550,25 @@ fn normalize_semantics_relation(
             let (det_left, _) = normalize_semantics_relation(set_op.left_input.as_mut()?)?;
             let (det_right, _) = normalize_semantics_relation(set_op.right_input.as_mut()?)?;
             Some((det_left && det_right, HashMap::new()))
+        }
+        RelationType::Repartition(repart) => {
+            normalize_semantics_relation(repart.input.as_mut()?)
+        }
+        RelationType::Drop(drop) => {
+            let (det, aliases) = normalize_semantics_relation(drop.input.as_mut()?)?;
+            drop.column_names.sort();
+            Some((det, aliases))
+        }
+        RelationType::WithColumnsRenamed(renamed) => {
+            let (det, aliases) = normalize_semantics_relation(renamed.input.as_mut()?)?;
+            renamed.rename_columns_map.clear();
+            renamed.renames.clear();
+            Some((det, aliases))
+        }
+        RelationType::Sample(sample) => {
+            let (det, aliases) = normalize_semantics_relation(sample.input.as_mut()?)?;
+            // Unseeded sample is non-deterministic unless seed is explicitly set
+            Some((det && sample.seed.is_some(), aliases))
         }
         _ => None,
     }

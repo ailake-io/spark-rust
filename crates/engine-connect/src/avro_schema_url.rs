@@ -18,7 +18,24 @@ pub(crate) async fn read(url: &str) -> Result<String, String> {
             parsed.scheme()
         ));
     }
-    let response = reqwest::get(parsed)
+    let mut client_builder = reqwest::Client::builder();
+    if let Ok(ca_path) = std::env::var("SPARK_RUST_AVRO_SCHEMA_CA_CERT")
+        .or_else(|_| std::env::var("SSL_CERT_FILE"))
+    {
+        if !ca_path.trim().is_empty() {
+            if let Ok(pem) = std::fs::read(&ca_path) {
+                if let Ok(cert) = reqwest::Certificate::from_pem(&pem) {
+                    client_builder = client_builder.add_root_certificate(cert);
+                }
+            }
+        }
+    }
+    let client = client_builder
+        .build()
+        .map_err(|error| error.to_string())?;
+    let response = client
+        .get(parsed)
+        .send()
         .await
         .map_err(|error| error.to_string())?;
     let response = response
