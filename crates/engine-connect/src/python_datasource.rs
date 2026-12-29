@@ -251,16 +251,6 @@ else:
         for f in spark_schema.fields
     ])
 
-reader = ds.reader(spark_schema)
-try:
-    parts = list(reader.partitions())
-except NotImplementedError:
-    try:
-        from pyspark.sql.datasource import InputPartition
-        parts = [InputPartition(None)]
-    except Exception:
-        parts = [None]
-
 def row_to_tuple(item, field_names):
     if isinstance(item, dict):
         return tuple(item.get(name) for name in field_names)
@@ -281,21 +271,12 @@ def rows_to_batch(rows_buf, schema):
     arrays = [pa.array(col, type=schema.field(i).type) for i, col in enumerate(cols)]
     return pa.RecordBatch.from_arrays(arrays, schema=schema)
 
-# Emit header schema IPC
-schema_sink = pa.BufferOutputStream()
-with pa.ipc.new_stream(schema_sink, arrow_schema) as w:
-    pass
-schema_bytes = schema_sink.getvalue().to_pybytes()
-results.write(struct.pack(">Q", len(schema_bytes)))
-results.write(schema_bytes)
-results.write(struct.pack(">I", len(parts)))
-
-field_names = arrow_schema.names
-for part in parts:
+def write_iter_as_part(items_iter):
+    field_names = arrow_schema.names
     part_sink = pa.BufferOutputStream()
     with pa.ipc.new_stream(part_sink, arrow_schema) as writer:
         rows_buf = []
-        for item in reader.read(part):
+        for item in items_iter:
             if isinstance(item, pa.RecordBatch):
                 if rows_buf:
                     writer.write_batch(rows_to_batch(rows_buf, arrow_schema))
@@ -315,6 +296,89 @@ for part in parts:
     part_bytes = part_sink.getvalue().to_pybytes()
     results.write(struct.pack(">Q", len(part_bytes)))
     results.write(part_bytes)
+
+stream_mode = meta.get("stream_mode")
+
+if stream_mode == "schema":
+    schema_sink = pa.BufferOutputStream()
+    with pa.ipc.new_stream(schema_sink, arrow_schema) as w:
+        pass
+    schema_bytes = schema_sink.getvalue().to_pybytes()
+    results.write(struct.pack(">Q", len(schema_bytes)))
+    results.write(schema_bytes)
+    results.write(struct.pack(">I", 0))
+    results.flush()
+    sys.exit(0)
+
+if stream_mode in ("read", "commit"):
+    is_simple = False
+    try:
+        sreader = ds.streamReader(spark_schema)
+    except NotImplementedError:
+        sreader = ds.simpleStreamReader(spark_schema)
+        is_simple = True
+
+    if stream_mode == "commit":
+        commit_offset = json.loads(meta["commit_offset_json"])
+        if hasattr(sreader, "commit"):
+            sreader.commit(commit_offset)
+        resp = json.dumps({"committed": True}).encode("utf-8")
+        results.write(struct.pack(">Q", len(resp)))
+        results.write(resp)
+        results.flush()
+        sys.exit(0)
+
+    prev_json = meta.get("prev_offset_json")
+    start_offset = sreader.initialOffset() if prev_json is None else json.loads(prev_json)
+    if not is_simple and hasattr(sreader, "latestOffset") and hasattr(sreader, "partitions"):
+        end_offset = sreader.latestOffset()
+        has_data = (end_offset != start_offset)
+        part_iters = [sreader.read(p) for p in list(sreader.partitions(start_offset, end_offset))] if has_data else []
+    else:
+        rows_iter, end_offset = sreader.read(start_offset)
+        has_data = (end_offset != start_offset)
+        part_iters = [rows_iter] if has_data else []
+
+    stream_meta = json.dumps({
+        "end_offset_json": json.dumps(end_offset),
+        "has_data": has_data,
+    }).encode("utf-8")
+    results.write(struct.pack(">Q", len(stream_meta)))
+    results.write(stream_meta)
+
+    schema_sink = pa.BufferOutputStream()
+    with pa.ipc.new_stream(schema_sink, arrow_schema) as w:
+        pass
+    schema_bytes = schema_sink.getvalue().to_pybytes()
+    results.write(struct.pack(">Q", len(schema_bytes)))
+    results.write(schema_bytes)
+    results.write(struct.pack(">I", len(part_iters)))
+    for it in part_iters:
+        write_iter_as_part(it)
+    results.flush()
+    sys.exit(0)
+
+reader = ds.reader(spark_schema)
+try:
+    parts = list(reader.partitions())
+except NotImplementedError:
+    try:
+        from pyspark.sql.datasource import InputPartition
+        parts = [InputPartition(None)]
+    except Exception:
+        parts = [None]
+
+# Emit header schema IPC
+schema_sink = pa.BufferOutputStream()
+with pa.ipc.new_stream(schema_sink, arrow_schema) as w:
+    pass
+schema_bytes = schema_sink.getvalue().to_pybytes()
+results.write(struct.pack(">Q", len(schema_bytes)))
+results.write(schema_bytes)
+results.write(struct.pack(">I", len(parts)))
+
+for part in parts:
+    write_iter_as_part(reader.read(part))
 results.flush()
 "#;
 
@@ -668,6 +732,129 @@ impl ConnectSession {
             .map_err(ConnectError::Sql)
     }
 
+    /// Resolve schema of a registered Python DataSource without reading rows
+    /// (used by streaming `readStream` schema analysis when `reader()` is not implemented).
+    pub(crate) async fn read_registered_python_data_source_schema(
+        &self,
+        ds: &RegisteredPythonDataSource,
+        paths: &[String],
+        options: &HashMap<String, String>,
+        explicit_schema: Option<&str>,
+    ) -> Result<NativeQuery, ConnectError> {
+        if self.restricted {
+            return Err(crate::restricted_error("Python data sources"));
+        }
+        let mut opts = options.clone();
+        if paths.len() == 1 && !opts.keys().any(|k| k.eq_ignore_ascii_case("path")) {
+            opts.insert("path".to_owned(), paths[0].clone());
+        }
+        let explicit_arrow = explicit_schema
+            .map(|s| parse_explicit_arrow_schema(self, s))
+            .transpose()?
+            .flatten();
+        let explicit_schema_ipc = match explicit_arrow.as_ref() {
+            Some(s) => schema_to_ipc(s)?,
+            None => Vec::new(),
+        };
+        let ds_cloned = ds.clone();
+        let explicit_schema_owned = explicit_schema.map(str::to_owned);
+        let schema = tokio::task::spawn_blocking(move || {
+            run_python_datasource_schema_only(
+                &ds_cloned,
+                &opts,
+                explicit_schema_owned.as_deref(),
+                &explicit_schema_ipc,
+            )
+        })
+        .await
+        .map_err(|e| {
+            ConnectError::UnsupportedPlan(format!("Python DataSource schema task failed: {e}"))
+        })??;
+        let normalized_schema = normalize_arrow_schema(&schema);
+        self.sql
+            .read_batches(normalized_schema, vec![Vec::new()])
+            .map_err(ConnectError::Sql)
+    }
+
+    /// Execute one streaming micro-batch read using Spark 4.3.0's Python
+    /// `DataSource.streamReader` / `DataSource.simpleStreamReader` offset protocol.
+    pub(crate) async fn read_python_datasource_stream_batch(
+        &self,
+        ds: &RegisteredPythonDataSource,
+        options: &HashMap<String, String>,
+        explicit_schema: Option<&str>,
+        prev_offset_json: Option<&str>,
+    ) -> Result<(String, Vec<RecordBatch>, bool), ConnectError> {
+        if self.restricted {
+            return Err(crate::restricted_error("Python data sources"));
+        }
+        let explicit_arrow = explicit_schema
+            .map(|s| parse_explicit_arrow_schema(self, s))
+            .transpose()?
+            .flatten();
+        let explicit_schema_ipc = match explicit_arrow.as_ref() {
+            Some(s) => schema_to_ipc(s)?,
+            None => Vec::new(),
+        };
+        let ds_cloned = ds.clone();
+        let opts = options.clone();
+        let explicit_schema_owned = explicit_schema.map(str::to_owned);
+        let prev_owned = prev_offset_json.map(str::to_owned);
+        tokio::task::spawn_blocking(move || {
+            run_python_datasource_stream_read(
+                &ds_cloned,
+                &opts,
+                explicit_schema_owned.as_deref(),
+                &explicit_schema_ipc,
+                prev_owned.as_deref(),
+            )
+        })
+        .await
+        .map_err(|e| {
+            ConnectError::UnsupportedPlan(format!("Python DataSource stream read task failed: {e}"))
+        })?
+    }
+
+    /// Notify `DataSourceStreamReader.commit(end)` after a micro-batch commits.
+    pub(crate) async fn commit_python_datasource_stream_offset(
+        &self,
+        ds: &RegisteredPythonDataSource,
+        options: &HashMap<String, String>,
+        explicit_schema: Option<&str>,
+        commit_offset_json: &str,
+    ) -> Result<(), ConnectError> {
+        if self.restricted {
+            return Err(crate::restricted_error("Python data sources"));
+        }
+        let explicit_arrow = explicit_schema
+            .map(|s| parse_explicit_arrow_schema(self, s))
+            .transpose()?
+            .flatten();
+        let explicit_schema_ipc = match explicit_arrow.as_ref() {
+            Some(s) => schema_to_ipc(s)?,
+            None => Vec::new(),
+        };
+        let ds_cloned = ds.clone();
+        let opts = options.clone();
+        let explicit_schema_owned = explicit_schema.map(str::to_owned);
+        let commit_owned = commit_offset_json.to_owned();
+        tokio::task::spawn_blocking(move || {
+            run_python_datasource_stream_commit(
+                &ds_cloned,
+                &opts,
+                explicit_schema_owned.as_deref(),
+                &explicit_schema_ipc,
+                &commit_owned,
+            )
+        })
+        .await
+        .map_err(|e| {
+            ConnectError::UnsupportedPlan(format!(
+                "Python DataSource stream commit task failed: {e}"
+            ))
+        })?
+    }
+
     pub(crate) async fn write_registered_python_data_source(
         &self,
         ds: &RegisteredPythonDataSource,
@@ -866,6 +1053,332 @@ fn run_python_datasource_read(
         )));
     }
     read_res
+}
+
+fn run_python_datasource_schema_only(
+    ds: &RegisteredPythonDataSource,
+    options: &HashMap<String, String>,
+    explicit_schema: Option<&str>,
+    explicit_schema_ipc: &[u8],
+) -> Result<SchemaRef, ConnectError> {
+    let executable = python_executable();
+    let mut child = crate::python_udf::worker_command(&executable)
+        .arg("-c")
+        .arg(PYTHON_DATASOURCE_READ_SCRIPT)
+        .arg(&ds.python_ver)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| {
+            ConnectError::UnsupportedPlan(format!(
+                "could not start Python DataSource worker for `{}` using {executable:?}: {e}",
+                ds.name
+            ))
+        })?;
+    let mut stdin = child.stdin.take().ok_or_else(|| {
+        ConnectError::UnsupportedPlan("Python DataSource worker stdin unavailable".into())
+    })?;
+    let mut stdout = child.stdout.take().ok_or_else(|| {
+        ConnectError::UnsupportedPlan("Python DataSource worker stdout unavailable".into())
+    })?;
+    let mut stderr = child.stderr.take().ok_or_else(|| {
+        ConnectError::UnsupportedPlan("Python DataSource worker stderr unavailable".into())
+    })?;
+    let command_hex = encode_hex(&ds.command);
+    let meta_json = serde_json::json!({
+        "options": options,
+        "explicit_schema": explicit_schema,
+        "stream_mode": "schema",
+    })
+    .to_string();
+    let (write_res, read_res, stderr_text) = std::thread::scope(|scope| {
+        let writer = scope.spawn(move || -> std::io::Result<()> {
+            stdin.write_all(command_hex.as_bytes())?;
+            stdin.write_all(b"\n")?;
+            stdin.write_all(meta_json.as_bytes())?;
+            stdin.write_all(b"\n")?;
+            stdin.write_all(&(explicit_schema_ipc.len() as u64).to_be_bytes())?;
+            stdin.write_all(explicit_schema_ipc)?;
+            stdin.flush()?;
+            Ok(())
+        });
+        let err_reader = scope.spawn(move || {
+            let mut text = String::new();
+            let _ = stderr.read_to_string(&mut text);
+            text
+        });
+        let out_res = (|| -> Result<SchemaRef, ConnectError> {
+            let mut len_buf = [0u8; 8];
+            stdout.read_exact(&mut len_buf).map_err(|e| {
+                ConnectError::UnsupportedPlan(format!(
+                    "Python DataSource worker closed before schema header: {e}"
+                ))
+            })?;
+            let schema_len = u64::from_be_bytes(len_buf) as usize;
+            let mut schema_bytes = vec![0u8; schema_len];
+            stdout.read_exact(&mut schema_bytes).map_err(|e| {
+                ConnectError::UnsupportedPlan(format!("truncated Python DataSource schema: {e}"))
+            })?;
+            let schema = StreamReader::try_new(Cursor::new(&schema_bytes), None)?.schema();
+            let mut parts_buf = [0u8; 4];
+            let _ = stdout.read_exact(&mut parts_buf);
+            Ok(schema)
+        })();
+        let w = writer.join().unwrap_or(Ok(()));
+        let e = err_reader.join().unwrap_or_default();
+        (w, out_res, e)
+    });
+    let status = child.wait().map_err(|e| {
+        ConnectError::UnsupportedPlan(format!("wait Python DataSource worker failed: {e}"))
+    })?;
+    if !status.success() {
+        return Err(format_python_error(&ds.name, &stderr_text, status));
+    }
+    if let Err(e) = write_res {
+        return Err(ConnectError::UnsupportedPlan(format!(
+            "failed sending input to Python DataSource worker `{}`: {e}",
+            ds.name
+        )));
+    }
+    read_res
+}
+
+fn run_python_datasource_stream_read(
+    ds: &RegisteredPythonDataSource,
+    options: &HashMap<String, String>,
+    explicit_schema: Option<&str>,
+    explicit_schema_ipc: &[u8],
+    prev_offset_json: Option<&str>,
+) -> Result<(String, Vec<RecordBatch>, bool), ConnectError> {
+    let executable = python_executable();
+    let mut child = crate::python_udf::worker_command(&executable)
+        .arg("-c")
+        .arg(PYTHON_DATASOURCE_READ_SCRIPT)
+        .arg(&ds.python_ver)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| {
+            ConnectError::UnsupportedPlan(format!(
+                "could not start Python DataSource stream worker for `{}` using {executable:?}: {e}",
+                ds.name
+            ))
+        })?;
+    let mut stdin = child.stdin.take().ok_or_else(|| {
+        ConnectError::UnsupportedPlan("Python DataSource worker stdin unavailable".into())
+    })?;
+    let mut stdout = child.stdout.take().ok_or_else(|| {
+        ConnectError::UnsupportedPlan("Python DataSource worker stdout unavailable".into())
+    })?;
+    let mut stderr = child.stderr.take().ok_or_else(|| {
+        ConnectError::UnsupportedPlan("Python DataSource worker stderr unavailable".into())
+    })?;
+    let command_hex = encode_hex(&ds.command);
+    let meta_json = serde_json::json!({
+        "options": options,
+        "explicit_schema": explicit_schema,
+        "stream_mode": "read",
+        "prev_offset_json": prev_offset_json,
+    })
+    .to_string();
+
+    let (write_res, read_res, stderr_text) = std::thread::scope(|scope| {
+        let writer = scope.spawn(move || -> std::io::Result<()> {
+            stdin.write_all(command_hex.as_bytes())?;
+            stdin.write_all(b"\n")?;
+            stdin.write_all(meta_json.as_bytes())?;
+            stdin.write_all(b"\n")?;
+            stdin.write_all(&(explicit_schema_ipc.len() as u64).to_be_bytes())?;
+            stdin.write_all(explicit_schema_ipc)?;
+            stdin.flush()?;
+            Ok(())
+        });
+        let err_reader = scope.spawn(move || {
+            let mut text = String::new();
+            let _ = stderr.read_to_string(&mut text);
+            text
+        });
+        let out_res = (|| -> Result<(String, Vec<RecordBatch>, bool), ConnectError> {
+            let mut mlen_buf = [0u8; 8];
+            stdout.read_exact(&mut mlen_buf).map_err(|e| {
+                ConnectError::UnsupportedPlan(format!(
+                    "Python DataSource stream worker closed before offset header: {e}"
+                ))
+            })?;
+            let mlen = u64::from_be_bytes(mlen_buf) as usize;
+            let mut mbytes = vec![0u8; mlen];
+            stdout.read_exact(&mut mbytes).map_err(|e| {
+                ConnectError::UnsupportedPlan(format!(
+                    "truncated Python DataSource stream offset header: {e}"
+                ))
+            })?;
+            let stream_meta: serde_json::Value = serde_json::from_slice(&mbytes).map_err(|e| {
+                ConnectError::UnsupportedPlan(format!(
+                    "invalid Python DataSource stream offset header: {e}"
+                ))
+            })?;
+            let end_offset_json = stream_meta
+                .get("end_offset_json")
+                .and_then(|v| v.as_str())
+                .unwrap_or("null")
+                .to_owned();
+            let has_data = stream_meta
+                .get("has_data")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+
+            let mut len_buf = [0u8; 8];
+            stdout.read_exact(&mut len_buf).map_err(|e| {
+                ConnectError::UnsupportedPlan(format!(
+                    "Python DataSource stream worker closed before schema header: {e}"
+                ))
+            })?;
+            let schema_len = u64::from_be_bytes(len_buf) as usize;
+            let mut schema_bytes = vec![0u8; schema_len];
+            stdout.read_exact(&mut schema_bytes).map_err(|e| {
+                ConnectError::UnsupportedPlan(format!("truncated Python DataSource schema: {e}"))
+            })?;
+            let raw_schema = StreamReader::try_new(Cursor::new(&schema_bytes), None)?.schema();
+            let normalized_schema = normalize_arrow_schema(&raw_schema);
+
+            let mut parts_buf = [0u8; 4];
+            stdout.read_exact(&mut parts_buf).map_err(|e| {
+                ConnectError::UnsupportedPlan(format!(
+                    "truncated Python DataSource partition count: {e}"
+                ))
+            })?;
+            let num_parts = u32::from_be_bytes(parts_buf) as usize;
+            let mut all_batches = Vec::new();
+            for _ in 0..num_parts {
+                let mut plen_buf = [0u8; 8];
+                stdout.read_exact(&mut plen_buf).map_err(|e| {
+                    ConnectError::UnsupportedPlan(format!(
+                        "truncated Python DataSource partition header: {e}"
+                    ))
+                })?;
+                let plen = u64::from_be_bytes(plen_buf) as usize;
+                let mut pbytes = vec![0u8; plen];
+                stdout.read_exact(&mut pbytes).map_err(|e| {
+                    ConnectError::UnsupportedPlan(format!(
+                        "truncated Python DataSource partition payload: {e}"
+                    ))
+                })?;
+                let reader = StreamReader::try_new(Cursor::new(&pbytes), None)?;
+                for batch in reader {
+                    let batch = batch?;
+                    if batch.schema() == normalized_schema {
+                        all_batches.push(batch);
+                    } else {
+                        all_batches.push(RecordBatch::try_new(
+                            Arc::clone(&normalized_schema),
+                            batch.columns().to_vec(),
+                        )?);
+                    }
+                }
+            }
+            Ok((end_offset_json, all_batches, has_data))
+        })();
+        let w = writer.join().unwrap_or(Ok(()));
+        let e = err_reader.join().unwrap_or_default();
+        (w, out_res, e)
+    });
+    let status = child.wait().map_err(|e| {
+        ConnectError::UnsupportedPlan(format!("wait Python DataSource stream worker failed: {e}"))
+    })?;
+    if !status.success() {
+        return Err(format_python_error(&ds.name, &stderr_text, status));
+    }
+    if let Err(e) = write_res {
+        return Err(ConnectError::UnsupportedPlan(format!(
+            "failed sending input to Python DataSource stream worker `{}`: {e}",
+            ds.name
+        )));
+    }
+    read_res
+}
+
+fn run_python_datasource_stream_commit(
+    ds: &RegisteredPythonDataSource,
+    options: &HashMap<String, String>,
+    explicit_schema: Option<&str>,
+    explicit_schema_ipc: &[u8],
+    commit_offset_json: &str,
+) -> Result<(), ConnectError> {
+    let executable = python_executable();
+    let mut child = crate::python_udf::worker_command(&executable)
+        .arg("-c")
+        .arg(PYTHON_DATASOURCE_READ_SCRIPT)
+        .arg(&ds.python_ver)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| {
+            ConnectError::UnsupportedPlan(format!(
+                "could not start Python DataSource stream commit worker for `{}`: {e}",
+                ds.name
+            ))
+        })?;
+    let mut stdin = child.stdin.take().ok_or_else(|| {
+        ConnectError::UnsupportedPlan("Python DataSource worker stdin unavailable".into())
+    })?;
+    let mut stdout = child.stdout.take().ok_or_else(|| {
+        ConnectError::UnsupportedPlan("Python DataSource worker stdout unavailable".into())
+    })?;
+    let mut stderr = child.stderr.take().ok_or_else(|| {
+        ConnectError::UnsupportedPlan("Python DataSource worker stderr unavailable".into())
+    })?;
+    let command_hex = encode_hex(&ds.command);
+    let meta_json = serde_json::json!({
+        "options": options,
+        "explicit_schema": explicit_schema,
+        "stream_mode": "commit",
+        "commit_offset_json": commit_offset_json,
+    })
+    .to_string();
+    let (write_res, stderr_text) = std::thread::scope(|scope| {
+        let writer = scope.spawn(move || -> std::io::Result<()> {
+            stdin.write_all(command_hex.as_bytes())?;
+            stdin.write_all(b"\n")?;
+            stdin.write_all(meta_json.as_bytes())?;
+            stdin.write_all(b"\n")?;
+            stdin.write_all(&(explicit_schema_ipc.len() as u64).to_be_bytes())?;
+            stdin.write_all(explicit_schema_ipc)?;
+            stdin.flush()?;
+            Ok(())
+        });
+        let err_reader = scope.spawn(move || {
+            let mut text = String::new();
+            let _ = stderr.read_to_string(&mut text);
+            text
+        });
+        let mut len_buf = [0u8; 8];
+        if stdout.read_exact(&mut len_buf).is_ok() {
+            let len = u64::from_be_bytes(len_buf) as usize;
+            let mut sink = vec![0u8; len];
+            let _ = stdout.read_exact(&mut sink);
+        }
+        let w = writer.join().unwrap_or(Ok(()));
+        let e = err_reader.join().unwrap_or_default();
+        (w, e)
+    });
+    let status = child.wait().map_err(|e| {
+        ConnectError::UnsupportedPlan(format!(
+            "wait Python DataSource stream commit worker failed: {e}"
+        ))
+    })?;
+    if !status.success() {
+        return Err(format_python_error(&ds.name, &stderr_text, status));
+    }
+    if let Err(e) = write_res {
+        return Err(ConnectError::UnsupportedPlan(format!(
+            "failed sending commit offset to Python DataSource worker `{}`: {e}",
+            ds.name
+        )));
+    }
+    Ok(())
 }
 
 fn run_python_datasource_write(

@@ -133,6 +133,85 @@ impl Codec {
     }
 }
 
+/// Streaming writer for Hadoop's block-framed `lz4` and `snappy` codecs.
+/// Buffers at most `BLOCK` (256 KiB) of uncompressed bytes before emitting a
+/// framed compressed block (`[u32 BE raw_len][u32 BE comp_len][payload]`),
+/// avoiding full-partition buffering in memory.
+pub(crate) struct HadoopBlockWriter<W: Write> {
+    codec: Codec,
+    inner: W,
+    buf: Vec<u8>,
+}
+
+impl<W: Write> HadoopBlockWriter<W> {
+    pub(crate) fn new(codec: Codec, inner: W) -> std::io::Result<Self> {
+        if !matches!(codec, Codec::Lz4 | Codec::Snappy) {
+            return Err(std::io::Error::other(format!(
+                "HadoopBlockWriter only supports Lz4/Snappy, got {codec:?}"
+            )));
+        }
+        Ok(Self {
+            codec,
+            inner,
+            buf: Vec::with_capacity(BLOCK),
+        })
+    }
+
+    pub(crate) fn get_mut(&mut self) -> &mut W {
+        &mut self.inner
+    }
+
+    fn flush_block(&mut self) -> std::io::Result<()> {
+        if self.buf.is_empty() {
+            return Ok(());
+        }
+        let compressed = match self.codec {
+            Codec::Lz4 => lz4_flex::block::compress(&self.buf),
+            Codec::Snappy => snap::raw::Encoder::new()
+                .compress_vec(&self.buf)
+                .map_err(std::io::Error::other)?,
+            other => {
+                return Err(std::io::Error::other(format!(
+                    "unsupported block codec {other:?}"
+                )));
+            }
+        };
+        self.inner
+            .write_all(&(self.buf.len() as u32).to_be_bytes())?;
+        self.inner
+            .write_all(&(compressed.len() as u32).to_be_bytes())?;
+        self.inner.write_all(&compressed)?;
+        self.buf.clear();
+        Ok(())
+    }
+
+    pub(crate) fn finish(mut self) -> std::io::Result<W> {
+        self.flush_block()?;
+        self.inner.flush()?;
+        Ok(self.inner)
+    }
+}
+
+impl<W: Write> Write for HadoopBlockWriter<W> {
+    fn write(&mut self, mut src: &[u8]) -> std::io::Result<usize> {
+        let total = src.len();
+        while !src.is_empty() {
+            let room = BLOCK - self.buf.len();
+            let take = room.min(src.len());
+            self.buf.extend_from_slice(&src[..take]);
+            src = &src[take..];
+            if self.buf.len() == BLOCK {
+                self.flush_block()?;
+            }
+        }
+        Ok(total)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -144,6 +223,16 @@ mod tests {
             let packed = codec.compress(&data).unwrap();
             assert_eq!(codec.decompress(&packed, data.len()).unwrap(), data, "{codec:?}");
             assert!(codec.decompress(&packed, data.len() - 1).is_err());
+        }
+        // Streaming HadoopBlockWriter matches batch Codec::compress byte-for-byte.
+        for codec in [Codec::Lz4, Codec::Snappy] {
+            let mut writer = HadoopBlockWriter::new(codec, Vec::new()).unwrap();
+            for chunk in data.chunks(13_579) {
+                writer.write_all(chunk).unwrap();
+            }
+            let streamed = writer.finish().unwrap();
+            assert_eq!(codec.decompress(&streamed, data.len()).unwrap(), data, "stream {codec:?}");
+            assert_eq!(streamed, codec.compress(&data).unwrap(), "exact framing {codec:?}");
         }
         assert_eq!(Codec::of_path("a/part-0.csv.snappy", false), Some(Codec::Snappy));
         assert_eq!(Codec::of_path("a/part-0.txt.gz", false), None);

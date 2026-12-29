@@ -24033,8 +24033,16 @@ impl NativeQuery {
         if remote {
             let base = path.trim_end_matches('/');
             let runtime = self.0.task_ctx().runtime_env();
-            let mut written_keys: Vec<String> = Vec::with_capacity(streams.len() + 1);
-            let write_res: Result<()> = async {
+            // Stage partitions under `<base>/_temporary/text-<uuid>` and move into
+            // `<base>` only after every partition finishes, with a Drop guard that
+            // spawns cleanup if the future is abruptly cancelled mid-flight.
+            let staging = format!("{base}/_temporary/text-{}", uuid_v4_string());
+            let mut cancel_guard = RemoteTextStagingGuard::new(
+                Arc::clone(&runtime),
+                staging.clone(),
+            );
+            let mut staged_rels: Vec<String> = Vec::with_capacity(streams.len());
+            let stage_res: Result<()> = async {
                 let mut part_count = 0usize;
                 if expected_partitions == Some(0) {
                     for mut stream in streams {
@@ -24045,7 +24053,8 @@ impl NativeQuery {
                 } else {
                     for (pid, mut stream) in streams.into_iter().enumerate() {
                         part_count = pid + 1;
-                        let file = format!("{base}/part-{pid:05}{rdd_ext}");
+                        let rel = format!("part-{pid:05}{rdd_ext}");
+                        let file = format!("{staging}/{rel}");
                         stream_partition_to_remote_text(
                             &runtime,
                             &file,
@@ -24054,7 +24063,7 @@ impl NativeQuery {
                             compression.as_deref(),
                         )
                         .await?;
-                        written_keys.push(file);
+                        staged_rels.push(rel);
                     }
                     if let Some(expected) = expected_partitions {
                         if part_count < expected {
@@ -24062,26 +24071,45 @@ impl NativeQuery {
                                 compress_text_bytes(Vec::new(), compression.as_deref())
                                     .map_err(|e| DataFusionError::Execution(e.to_string()))?;
                             for pid in part_count..expected {
-                                let file = format!("{base}/part-{pid:05}{rdd_ext}");
+                                let rel = format!("part-{pid:05}{rdd_ext}");
+                                let file = format!("{staging}/{rel}");
                                 spark_object_store::put(&runtime, &file, empty_encoded.clone())
                                     .await?;
-                                written_keys.push(file);
+                                staged_rels.push(rel);
                             }
                         }
                     }
                 }
-                let success_key = format!("{base}/_SUCCESS");
-                spark_object_store::put(&runtime, &success_key, Vec::new()).await?;
-                written_keys.push(success_key);
                 Ok(())
             }
             .await;
-            if let Err(err) = write_res {
-                for key in written_keys {
-                    let _ = spark_object_store::delete_one(&runtime, &key).await;
-                }
+            if let Err(err) = stage_res {
+                cancel_guard.disarm();
+                let _ = spark_object_store::delete_all(&runtime, &staging).await;
                 return Err(err);
             }
+
+            let publish_res: Result<()> = async {
+                for rel in &staged_rels {
+                    spark_object_store::rename_relative(&runtime, &staging, base, rel).await?;
+                    cancel_guard.record_published(format!("{base}/{rel}"));
+                }
+                let success_key = format!("{base}/_SUCCESS");
+                spark_object_store::put(&runtime, &success_key, Vec::new()).await?;
+                cancel_guard.record_published(success_key);
+                Ok(())
+            }
+            .await;
+            if let Err(err) = publish_res {
+                let published = cancel_guard.take_published_and_disarm();
+                for key in published {
+                    let _ = spark_object_store::delete_one(&runtime, &key).await;
+                }
+                let _ = spark_object_store::delete_all(&runtime, &staging).await;
+                return Err(err);
+            }
+            cancel_guard.disarm();
+            let _ = spark_object_store::delete_all(&runtime, &staging).await;
             return Ok(Vec::new());
         }
 
@@ -24111,6 +24139,7 @@ impl NativeQuery {
                 staging_dir.display()
             ))
         })?;
+        let mut local_staging_guard = LocalDirCleanupGuard::new(staging_dir.clone());
 
         let stream_res: Result<()> = async {
             if expected_partitions == Some(0) {
@@ -24167,6 +24196,7 @@ impl NativeQuery {
             // Move staged files into existing target dir (e.g. ledger staging dir).
             let promote_res = promote_staged_output(&staging_dir, output_dir);
             let _ = std::fs::remove_dir_all(&staging_dir);
+            local_staging_guard.disarm();
             promote_res.map_err(|error| {
                 DataFusionError::Execution(format!(
                     "could not publish text output to {local_path:?}: {error}"
@@ -24174,9 +24204,12 @@ impl NativeQuery {
             })?;
         } else if let Err(error) = std::fs::rename(&staging_dir, output_dir) {
             let _ = std::fs::remove_dir_all(&staging_dir);
+            local_staging_guard.disarm();
             return Err(DataFusionError::Execution(format!(
                 "could not publish text output at {local_path:?}: {error}"
             )));
+        } else {
+            local_staging_guard.disarm();
         }
         Ok(Vec::new())
     }
@@ -24995,9 +25028,51 @@ async fn stream_partition_to_text_file(
             buf.flush().map_err(io_err)?;
             Ok(())
         }
+        Some("deflate" | "defaultcodec") => {
+            let file = std::fs::File::create(part_path).map_err(io_err)?;
+            let mut encoder = flate2::write::ZlibEncoder::new(
+                BufWriter::with_capacity(64 * 1024, file),
+                flate2::Compression::default(),
+            );
+            while let Some(batch) = stream.next().await {
+                let batch = batch?;
+                write_text_batch_bytes(&mut encoder, &batch, line_sep).map_err(io_err)?;
+            }
+            let mut buf = encoder.finish().map_err(io_err)?;
+            buf.flush().map_err(io_err)?;
+            Ok(())
+        }
+        Some("lz4") => {
+            let file = std::fs::File::create(part_path).map_err(io_err)?;
+            let mut encoder = hadoop_codec::HadoopBlockWriter::new(
+                hadoop_codec::Codec::Lz4,
+                BufWriter::with_capacity(64 * 1024, file),
+            )
+            .map_err(io_err)?;
+            while let Some(batch) = stream.next().await {
+                let batch = batch?;
+                write_text_batch_bytes(&mut encoder, &batch, line_sep).map_err(io_err)?;
+            }
+            let mut buf = encoder.finish().map_err(io_err)?;
+            buf.flush().map_err(io_err)?;
+            Ok(())
+        }
+        Some("snappy") => {
+            let file = std::fs::File::create(part_path).map_err(io_err)?;
+            let mut encoder = hadoop_codec::HadoopBlockWriter::new(
+                hadoop_codec::Codec::Snappy,
+                BufWriter::with_capacity(64 * 1024, file),
+            )
+            .map_err(io_err)?;
+            while let Some(batch) = stream.next().await {
+                let batch = batch?;
+                write_text_batch_bytes(&mut encoder, &batch, line_sep).map_err(io_err)?;
+            }
+            let mut buf = encoder.finish().map_err(io_err)?;
+            buf.flush().map_err(io_err)?;
+            Ok(())
+        }
         other => {
-            // Hadoop framed codecs (`deflate`, `snappy`, `lz4`): buffer only this single
-            // partition's bytes, compress, write to disk, and immediately drop the buffer.
             let mut raw = Vec::new();
             while let Some(batch) = stream.next().await {
                 let batch = batch?;
@@ -25006,6 +25081,87 @@ async fn stream_partition_to_text_file(
             let encoded = compress_text_bytes(raw, other).map_err(io_err)?;
             std::fs::write(part_path, &encoded).map_err(io_err)?;
             Ok(())
+        }
+    }
+}
+
+/// Drop guard that deletes a temporary local staging directory if a streaming
+/// write future is abruptly cancelled before publishing.
+struct LocalDirCleanupGuard {
+    dir: Option<std::path::PathBuf>,
+}
+
+impl LocalDirCleanupGuard {
+    fn new(dir: std::path::PathBuf) -> Self {
+        Self { dir: Some(dir) }
+    }
+
+    fn disarm(&mut self) {
+        self.dir = None;
+    }
+}
+
+impl Drop for LocalDirCleanupGuard {
+    fn drop(&mut self) {
+        if let Some(dir) = self.dir.take() {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+}
+
+/// Drop guard that spawns asynchronous cleanup of remote staging/partial keys
+/// on the active Tokio runtime if a remote `saveAsTextFile` future is abruptly
+/// cancelled before completing.
+struct RemoteTextStagingGuard {
+    runtime: Arc<datafusion::execution::runtime_env::RuntimeEnv>,
+    staging: Option<String>,
+    published: Vec<String>,
+}
+
+impl RemoteTextStagingGuard {
+    fn new(
+        runtime: Arc<datafusion::execution::runtime_env::RuntimeEnv>,
+        staging: String,
+    ) -> Self {
+        Self {
+            runtime,
+            staging: Some(staging),
+            published: Vec::new(),
+        }
+    }
+
+    fn record_published(&mut self, key: String) {
+        self.published.push(key);
+    }
+
+    fn take_published_and_disarm(&mut self) -> Vec<String> {
+        self.staging = None;
+        std::mem::take(&mut self.published)
+    }
+
+    fn disarm(&mut self) {
+        self.staging = None;
+        self.published.clear();
+    }
+}
+
+impl Drop for RemoteTextStagingGuard {
+    fn drop(&mut self) {
+        let staging = self.staging.take();
+        let published = std::mem::take(&mut self.published);
+        if staging.is_none() && published.is_empty() {
+            return;
+        }
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let runtime = Arc::clone(&self.runtime);
+            handle.spawn(async move {
+                for key in published {
+                    let _ = spark_object_store::delete_one(&runtime, &key).await;
+                }
+                if let Some(staging) = staging {
+                    let _ = spark_object_store::delete_all(&runtime, &staging).await;
+                }
+            });
         }
     }
 }
@@ -25157,6 +25313,50 @@ async fn stream_partition_to_remote_text(
                 let tail = encoder.finish().map_err(io_err)?;
                 uploader.push_bytes(&tail).await?;
             }
+            Some("deflate" | "defaultcodec") => {
+                let mut encoder =
+                    flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+                while let Some(batch) = stream.next().await {
+                    let batch = batch?;
+                    write_text_batch_bytes(&mut encoder, &batch, line_sep).map_err(io_err)?;
+                    if !encoder.get_mut().is_empty() {
+                        let chunk = std::mem::take(encoder.get_mut());
+                        uploader.push_bytes(&chunk).await?;
+                    }
+                }
+                let tail = encoder.finish().map_err(io_err)?;
+                uploader.push_bytes(&tail).await?;
+            }
+            Some("lz4") => {
+                let mut encoder =
+                    hadoop_codec::HadoopBlockWriter::new(hadoop_codec::Codec::Lz4, Vec::new())
+                        .map_err(io_err)?;
+                while let Some(batch) = stream.next().await {
+                    let batch = batch?;
+                    write_text_batch_bytes(&mut encoder, &batch, line_sep).map_err(io_err)?;
+                    if !encoder.get_mut().is_empty() {
+                        let chunk = std::mem::take(encoder.get_mut());
+                        uploader.push_bytes(&chunk).await?;
+                    }
+                }
+                let tail = encoder.finish().map_err(io_err)?;
+                uploader.push_bytes(&tail).await?;
+            }
+            Some("snappy") => {
+                let mut encoder =
+                    hadoop_codec::HadoopBlockWriter::new(hadoop_codec::Codec::Snappy, Vec::new())
+                        .map_err(io_err)?;
+                while let Some(batch) = stream.next().await {
+                    let batch = batch?;
+                    write_text_batch_bytes(&mut encoder, &batch, line_sep).map_err(io_err)?;
+                    if !encoder.get_mut().is_empty() {
+                        let chunk = std::mem::take(encoder.get_mut());
+                        uploader.push_bytes(&chunk).await?;
+                    }
+                }
+                let tail = encoder.finish().map_err(io_err)?;
+                uploader.push_bytes(&tail).await?;
+            }
             other => {
                 let mut raw = Vec::new();
                 while let Some(batch) = stream.next().await {
@@ -25243,10 +25443,19 @@ async fn object_store_swap_overwrite_with_runtime(
         for rel in &promoted {
             let _ = spark_object_store::delete_one(runtime, &format!("{target}/{rel}")).await;
         }
+        let mut restore_failed = false;
         for rel in &backed_up {
-            let _ = spark_object_store::rename_relative(runtime, &backup, target, rel).await;
+            if spark_object_store::rename_relative(runtime, &backup, target, rel)
+                .await
+                .is_err()
+            {
+                restore_failed = true;
+            }
         }
-        let _ = spark_object_store::delete_all(runtime, &backup).await;
+        // Only delete the backup prefix if EVERY backed-up object was cleanly restored.
+        if !restore_failed {
+            let _ = spark_object_store::delete_all(runtime, &backup).await;
+        }
         let _ = spark_object_store::delete_all(runtime, staged).await;
         return Err(err);
     }
@@ -25581,11 +25790,40 @@ impl CommitLockRecord {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingCommitPhase {
+    /// Existing published files are being moved into `backup_dir`; NO new files
+    /// have been promoted into `root`, so crash recovery MUST NOT delete any
+    /// file in `root` (even if its name collides with a new staged file).
+    BackingUp,
+    /// Backup completed (or non-overwrite write); new staged `files` are being
+    /// promoted into `root` and may be removed on crash recovery before
+    /// restoring `backup_dir`.
+    Promoting,
+}
+
+impl PendingCommitPhase {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::BackingUp => "backing_up",
+            Self::Promoting => "promoting",
+        }
+    }
+
+    fn from_str(s: &str) -> Self {
+        match s {
+            "backing_up" => Self::BackingUp,
+            _ => Self::Promoting,
+        }
+    }
+}
+
 #[derive(Debug)]
 struct PendingCommitManifest {
     commit_id: String,
     owner: String,
     format: String,
+    phase: PendingCommitPhase,
     files: Vec<String>,
     staged_dir: Option<String>,
     backup_dir: Option<String>,
@@ -25598,6 +25836,7 @@ impl PendingCommitManifest {
             "commit_id": self.commit_id,
             "owner": self.owner,
             "format": self.format,
+            "phase": self.phase.as_str(),
             "files": self.files,
             "staged_dir": self.staged_dir,
             "backup_dir": self.backup_dir,
@@ -25615,6 +25854,11 @@ impl PendingCommitManifest {
             .iter()
             .filter_map(|item| item.as_str().map(str::to_owned))
             .collect();
+        let phase = v
+            .get("phase")
+            .and_then(|s| s.as_str())
+            .map(PendingCommitPhase::from_str)
+            .unwrap_or(PendingCommitPhase::Promoting);
         Some(Self {
             commit_id: v.get("commit_id")?.as_str()?.to_owned(),
             owner: v
@@ -25623,6 +25867,7 @@ impl PendingCommitManifest {
                 .unwrap_or_default()
                 .to_owned(),
             format: v.get("format")?.as_str()?.to_owned(),
+            phase,
             files,
             staged_dir: v
                 .get("staged_dir")
@@ -26458,51 +26703,103 @@ impl WriteCommitLedger {
     }
 
     /// Restore previously backed-up published user files from `backup_dir` into `self.root`.
+    /// Returns `Err` and preserves `backup_dir` intact if ANY file fails to restore,
+    /// ensuring a failed restore never discards the backup.
     async fn restore_published_data_from_backup(
         &self,
         runtime: &Arc<datafusion::execution::runtime_env::RuntimeEnv>,
         backup_dir: &str,
-    ) {
+    ) -> Result<()> {
         if self.remote {
-            let rels = spark_object_store::list_relative(runtime, backup_dir)
-                .await
-                .unwrap_or_default();
+            let rels = spark_object_store::list_relative(runtime, backup_dir).await?;
+            let mut first_err: Option<DataFusionError> = None;
             for rel in rels {
-                let _ = spark_object_store::rename_relative(runtime, backup_dir, &self.root, &rel)
-                    .await;
+                if let Err(err) =
+                    spark_object_store::rename_relative(runtime, backup_dir, &self.root, &rel).await
+                {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+            if let Some(err) = first_err {
+                return Err(DataFusionError::Execution(format!(
+                    "failed to restore overwrite backup {backup_dir}; preserving backup intact: {err}"
+                )));
             }
             let _ = spark_object_store::delete_all(runtime, backup_dir).await;
+            Ok(())
         } else {
             let backup_path = std::path::Path::new(backup_dir);
             if !backup_path.is_dir() {
-                return;
+                return Ok(());
             }
             let root = std::path::Path::new(&self.root);
-            let _ = std::fs::create_dir_all(root);
-            if let Ok(entries) = std::fs::read_dir(backup_path) {
-                for entry in entries.flatten() {
-                    let src = entry.path();
-                    let dst = root.join(entry.file_name());
-                    let _ = move_local_path_recursive(&src, &dst);
+            std::fs::create_dir_all(root).map_err(|e| {
+                DataFusionError::Execution(format!(
+                    "failed to prepare target directory {} while restoring overwrite backup {}: {e}",
+                    root.display(),
+                    backup_path.display()
+                ))
+            })?;
+            let entries = std::fs::read_dir(backup_path).map_err(|e| {
+                DataFusionError::Execution(format!(
+                    "failed to read overwrite backup directory {}: {e}",
+                    backup_path.display()
+                ))
+            })?;
+            let mut first_err: Option<std::io::Error> = None;
+            for entry in entries {
+                match entry {
+                    Ok(entry) => {
+                        let src = entry.path();
+                        let dst = root.join(entry.file_name());
+                        if let Err(err) = move_local_path_recursive(&src, &dst) {
+                            if first_err.is_none() {
+                                first_err = Some(err);
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                    }
                 }
+            }
+            if let Some(err) = first_err {
+                return Err(DataFusionError::Execution(format!(
+                    "failed to restore overwrite backup {}; preserving backup intact: {err}",
+                    backup_path.display()
+                )));
             }
             let _ = std::fs::remove_dir_all(backup_path);
             if let Some(tmp_parent) = backup_path.parent() {
                 let _ = std::fs::remove_dir(tmp_parent);
             }
+            Ok(())
         }
     }
 
-    /// Remove promoted objects ONLY if each object's current identity (`dev`/`ino`/`len`
-    /// locally, `e_tag`/`version`/`size` remotely) still matches what THIS attempt
-    /// published, so a fenced zombie writer can NEVER delete a path that a newer
-    /// winning attempt has already republished.
+    /// Remove promoted objects ONLY if (a) `commit_id` has not already been
+    /// committed by another writer and (b) each object's current identity
+    /// (`dev`/`ino`/`len`/`ctime`/`mtime`/head-tail hash locally,
+    /// `e_tag`/`version`/`size`/`last_modified_ms` remotely) still matches what
+    /// THIS attempt published, so a fenced zombie writer never deletes a path
+    /// that a newer winning attempt has already republished.
     async fn remove_promoted_if_identity_matches(
         &self,
         runtime: &Arc<datafusion::execution::runtime_env::RuntimeEnv>,
+        commit_id: &str,
         promoted: &[PromotedObject],
     ) {
+        if !commit_id.trim().is_empty() && self.is_committed(runtime, commit_id).await {
+            return;
+        }
         for obj in promoted {
+            if !commit_id.trim().is_empty() && self.is_committed(runtime, commit_id).await {
+                return;
+            }
             let Some(expected) = &obj.identity else {
                 continue;
             };
@@ -26610,6 +26907,12 @@ impl WriteCommitLedger {
     /// Clean up any uncommitted published files recorded by an earlier attempt
     /// that crashed between publishing data files and writing `<commit_id>.json`,
     /// and restore any overwrite backup recorded in `.pending.json`.
+    ///
+    /// - When `phase == BackingUp`, NO new files were promoted into `root`, so
+    ///   zero files are deleted from `root` (preventing loss of an un-backed-up
+    ///   old file whose name matches a new staged file).
+    /// - If restoring `backup_dir` fails, returns `Err` WITHOUT deleting
+    ///   `backup_dir` or `.pending.json` so the backup is never discarded.
     async fn recover_pending_crash(
         &self,
         runtime: &Arc<datafusion::execution::runtime_env::RuntimeEnv>,
@@ -26618,23 +26921,25 @@ impl WriteCommitLedger {
         let Some(manifest) = self.read_pending(runtime, commit_id).await else {
             return Ok(());
         };
-        for rel in &manifest.files {
-            if rel.contains("..") || rel.starts_with('/') {
-                continue;
-            }
-            if self.remote {
-                let full = format!("{}/{}", self.root, rel);
-                spark_object_store::delete_one(runtime, &full).await?;
-            } else {
-                let full = std::path::Path::new(&self.root).join(rel);
-                if full.is_file() {
-                    let _ = std::fs::remove_file(&full);
+        if manifest.phase == PendingCommitPhase::Promoting {
+            for rel in &manifest.files {
+                if rel.contains("..") || rel.starts_with('/') {
+                    continue;
+                }
+                if self.remote {
+                    let full = format!("{}/{}", self.root, rel);
+                    spark_object_store::delete_one(runtime, &full).await?;
+                } else {
+                    let full = std::path::Path::new(&self.root).join(rel);
+                    if full.is_file() {
+                        let _ = std::fs::remove_file(&full);
+                    }
                 }
             }
         }
         if let Some(backup) = manifest.backup_dir.as_deref() {
             self.restore_published_data_from_backup(runtime, backup)
-                .await;
+                .await?;
         }
         if let Some(staged) = manifest.staged_dir.as_deref() {
             if self.remote {
@@ -26859,46 +27164,36 @@ impl WriteCommitLedger {
             None
         };
 
-        if !guard.commit_id.is_empty() {
-            // Fencing Check 1b right before writing `.pending.json`.
-            guard = match self.verify_active_lease_live(runtime, &guard, heartbeat).await {
-                Ok(g) => g,
-                Err(err) => {
-                    self.cleanup_staging_dir(runtime, staged_dir).await;
-                    return Err(err);
-                }
-            };
-            let manifest = PendingCommitManifest {
-                commit_id: guard.commit_id.clone(),
-                owner: guard.owner.clone(),
-                format: format.to_owned(),
-                files: data_files.clone(),
-                staged_dir: Some(staged_dir.to_owned()),
-                backup_dir: backup_dir.clone(),
-                created_at_ms: now_epoch_ms(),
-            };
-            if let Err(err) = self.write_pending(runtime, &manifest).await {
-                self.release_lock(runtime, &guard.commit_id, Some(&guard.owner))
-                    .await;
-                return Err(err);
-            }
-            // Fencing Check 2: confirm lease is still ours after recording `.pending.json`
-            // and before modifying `<target>`.
-            guard = match self.verify_active_lease_live(runtime, &guard, heartbeat).await {
-                Ok(g) => g,
-                Err(err) => {
-                    self.remove_pending(runtime, &guard.commit_id, Some(&guard.owner))
-                        .await;
-                    self.cleanup_staging_dir(runtime, staged_dir).await;
-                    return Err(err);
-                }
-            };
-        }
-
-        // For SaveMode::Overwrite, move previously published data into `backup_dir`
-        // (reversible!) ONLY NOW that the new staged output is complete and our lease is verified.
+        // For SaveMode::Overwrite, first record `.pending.json` in `BackingUp`
+        // phase (with `files: []`) BEFORE moving existing files into `backup_dir`.
+        // If we crash mid-backup, retry restores moved files from `backup_dir`
+        // and NEVER deletes an un-backed-up old file sharing a name with `data_files`.
         let mut has_backup = false;
         if let Some(backup) = backup_dir.as_deref() {
+            if !guard.commit_id.is_empty() {
+                guard = match self.verify_active_lease_live(runtime, &guard, heartbeat).await {
+                    Ok(g) => g,
+                    Err(err) => {
+                        self.cleanup_staging_dir(runtime, staged_dir).await;
+                        return Err(err);
+                    }
+                };
+                let backup_manifest = PendingCommitManifest {
+                    commit_id: guard.commit_id.clone(),
+                    owner: guard.owner.clone(),
+                    format: format.to_owned(),
+                    phase: PendingCommitPhase::BackingUp,
+                    files: Vec::new(),
+                    staged_dir: Some(staged_dir.to_owned()),
+                    backup_dir: Some(backup.to_owned()),
+                    created_at_ms: now_epoch_ms(),
+                };
+                if let Err(err) = self.write_pending(runtime, &backup_manifest).await {
+                    self.release_lock(runtime, &guard.commit_id, Some(&guard.owner))
+                        .await;
+                    return Err(err);
+                }
+            }
             guard = match self.verify_active_lease_live(runtime, &guard, heartbeat).await {
                 Ok(g) => g,
                 Err(err) => {
@@ -26911,14 +27206,82 @@ impl WriteCommitLedger {
             match self.move_published_data_to_backup(runtime, backup).await {
                 Ok(moved_any) => has_backup = moved_any,
                 Err(err) => {
-                    self.remove_pending(runtime, &guard.commit_id, Some(&guard.owner))
-                        .await;
+                    // Only remove `.pending.json` if `backup` is empty/cleaned;
+                    // otherwise leave it so retry can recover any remaining files.
+                    let backup_still_present = if self.remote {
+                        !spark_object_store::list_relative(runtime, backup)
+                            .await
+                            .unwrap_or_default()
+                            .is_empty()
+                    } else {
+                        std::path::Path::new(backup).exists()
+                    };
+                    if !backup_still_present {
+                        self.remove_pending(runtime, &guard.commit_id, Some(&guard.owner))
+                            .await;
+                    }
                     self.release_lock(runtime, &guard.commit_id, Some(&guard.owner))
                         .await;
                     self.cleanup_staging_dir(runtime, staged_dir).await;
                     return Err(err);
                 }
             }
+        }
+
+        if !guard.commit_id.is_empty() {
+            // Fencing Check 1b right before recording `Promoting` phase in `.pending.json`.
+            guard = match self.verify_active_lease_live(runtime, &guard, heartbeat).await {
+                Ok(g) => g,
+                Err(err) => {
+                    if !has_backup {
+                        self.remove_pending(runtime, &guard.commit_id, Some(&guard.owner))
+                            .await;
+                    }
+                    self.cleanup_staging_dir(runtime, staged_dir).await;
+                    return Err(err);
+                }
+            };
+            let manifest = PendingCommitManifest {
+                commit_id: guard.commit_id.clone(),
+                owner: guard.owner.clone(),
+                format: format.to_owned(),
+                phase: PendingCommitPhase::Promoting,
+                files: data_files.clone(),
+                staged_dir: Some(staged_dir.to_owned()),
+                backup_dir: if has_backup { backup_dir.clone() } else { None },
+                created_at_ms: now_epoch_ms(),
+            };
+            if let Err(err) = self.write_pending(runtime, &manifest).await {
+                if has_backup {
+                    if let Some(backup) = backup_dir.as_deref() {
+                        if self
+                            .restore_published_data_from_backup(runtime, backup)
+                            .await
+                            .is_ok()
+                        {
+                            self.remove_pending(runtime, &guard.commit_id, Some(&guard.owner))
+                                .await;
+                        }
+                    }
+                }
+                self.release_lock(runtime, &guard.commit_id, Some(&guard.owner))
+                    .await;
+                self.cleanup_staging_dir(runtime, staged_dir).await;
+                return Err(err);
+            }
+            // Fencing Check 2: confirm lease is still ours after recording `.pending.json`
+            // and before promoting into `<target>`.
+            guard = match self.verify_active_lease_live(runtime, &guard, heartbeat).await {
+                Ok(g) => g,
+                Err(err) => {
+                    if !has_backup {
+                        self.remove_pending(runtime, &guard.commit_id, Some(&guard.owner))
+                            .await;
+                    }
+                    self.cleanup_staging_dir(runtime, staged_dir).await;
+                    return Err(err);
+                }
+            };
         }
 
         // Promote non-`_SUCCESS` data files one-by-one using non-overwriting
@@ -27060,25 +27423,36 @@ impl WriteCommitLedger {
                 .await
                 .is_err()
             {
-                self.remove_promoted_if_identity_matches(runtime, &promoted_files)
+                self.remove_promoted_if_identity_matches(runtime, &guard.commit_id, &promoted_files)
                     .await;
-                self.remove_pending(runtime, &guard.commit_id, Some(&guard.owner))
-                    .await;
+                if !has_backup {
+                    self.remove_pending(runtime, &guard.commit_id, Some(&guard.owner))
+                        .await;
+                }
                 return Err(err);
             }
             // Still own the lock (genuine IO error mid-promotion): roll back our
             // partial promotions AND restore any backed-up overwrite data so the
-            // target is never left empty or half-written.
-            self.remove_promoted_if_identity_matches(runtime, &promoted_files)
+            // target is never left empty or half-written. If restore fails, keep
+            // `.pending.json` and `backup_dir` intact!
+            self.remove_promoted_if_identity_matches(runtime, &guard.commit_id, &promoted_files)
                 .await;
+            let mut restore_ok = true;
             if has_backup {
                 if let Some(backup) = backup_dir.as_deref() {
-                    self.restore_published_data_from_backup(runtime, backup)
-                        .await;
+                    if self
+                        .restore_published_data_from_backup(runtime, backup)
+                        .await
+                        .is_err()
+                    {
+                        restore_ok = false;
+                    }
                 }
             }
-            self.remove_pending(runtime, &guard.commit_id, Some(&guard.owner))
-                .await;
+            if restore_ok {
+                self.remove_pending(runtime, &guard.commit_id, Some(&guard.owner))
+                    .await;
+            }
             self.release_lock(runtime, &guard.commit_id, Some(&guard.owner))
                 .await;
             return Err(err);
@@ -27090,10 +27464,12 @@ impl WriteCommitLedger {
             Ok(g) => g,
             Err(err) => {
                 self.cleanup_staging_dir(runtime, staged_dir).await;
-                self.remove_promoted_if_identity_matches(runtime, &promoted_files)
+                self.remove_promoted_if_identity_matches(runtime, &guard.commit_id, &promoted_files)
                     .await;
-                self.remove_pending(runtime, &guard.commit_id, Some(&guard.owner))
-                    .await;
+                if !has_backup {
+                    self.remove_pending(runtime, &guard.commit_id, Some(&guard.owner))
+                        .await;
+                }
                 return Err(err);
             }
         };
@@ -27116,16 +27492,28 @@ impl WriteCommitLedger {
                     .await
                     .is_ok()
                 {
-                    self.remove_promoted_if_identity_matches(runtime, &promoted_files)
-                        .await;
+                    self.remove_promoted_if_identity_matches(
+                        runtime,
+                        &guard.commit_id,
+                        &promoted_files,
+                    )
+                    .await;
+                    let mut restore_ok = true;
                     if has_backup {
                         if let Some(backup) = backup_dir.as_deref() {
-                            self.restore_published_data_from_backup(runtime, backup)
-                                .await;
+                            if self
+                                .restore_published_data_from_backup(runtime, backup)
+                                .await
+                                .is_err()
+                            {
+                                restore_ok = false;
+                            }
                         }
                     }
-                    self.remove_pending(runtime, &guard.commit_id, Some(&guard.owner))
-                        .await;
+                    if restore_ok {
+                        self.remove_pending(runtime, &guard.commit_id, Some(&guard.owner))
+                            .await;
+                    }
                     self.release_lock(runtime, &guard.commit_id, Some(&guard.owner))
                         .await;
                 }
@@ -27136,7 +27524,7 @@ impl WriteCommitLedger {
             // Another writer won the exclusive commit marker creation; purge
             // only objects whose identity still matches what WE created.
             self.cleanup_staging_dir(runtime, staged_dir).await;
-            self.remove_promoted_if_identity_matches(runtime, &promoted_files)
+            self.remove_promoted_if_identity_matches(runtime, &guard.commit_id, &promoted_files)
                 .await;
             self.remove_pending(runtime, &guard.commit_id, Some(&guard.owner))
                 .await;
@@ -27338,6 +27726,7 @@ mod write_commit_ledger_tests {
                     commit_id: commit_id.to_owned(),
                     owner: "dead-worker".to_owned(),
                     format: "parquet".to_owned(),
+                    phase: PendingCommitPhase::Promoting,
                     files: vec!["part-00000-crashed-attempt.parquet".to_owned()],
                     staged_dir: None,
                     backup_dir: None,
@@ -27459,6 +27848,7 @@ mod write_commit_ledger_tests {
                     commit_id: commit_id.to_owned(),
                     owner: "crashed-leader".to_owned(),
                     format: "parquet".to_owned(),
+                    phase: PendingCommitPhase::Promoting,
                     files: vec!["part-00000-orphan.parquet".to_owned()],
                     staged_dir: None,
                     backup_dir: None,
@@ -28434,6 +28824,230 @@ mod write_commit_ledger_tests {
                 .unwrap()
                 .is_empty(),
             "staging and backup prefixes must be cleaned up after remote overwrite swap"
+        );
+    }
+
+    #[tokio::test]
+    async fn crash_during_backup_phase_preserves_unbacked_up_old_file_with_same_name() {
+        let session = NativeSession::new();
+        let dir = std::env::temp_dir().join(format!("spark_rust_bk_crash_{}", uuid_v4_string()));
+        let dir_str = dir.to_string_lossy().into_owned();
+        let runtime = session.session_state().runtime_env().clone();
+        let ledger = WriteCommitLedger::for_path(&dir_str).with_timeouts(50, 5_000);
+        let commit_id = "op-crash-mid-backup";
+
+        // Existing dataset has TWO files: `part-00000.parquet` (not yet moved to backup)
+        // and `part-00001.parquet` (already moved to backup before the crash).
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("part-00000.parquet"), b"OLD-UNBACKED-UP-DATA").unwrap();
+        let backup_dir = dir.join("_temporary/_backup_op-crash-mid-backup_dead");
+        std::fs::create_dir_all(&backup_dir).unwrap();
+        std::fs::write(backup_dir.join("part-00001.parquet"), b"OLD-BACKED-UP-DATA").unwrap();
+
+        // Simulate crash in `BackingUp` phase: even if `files` somehow listed a colliding
+        // name, `BackingUp` phase MUST NOT delete anything in `root` and MUST restore `backup_dir`.
+        ledger
+            .write_pending(
+                &runtime,
+                &PendingCommitManifest {
+                    commit_id: commit_id.to_owned(),
+                    owner: "dead".to_owned(),
+                    format: "parquet".to_owned(),
+                    phase: PendingCommitPhase::BackingUp,
+                    files: vec!["part-00000.parquet".to_owned()],
+                    staged_dir: None,
+                    backup_dir: Some(backup_dir.to_string_lossy().into_owned()),
+                    created_at_ms: now_epoch_ms().saturating_sub(1_000),
+                },
+            )
+            .await
+            .unwrap();
+        ledger
+            .try_create_lock(
+                &runtime,
+                commit_id,
+                &CommitLockRecord {
+                    owner: "dead".to_owned(),
+                    expires_at_ms: now_epoch_ms().saturating_sub(100),
+                    generation: 1,
+                },
+            )
+            .await
+            .unwrap();
+
+        // Recovery via `begin_commit` must restore `part-00001.parquet` AND keep `part-00000.parquet`!
+        let guard = match ledger.begin_commit(&runtime, commit_id).await.unwrap() {
+            CommitAttempt::Acquired(g) => g,
+            CommitAttempt::AlreadyCommitted => panic!("expected fresh lease after recovery"),
+        };
+        assert_eq!(
+            std::fs::read(dir.join("part-00000.parquet")).unwrap(),
+            b"OLD-UNBACKED-UP-DATA",
+            "crash during backup phase MUST NOT delete un-backed-up old file sharing a name"
+        );
+        assert_eq!(
+            std::fs::read(dir.join("part-00001.parquet")).unwrap(),
+            b"OLD-BACKED-UP-DATA",
+            "already-moved backup file must be restored back into target"
+        );
+        assert!(!backup_dir.exists());
+        ledger.abort_commit(&runtime, guard, None).await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn failed_restore_preserves_backup_directory_instead_of_discarding_it() {
+        let session = NativeSession::new();
+        let dir = std::env::temp_dir().join(format!("spark_rust_rb_fail_{}", uuid_v4_string()));
+        let dir_str = dir.to_string_lossy().into_owned();
+        let runtime = session.session_state().runtime_env().clone();
+        let ledger = WriteCommitLedger::for_path(&dir_str).with_timeouts(50, 5_000);
+        let commit_id = "op-restore-fail";
+
+        std::fs::create_dir_all(&dir).unwrap();
+        let backup_dir = dir.join("_temporary/_backup_preserve");
+        std::fs::create_dir_all(&backup_dir).unwrap();
+        std::fs::write(backup_dir.join("part-00000.parquet"), b"PRECIOUS-BACKUP").unwrap();
+        // Create a non-empty directory at `dir/part-00000.parquet` so moving the backup
+        // file onto that path fails deterministically (EISDIR / remove_file error).
+        let blocker = dir.join("part-00000.parquet");
+        std::fs::create_dir_all(blocker.join("nested")).unwrap();
+
+        ledger
+            .write_pending(
+                &runtime,
+                &PendingCommitManifest {
+                    commit_id: commit_id.to_owned(),
+                    owner: "dead".to_owned(),
+                    format: "parquet".to_owned(),
+                    phase: PendingCommitPhase::BackingUp,
+                    files: Vec::new(),
+                    staged_dir: None,
+                    backup_dir: Some(backup_dir.to_string_lossy().into_owned()),
+                    created_at_ms: now_epoch_ms().saturating_sub(1_000),
+                },
+            )
+            .await
+            .unwrap();
+
+        // Recovery MUST return Err AND preserve `backup_dir` + `.pending.json` intact!
+        let res = ledger.begin_commit(&runtime, commit_id).await;
+        assert!(res.is_err(), "failed backup restore must surface an error");
+        assert_eq!(
+            std::fs::read(backup_dir.join("part-00000.parquet")).unwrap(),
+            b"PRECIOUS-BACKUP",
+            "failed restore MUST NOT discard backup directory"
+        );
+        assert!(
+            ledger.read_pending(&runtime, commit_id).await.is_some(),
+            "failed restore MUST preserve pending manifest for later retry"
+        );
+
+        // Once the blocker is cleared, retry succeeds and restores the backup cleanly!
+        std::fs::remove_dir_all(&blocker).unwrap();
+        let guard = match ledger.begin_commit(&runtime, commit_id).await.unwrap() {
+            CommitAttempt::Acquired(g) => g,
+            CommitAttempt::AlreadyCommitted => panic!("expected lease after retry"),
+        };
+        assert_eq!(
+            std::fs::read(dir.join("part-00000.parquet")).unwrap(),
+            b"PRECIOUS-BACKUP"
+        );
+        ledger.abort_commit(&runtime, guard, None).await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn remote_save_as_text_file_abrupt_cancel_and_streaming_all_7_codecs() {
+        use datafusion::arrow::array::StringArray;
+        use datafusion::arrow::datatypes::{Field, Schema};
+        use object_store::memory::InMemory;
+
+        let store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+        let session = NativeSession::new();
+        session
+            .session_state()
+            .runtime_env()
+            .register_object_store(
+                &url::Url::parse("s3://codec7-bucket").unwrap(),
+                Arc::clone(&store),
+            );
+        let runtime = session.session_state().runtime_env().clone();
+
+        // 1. Streaming all 7 codecs over multi-block payload (> 300 KiB > 256 KiB Hadoop block).
+        let schema = Arc::new(Schema::new(vec![Field::new("value", DataType::Utf8, true)]));
+        let line = "stream-codec-test-line-".to_owned() + &"Z".repeat(500);
+        let rows: Vec<&str> = vec![line.as_str(); 700]; // ~366 KiB
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(StringArray::from(rows))],
+        )
+        .unwrap();
+
+        for (codec, ext) in [
+            (None, ""),
+            (Some("gzip"), ".gz"),
+            (Some("bzip2"), ".bz2"),
+            (Some("zstd"), ".zst"),
+            (Some("deflate"), ".deflate"),
+            (Some("lz4"), ".lz4"),
+            (Some("snappy"), ".snappy"),
+        ] {
+            let target = format!(
+                "s3://codec7-bucket/out-{}",
+                codec.unwrap_or("none")
+            );
+            let q = session
+                .read_batches(Arc::clone(&schema), vec![vec![batch.clone()]])
+                .unwrap();
+            q.write_text_rdd_with_options(&target, "\n", codec, Some(1))
+                .await
+                .unwrap_or_else(|e| panic!("codec {codec:?} failed: {e}"));
+            let part_key = format!("{target}/part-00000{ext}");
+            assert!(
+                spark_object_store::exists(&runtime, &part_key)
+                    .await
+                    .unwrap(),
+                "missing part for codec {codec:?}"
+            );
+            assert!(
+                spark_object_store::exists(&runtime, &format!("{target}/_SUCCESS"))
+                    .await
+                    .unwrap(),
+                "missing _SUCCESS for codec {codec:?}"
+            );
+            // Verify hadoop-framed codecs decompress cleanly back to exact payload length.
+            if let Some(hc) = codec.and_then(hadoop_codec::Codec::from_name) {
+                let bytes = spark_object_store::get_bytes(&runtime, &part_key, 4 * 1024 * 1024)
+                    .await
+                    .unwrap();
+                let raw = hc.decompress(&bytes, 4 * 1024 * 1024).unwrap();
+                assert_eq!(raw.len(), 700 * (line.len() + 1), "round-trip mismatch for {codec:?}");
+            }
+        }
+
+        // 2. Abrupt cancellation via Drop of `RemoteTextStagingGuard` cleans up staging
+        //    asynchronously and leaves target completely empty.
+        let cancel_target = "s3://codec7-bucket/abrupt-cancel";
+        let cancel_staging = format!("{cancel_target}/_temporary/text-cancel-1");
+        spark_object_store::put(
+            &runtime,
+            &format!("{cancel_staging}/part-00000"),
+            b"staged-partial".to_vec(),
+        )
+        .await
+        .unwrap();
+        {
+            let _guard = RemoteTextStagingGuard::new(Arc::clone(&runtime), cancel_staging.clone());
+            // Dropped without calling `disarm()` — simulates abrupt task cancellation!
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(
+            spark_object_store::list_relative(&runtime, cancel_target)
+                .await
+                .unwrap()
+                .is_empty(),
+            "abruptly cancelled remote saveAsTextFile must clean up staging and leave zero files"
         );
     }
 }

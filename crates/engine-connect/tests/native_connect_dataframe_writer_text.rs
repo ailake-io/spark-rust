@@ -26,7 +26,10 @@ fn text_write(
                     path.to_string_lossy().into_owned(),
                 )),
                 mode: mode as i32,
-                options,
+                options: options
+                    .into_iter()
+                    .map(|(key, value)| proto::OrderedOption { key, value })
+                    .collect(),
                 ..Default::default()
             },
         )),

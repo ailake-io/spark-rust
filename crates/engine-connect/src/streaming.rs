@@ -233,6 +233,13 @@ enum SourceKind {
         root: Option<std::path::PathBuf>,
         last_version: Option<u64>,
     },
+    PythonDataSource {
+        ds: crate::python_datasource::RegisteredPythonDataSource,
+        options: HashMap<String, String>,
+        explicit_schema: Option<String>,
+        current_offset_json: Option<String>,
+        pending_commit_offset_json: Option<String>,
+    },
     StreamJoin(Box<StreamJoinSource>),
     Union(Box<UnionSource>),
     /// A batch side of a streaming union (only the one an `exceptAll`
@@ -574,11 +581,19 @@ fn source_offset(source: &SourceKind) -> Result<serde_json::Value, ConnectError>
                     Some(rows) => BASE64.encode(encode_batches(&rows.schema(), std::slice::from_ref(rows))?),
                     None => String::new(),
                 };
+                let agg_ipc = match side.agg_accumulated.first() {
+                    Some(first) => BASE64.encode(raw_ipc(&first.schema(), &side.agg_accumulated)?),
+                    None => String::new(),
+                };
                 sides.push(serde_json::json!({
                     "source": source_offset(&side.source)?,
                     "rows_ipc": rows_ipc,
                     "matched": side.matched,
                     "max_event_ms": side.max_event_ms,
+                    "dedup_state": side.dedup_state,
+                    "agg_ipc": agg_ipc,
+                    "side_max_raw_event_ms": side.side_max_raw_event_ms,
+                    "side_watermark_ms": side.side_watermark_ms,
                 }));
             }
             serde_json::json!({
@@ -630,6 +645,15 @@ fn source_offset(source: &SourceKind) -> Result<serde_json::Value, ConnectError>
         SourceKind::Cdc { last_version, .. } => {
             serde_json::json!({"kind": "cdc", "last_version": last_version})
         }
+        SourceKind::PythonDataSource {
+            current_offset_json,
+            ..
+        } => {
+            serde_json::json!({
+                "kind": "python_data_source",
+                "current_offset_json": current_offset_json,
+            })
+        }
     })
 }
 
@@ -676,6 +700,32 @@ fn restore_source_offset(
                     return Err(checkpoint_error("join state rows and match flags differ"));
                 }
                 side.max_event_ms = state.get("max_event_ms").and_then(serde_json::Value::as_i64);
+                side.dedup_state = state
+                    .get("dedup_state")
+                    .and_then(serde_json::Value::as_object)
+                    .map(|obj| {
+                        obj.iter()
+                            .filter_map(|(k, v)| v.as_i64().map(|ts| (k.clone(), ts)))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                side.agg_accumulated = match state.get("agg_ipc").and_then(serde_json::Value::as_str)
+                {
+                    Some(encoded) if !encoded.is_empty() => {
+                        let ipc = BASE64.decode(encoded).map_err(|error| {
+                            checkpoint_error(format!("invalid join agg state encoding: {error}"))
+                        })?;
+                        let reader = StreamReader::try_new(Cursor::new(ipc), None)?;
+                        reader.collect::<Result<Vec<_>, _>>()?
+                    }
+                    _ => Vec::new(),
+                };
+                side.side_max_raw_event_ms = state
+                    .get("side_max_raw_event_ms")
+                    .and_then(serde_json::Value::as_i64);
+                side.side_watermark_ms = state
+                    .get("side_watermark_ms")
+                    .and_then(serde_json::Value::as_i64);
             }
             let number = |key: &str| value.get(key).and_then(serde_json::Value::as_i64).unwrap_or(0);
             join.global_ms = number("global_ms");
@@ -768,6 +818,20 @@ fn restore_source_offset(
             *last_version = value
                 .get("last_version")
                 .and_then(serde_json::Value::as_u64);
+        }
+        (
+            SourceKind::PythonDataSource {
+                current_offset_json,
+                pending_commit_offset_json,
+                ..
+            },
+            "python_data_source",
+        ) => {
+            *current_offset_json = value
+                .get("current_offset_json")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned);
+            *pending_commit_offset_json = None;
         }
         _ => {
             return Err(checkpoint_error(format!(
@@ -888,6 +952,17 @@ fn checkpoint_fingerprint(
             "identifier": identifier,
             "options": sorted_options(options),
         }),
+        SourceKind::PythonDataSource {
+            ds,
+            options,
+            explicit_schema,
+            ..
+        } => serde_json::json!({
+            "kind": "python_data_source",
+            "name": ds.name,
+            "options": sorted_options(options),
+            "explicit_schema": explicit_schema,
+        }),
     };
     let mut normalized_relation = input_relation.clone();
     normalize_relation_for_checkpoint(&mut normalized_relation);
@@ -1006,6 +1081,7 @@ struct WatermarkSpec {
     delay: Duration,
 }
 
+#[derive(Clone)]
 struct AppendAggregateSpec {
     event_time_col: String,
     window: Option<WindowSpec>,
@@ -1013,11 +1089,13 @@ struct AppendAggregateSpec {
     session_keys: Option<proto::Relation>,
 }
 
+#[derive(Clone)]
 struct WindowSpec {
     kind: WindowKind,
     grouping_index: usize,
 }
 
+#[derive(Clone)]
 enum WindowKind {
     /// `window(time, duration[, slide[, startTime]])`.
     Time {
@@ -2496,6 +2574,13 @@ fn parse_spark_duration(text: &str) -> Result<Duration, ConnectError> {
 }
 
 fn detect_source(rel: &proto::Relation) -> Option<SourceKind> {
+    detect_source_with_session(None, rel)
+}
+
+fn detect_source_with_session(
+    session: Option<&ConnectSession>,
+    rel: &proto::Relation,
+) -> Option<SourceKind> {
     match &rel.rel_type {
         Some(proto::relation::RelType::Read(read)) if read.is_streaming => match &read.read_type {
             Some(proto::read::ReadType::DataSource(source)) => {
@@ -2504,6 +2589,27 @@ fn detect_source(rel: &proto::Relation) -> Option<SourceKind> {
                     .as_deref()
                     .unwrap_or("parquet")
                     .to_ascii_lowercase();
+                if let Some(py_ds) = session
+                    .and_then(|s| s.lookup_python_data_source(&format).ok())
+                    .flatten()
+                {
+                    let mut opts = source.options.clone();
+                    if source.paths.len() == 1
+                        && !opts.keys().any(|k| k.eq_ignore_ascii_case("path"))
+                    {
+                        opts.insert("path".to_owned(), source.paths[0].clone());
+                    }
+                    return Some(SourceKind::PythonDataSource {
+                        ds: py_ds,
+                        options: opts,
+                        explicit_schema: source
+                            .schema
+                            .clone()
+                            .filter(|s| !s.trim().is_empty()),
+                        current_offset_json: None,
+                        pending_commit_offset_json: None,
+                    });
+                }
                 if format == "rate" {
                     let rows_per_second = source
                         .options
@@ -2560,45 +2666,45 @@ fn detect_source(rel: &proto::Relation) -> Option<SourceKind> {
             })
         }
         Some(proto::relation::RelType::Project(p)) => {
-            p.input.as_ref().and_then(|i| detect_source(i))
+            p.input.as_ref().and_then(|i| detect_source_with_session(session, i))
         }
         Some(proto::relation::RelType::Filter(f)) => {
-            f.input.as_ref().and_then(|i| detect_source(i))
+            f.input.as_ref().and_then(|i| detect_source_with_session(session, i))
         }
         Some(proto::relation::RelType::Aggregate(a)) => {
-            a.input.as_ref().and_then(|i| detect_source(i))
+            a.input.as_ref().and_then(|i| detect_source_with_session(session, i))
         }
         Some(proto::relation::RelType::Join(j)) => j
             .left
             .as_ref()
-            .and_then(|i| detect_source(i))
-            .or_else(|| j.right.as_ref().and_then(|i| detect_source(i))),
-        Some(proto::relation::RelType::Sort(s)) => s.input.as_ref().and_then(|i| detect_source(i)),
-        Some(proto::relation::RelType::Limit(l)) => l.input.as_ref().and_then(|i| detect_source(i)),
+            .and_then(|i| detect_source_with_session(session, i))
+            .or_else(|| j.right.as_ref().and_then(|i| detect_source_with_session(session, i))),
+        Some(proto::relation::RelType::Sort(s)) => s.input.as_ref().and_then(|i| detect_source_with_session(session, i)),
+        Some(proto::relation::RelType::Limit(l)) => l.input.as_ref().and_then(|i| detect_source_with_session(session, i)),
         Some(proto::relation::RelType::WithWatermark(w)) => {
-            w.input.as_ref().and_then(|i| detect_source(i))
+            w.input.as_ref().and_then(|i| detect_source_with_session(session, i))
         }
         Some(proto::relation::RelType::Deduplicate(d)) => {
-            d.input.as_ref().and_then(|i| detect_source(i))
+            d.input.as_ref().and_then(|i| detect_source_with_session(session, i))
         }
-        Some(proto::relation::RelType::Hint(h)) => h.input.as_ref().and_then(|i| detect_source(i)),
+        Some(proto::relation::RelType::Hint(h)) => h.input.as_ref().and_then(|i| detect_source_with_session(session, i)),
         Some(proto::relation::RelType::GroupMap(g)) => {
-            g.input.as_ref().and_then(|i| detect_source(i))
+            g.input.as_ref().and_then(|i| detect_source_with_session(session, i))
         }
         Some(proto::relation::RelType::ApplyInPandasWithState(g)) => {
-            g.input.as_ref().and_then(|i| detect_source(i))
+            g.input.as_ref().and_then(|i| detect_source_with_session(session, i))
         }
         Some(proto::relation::RelType::SubqueryAlias(a)) => {
-            a.input.as_ref().and_then(|i| detect_source(i))
+            a.input.as_ref().and_then(|i| detect_source_with_session(session, i))
         }
         Some(proto::relation::RelType::WithColumns(x)) => {
-            x.input.as_ref().and_then(|i| detect_source(i))
+            x.input.as_ref().and_then(|i| detect_source_with_session(session, i))
         }
         Some(proto::relation::RelType::WithColumnsRenamed(x)) => {
-            x.input.as_ref().and_then(|i| detect_source(i))
+            x.input.as_ref().and_then(|i| detect_source_with_session(session, i))
         }
-        Some(proto::relation::RelType::Drop(x)) => x.input.as_ref().and_then(|i| detect_source(i)),
-        Some(proto::relation::RelType::ToDf(x)) => x.input.as_ref().and_then(|i| detect_source(i)),
+        Some(proto::relation::RelType::Drop(x)) => x.input.as_ref().and_then(|i| detect_source_with_session(session, i)),
+        Some(proto::relation::RelType::ToDf(x)) => x.input.as_ref().and_then(|i| detect_source_with_session(session, i)),
         _ => None,
     }
 }
@@ -2816,7 +2922,7 @@ fn validate_stream_join(input: &proto::Relation, output_mode: &str) -> Result<()
             "{name} join between two streaming DataFrames/Datasets is not supported in {mode_name} output mode, only in {allowed}"
         )));
     }
-    if contains_aggregate(input)
+    if has_aggregate_above_stream_join(input)
         && mode == "append"
         && !matches!(append_aggregate_watermark(input, "memory"), Ok(Some(_)))
     {
@@ -2837,15 +2943,18 @@ fn validate_stream_join(input: &proto::Relation, output_mode: &str) -> Result<()
             "Stream-stream {name} join between two streaming DataFrame/Datasets is not supported without a watermark in the join keys, or a watermark on the nullable side and an appropriate range condition"
         )));
     }
+    // Spark 4.3.0 accepts deduplication (with or without watermark) and
+    // watermarked append-mode aggregations on stream-stream join inputs, while
+    // rejecting non-watermarked aggregations in append mode.
     for side in [&join.left, &join.right] {
-        if side
-            .as_deref()
-            .is_some_and(|side| extract_plan_specs(side).1.is_some() || contains_aggregate(side))
-        {
-            return Err(ConnectError::UnsupportedPlan(
-                "stream-stream join inputs with deduplication or aggregation are not supported yet"
-                    .into(),
-            ));
+        if let Some(side) = side.as_deref() {
+            if contains_aggregate(side)
+                && !matches!(append_aggregate_watermark(side, "memory"), Ok(Some(_)))
+            {
+                return Err(ConnectError::UnsupportedPlan(format!(
+                    "[STREAMING_OUTPUT_MODE.UNSUPPORTED_OPERATION] Invalid streaming output mode: {mode}. This output mode is not supported for streaming aggregations without watermark on streaming DataFrames/DataSets. SQLSTATE: 42KDE"
+                )));
+            }
         }
     }
     Ok(())
@@ -2918,7 +3027,7 @@ impl UnionSource {
                             "stream-stream joins under a streaming union are not supported".into(),
                         ));
                     }
-                    None => detect_source(&relation).ok_or_else(|| {
+                    None => detect_source_with_session(Some(session), &relation).ok_or_else(|| {
                         ConnectError::UnsupportedPlan(
                             "streaming union side has no supported source".into(),
                         )
@@ -3425,13 +3534,21 @@ async fn execute_join_pairs(
     Ok(output)
 }
 
-/// One side of a stream-stream join: its source, watermark and state rows
-/// (with whether each has matched a row of the other side).
+/// One side of a stream-stream join: its source, optional per-side dedup/append
+/// aggregation state, watermark and buffered join state rows (with whether each
+/// has matched a row of the other side).
 struct JoinSide {
     source: SourceKind,
     rows: Option<RecordBatch>,
     matched: Vec<bool>,
     max_event_ms: Option<i64>,
+    side_watermark: Option<WatermarkSpec>,
+    dedup: Option<DedupSpec>,
+    dedup_state: HashMap<String, i64>,
+    append_agg: Option<AppendAggregateSpec>,
+    agg_accumulated: Vec<RecordBatch>,
+    side_max_raw_event_ms: Option<i64>,
+    side_watermark_ms: Option<i64>,
 }
 
 const JOIN_ROW_ID: [&str; 2] = ["__spark_rust_join_left_id", "__spark_rust_join_right_id"];
@@ -3620,16 +3737,29 @@ impl StreamJoinSource {
             let side = side.as_deref().ok_or_else(|| {
                 ConnectError::UnsupportedPlan("stream-stream join side is missing".into())
             })?;
-            let source = detect_source(side).ok_or_else(|| {
+            let source = detect_source_with_session(Some(session), side).ok_or_else(|| {
                 ConnectError::UnsupportedPlan(
                     "stream-stream join side has no supported source".into(),
                 )
             })?;
+            let (side_watermark, dedup) = extract_plan_specs(side);
+            let append_agg = if contains_aggregate(side) {
+                append_aggregate_watermark(side, "memory")?
+            } else {
+                None
+            };
             sides.push(JoinSide {
                 source,
                 rows: None,
                 matched: Vec::new(),
                 max_event_ms: None,
+                side_watermark,
+                dedup,
+                dedup_state: HashMap::new(),
+                append_agg,
+                agg_accumulated: Vec::new(),
+                side_max_raw_event_ms: None,
+                side_watermark_ms: None,
             });
             let schema = session
                 .analyze_plan_schema(&proto::Plan {
@@ -3720,15 +3850,92 @@ impl StreamJoinSource {
             let (batches, exhausted) =
                 collect_plain_trigger(session, &mut self.sides[index].source).await?;
             done[index] = exhausted;
-            let batches = batches.into_iter().filter(|b| b.num_rows() > 0).collect::<Vec<_>>();
-            if batches.is_empty() {
-                continue;
-            }
+            let raw_batches = batches.into_iter().filter(|b| b.num_rows() > 0).collect::<Vec<_>>();
             let side = [&self.join.left, &self.join.right][index]
                 .as_deref()
                 .ok_or_else(|| ConnectError::UnsupportedPlan("join side is missing".into()))?;
+            let side_state = &mut self.sides[index];
+            let produced = if let Some(agg_spec) = side_state.append_agg.clone() {
+                // Watermarked append-mode aggregation feeding this join side.
+                let prev_wm = side_state.side_watermark_ms;
+                if let Some(wm_spec) = &side_state.side_watermark {
+                    if let Some(max_ev) = max_event_ms(&raw_batches, &wm_spec.event_time_col)? {
+                        side_state.side_max_raw_event_ms = Some(
+                            side_state
+                                .side_max_raw_event_ms
+                                .map_or(max_ev, |cur| cur.max(max_ev)),
+                        );
+                        let cand = max_ev.saturating_sub(wm_spec.delay.as_millis() as i64);
+                        side_state.side_watermark_ms =
+                            Some(side_state.side_watermark_ms.map_or(cand, |cur| cur.max(cand)));
+                    }
+                }
+                let filtered = if raw_batches.is_empty() {
+                    Vec::new()
+                } else {
+                    apply_watermark_dedup(
+                        raw_batches,
+                        side_state.side_watermark.as_ref(),
+                        side_state.dedup.as_ref(),
+                        &mut side_state.dedup_state,
+                        prev_wm,
+                        side_state.side_watermark_ms,
+                    )?
+                };
+                side_state.agg_accumulated.extend(filtered);
+                if side_state.agg_accumulated.is_empty() {
+                    Vec::new()
+                } else {
+                    let finalization_wm = side_state.side_watermark_ms;
+                    let (ready, pending) = agg_spec
+                        .finalize(
+                            session,
+                            std::mem::take(&mut side_state.agg_accumulated),
+                            finalization_wm,
+                        )
+                        .await?;
+                    side_state.agg_accumulated = pending;
+                    if ready.is_empty() {
+                        Vec::new()
+                    } else {
+                        execute_append_aggregate(session, side, ready, &agg_spec).await?
+                    }
+                }
+            } else if raw_batches.is_empty() {
+                Vec::new()
+            } else if side_state.dedup.is_some() {
+                // Per-side deduplication before feeding into symmetric hash join.
+                let prev_wm = side_state.side_watermark_ms;
+                if let Some(wm_spec) = &side_state.side_watermark {
+                    if let Some(max_ev) = max_event_ms(&raw_batches, &wm_spec.event_time_col)? {
+                        side_state.side_max_raw_event_ms = Some(
+                            side_state
+                                .side_max_raw_event_ms
+                                .map_or(max_ev, |cur| cur.max(max_ev)),
+                        );
+                        let cand = max_ev.saturating_sub(wm_spec.delay.as_millis() as i64);
+                        side_state.side_watermark_ms =
+                            Some(side_state.side_watermark_ms.map_or(cand, |cur| cur.max(cand)));
+                    }
+                }
+                let deduped = apply_watermark_dedup(
+                    raw_batches,
+                    side_state.side_watermark.as_ref(),
+                    side_state.dedup.as_ref(),
+                    &mut side_state.dedup_state,
+                    prev_wm,
+                    side_state.side_watermark_ms,
+                )?;
+                if deduped.is_empty() {
+                    Vec::new()
+                } else {
+                    execute_remainder(session, side, deduped).await?
+                }
+            } else {
+                execute_remainder(session, side, raw_batches).await?
+            };
             // State keeps the side's output rows (after its own operators).
-            for batch in execute_remainder(session, side, batches).await? {
+            for batch in produced {
                 if batch.num_rows() > 0 {
                     new_rows[index].push(
                         RecordBatch::try_new(self.schemas[index].clone(), batch.columns().to_vec())
@@ -3747,9 +3954,12 @@ impl StreamJoinSource {
         let watermarks = [self.plan.left_watermark.clone(), self.plan.right_watermark.clone()];
         for index in 0..2 {
             let batches = std::mem::take(&mut new_rows[index]);
+            let active_wm = watermarks[index]
+                .as_ref()
+                .filter(|w| self.schemas[index].index_of(&w.event_time_col).is_ok());
             new_rows[index] = filter_late_rows(
                 batches,
-                watermarks[index].as_ref(),
+                active_wm,
                 Some(late_ms),
                 &mut self.sides[index].max_event_ms,
             )?;
@@ -3796,6 +4006,9 @@ impl StreamJoinSource {
                 else {
                     continue;
                 };
+                if self.schemas[index].index_of(&watermark.event_time_col).is_err() {
+                    continue;
+                }
                 let threshold = self.eviction_ms.saturating_mul(1_000).saturating_add(offset);
                 let unmatched = self.sides[index].evict(&watermark.event_time_col, threshold)?;
                 let emits = match self.join_type {
@@ -4301,7 +4514,7 @@ impl ConnectSession {
         } else if let Some(set) = stream_union_below(input) {
             Some(SourceKind::Union(Box::new(UnionSource::new(self, set).await?)))
         } else {
-            detect_source(input)
+            detect_source_with_session(Some(self), input)
         };
         let mut source = detected.ok_or_else(|| {
             ConnectError::UnsupportedPlan(
@@ -4380,7 +4593,9 @@ impl ConnectSession {
         }
         // Spark fails that aggregation in append mode once the query runs.
         let mut deferred_error = trigger_failure;
-        if output_mode.eq_ignore_ascii_case("append") {
+        if output_mode.eq_ignore_ascii_case("append")
+            && (!stream_join || has_aggregate_above_stream_join(input))
+        {
             match append_aggregate_watermark(input, &sink_format) {
                 Err(_) if from_set_op => {
                     deferred_error = Some(
@@ -5138,10 +5353,15 @@ async fn run_streaming_loop(
         *guard = checkpoint_watermark_ms;
     }
     handle.cycles_completed.store(batch_id, Ordering::SeqCst);
+    let is_stream_join = matches!(source, SourceKind::StreamJoin(_));
+    let top_has_agg = if is_stream_join {
+        has_aggregate_above_stream_join(&input_relation)
+    } else {
+        contains_aggregate(&input_relation)
+    };
     let complete_mode = output_mode.eq_ignore_ascii_case("complete");
     // Update mode without an aggregate emits each row once, as append.
-    let update_snapshot_mode =
-        output_mode.eq_ignore_ascii_case("update") && contains_aggregate(&input_relation);
+    let update_snapshot_mode = output_mode.eq_ignore_ascii_case("update") && top_has_agg;
     // Update mode tracks the aggregate's rows; operators above it run on the
     // updated rows.
     let update_relation = if update_snapshot_mode {
@@ -5155,7 +5375,7 @@ async fn run_streaming_loop(
         && !innermost_aggregate(&input_relation).is_some_and(|inner| std::ptr::eq(inner, &input_relation));
     let interval = trigger_interval.unwrap_or(Duration::from_millis(500));
     let result: Result<(), ConnectError> = async {
-        let append_watermark = if output_mode.eq_ignore_ascii_case("append") {
+        let append_watermark = if output_mode.eq_ignore_ascii_case("append") && top_has_agg {
             append_aggregate_watermark(&input_relation, &sink_format)?
         } else {
             None
@@ -5180,10 +5400,14 @@ async fn run_streaming_loop(
                 .ok(),
             _ => None,
         };
-        let (plan_watermark, plan_dedup) = extract_plan_specs(&input_relation);
+        let (plan_watermark, plan_dedup) = if is_stream_join {
+            extract_plan_specs_above_stream_join(&input_relation)
+        } else {
+            extract_plan_specs(&input_relation)
+        };
         let stateful_watermark = plan_watermark.is_some()
             && (plan_dedup.is_some()
-                || contains_aggregate(&input_relation) && !complete_mode
+                || top_has_agg && !complete_mode
                 || contains_group_state(&input_relation));
         let mut batch_watermark_ms = checkpoint_watermark_ms;
         let group_state = contains_group_state(&input_relation);
@@ -5248,7 +5472,11 @@ async fn run_streaming_loop(
             if ran {
                 handle.set_message("Processing new data");
                 // Watermark/dedup extraction from the plan shape.
-                let (watermark, dedup) = extract_plan_specs(&input_relation);
+                let (watermark, dedup) = if is_stream_join {
+                    extract_plan_specs_above_stream_join(&input_relation)
+                } else {
+                    extract_plan_specs(&input_relation)
+                };
                 let filtering_watermark_ms = previous_watermark_ms;
                 batch_watermark_ms = filtering_watermark_ms;
                 let event_time = match &watermark {
@@ -5644,6 +5872,7 @@ async fn run_streaming_loop(
                     )
                     .await?;
             }
+            commit_source_offsets(&session, &mut source).await?;
             if handle.stopped.load(Ordering::SeqCst) {
                 break;
             }
@@ -5696,6 +5925,77 @@ async fn run_streaming_loop(
     drop(checkpoint);
     handle.set_status("TERMINATED");
     handle.terminated.notify_waiters();
+}
+
+/// True when an `Aggregate` exists strictly *above* the stream-stream `Join`
+/// (ignoring aggregations inside the join's individual streaming inputs).
+fn has_aggregate_above_stream_join(rel: &proto::Relation) -> bool {
+    use proto::relation::RelType;
+    match &rel.rel_type {
+        Some(RelType::Join(join))
+            if join.left.as_deref().is_some_and(contains_streaming)
+                && join.right.as_deref().is_some_and(contains_streaming) =>
+        {
+            false
+        }
+        Some(RelType::Aggregate(_)) => true,
+        _ => relation_children(rel)
+            .into_iter()
+            .any(has_aggregate_above_stream_join),
+    }
+}
+
+/// Extract watermark and dedup specs strictly *above* a stream-stream `Join`
+/// (leaving per-side specs inside the join's inputs to `StreamJoinSource`).
+fn extract_plan_specs_above_stream_join(
+    rel: &proto::Relation,
+) -> (Option<WatermarkSpec>, Option<DedupSpec>) {
+    use proto::relation::RelType;
+    let mut wm = None;
+    let mut dd = None;
+    fn walk(
+        rel: &proto::Relation,
+        wm: &mut Option<WatermarkSpec>,
+        dd: &mut Option<DedupSpec>,
+    ) {
+        match &rel.rel_type {
+            Some(RelType::Join(join))
+                if join.left.as_deref().is_some_and(contains_streaming)
+                    && join.right.as_deref().is_some_and(contains_streaming) => {}
+            Some(RelType::WithWatermark(w)) => {
+                if wm.is_none() {
+                    if let Ok(delay) = parse_spark_duration(&w.delay_threshold) {
+                        *wm = Some(WatermarkSpec {
+                            event_time_col: w.event_time.clone(),
+                            delay,
+                        });
+                    }
+                }
+                if let Some(i) = &w.input {
+                    walk(i, wm, dd);
+                }
+            }
+            Some(RelType::Deduplicate(d)) => {
+                if dd.is_none() {
+                    *dd = Some(DedupSpec {
+                        columns: d.column_names.clone(),
+                        all_columns: d.all_columns_as_keys.unwrap_or(false),
+                        within_watermark: d.within_watermark.unwrap_or(false),
+                    });
+                }
+                if let Some(i) = &d.input {
+                    walk(i, wm, dd);
+                }
+            }
+            _ => {
+                for child in relation_children(rel) {
+                    walk(child, wm, dd);
+                }
+            }
+        }
+    }
+    walk(rel, &mut wm, &mut dd);
+    (wm, dd)
 }
 
 fn extract_plan_specs(rel: &proto::Relation) -> (Option<WatermarkSpec>, Option<DedupSpec>) {
@@ -6289,6 +6589,28 @@ async fn collect_plain_trigger(
             *last_version = Some(latest);
             let exhausted = batches.iter().map(|b| b.num_rows()).sum::<usize>() == 0;
             Ok((batches, exhausted))
+        }
+        SourceKind::PythonDataSource {
+            ds,
+            options,
+            explicit_schema,
+            current_offset_json,
+            pending_commit_offset_json,
+        } => {
+            let (end_offset_json, batches, has_data) = session
+                .read_python_datasource_stream_batch(
+                    ds,
+                    options,
+                    explicit_schema.as_deref(),
+                    current_offset_json.as_deref(),
+                )
+                .await?;
+            if !has_data {
+                return Ok((Vec::new(), true));
+            }
+            *current_offset_json = Some(end_offset_json.clone());
+            *pending_commit_offset_json = Some(end_offset_json);
+            Ok((batches, false))
         }
     }
 }
@@ -7362,7 +7684,51 @@ fn source_descriptions(source: &SourceKind) -> Vec<String> {
         )],
         SourceKind::TableSnapshot { .. } => vec!["StreamingTableSource".into()],
         SourceKind::Cdc { identifier, .. } => vec![format!("ChangeDataFeed[{identifier}]")],
+        SourceKind::PythonDataSource { ds, .. } => {
+            vec![format!("PythonDataSourceStream[{}]", ds.name)]
+        }
     }
+}
+
+/// Commit pending offsets for offset-aware streaming sources (such as Python
+/// `DataSourceStreamReader.commit(end)`) once a micro-batch finishes cleanly.
+async fn commit_source_offsets(
+    session: &ConnectSession,
+    source: &mut SourceKind,
+) -> Result<(), ConnectError> {
+    match source {
+        SourceKind::PythonDataSource {
+            ds,
+            options,
+            explicit_schema,
+            current_offset_json,
+            pending_commit_offset_json,
+        } => {
+            if let Some(end_offset) = pending_commit_offset_json.take() {
+                session
+                    .commit_python_datasource_stream_offset(
+                        ds,
+                        options,
+                        explicit_schema.as_deref(),
+                        &end_offset,
+                    )
+                    .await?;
+                *current_offset_json = Some(end_offset);
+            }
+        }
+        SourceKind::StreamJoin(join) => {
+            for side in &mut join.sides {
+                Box::pin(commit_source_offsets(session, &mut side.source)).await?;
+            }
+        }
+        SourceKind::Union(union) => {
+            for side in &mut union.sides {
+                Box::pin(commit_source_offsets(session, &mut side.source)).await?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 fn sink_description(sink_format: &str, sink_path: &str, table_name: &Option<String>) -> String {

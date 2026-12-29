@@ -14200,6 +14200,16 @@ impl ConnectSession {
                             .as_deref()
                             .filter(|schema| !schema.trim().is_empty());
                         if let Some(py_ds) = self.lookup_python_data_source(&format)? {
+                            if read.is_streaming {
+                                return self
+                                    .read_registered_python_data_source_schema(
+                                        &py_ds,
+                                        &source.paths,
+                                        &source.options,
+                                        schema,
+                                    )
+                                    .await;
+                            }
                             return self
                                 .read_registered_python_data_source(
                                     &py_ds,
@@ -19125,6 +19135,7 @@ async fn lateral_right_names(
         Some(RelType::Limit(l)) => l.input.as_deref(),
         Some(RelType::SubqueryAlias(a)) => a.input.as_deref(),
         Some(RelType::Hint(h)) => h.input.as_deref(),
+        Some(RelType::WithRelations(w)) => w.root.as_deref(),
         Some(RelType::ToDf(t)) => {
             names.extend(t.column_names.iter().map(|n| n.to_ascii_lowercase()));
             t.input.as_deref()
@@ -19201,6 +19212,11 @@ fn bind_lateral_outer_references(
         Some(proto::relation::RelType::Hint(hint)) => {
             if let Some(input) = &mut hint.input {
                 replaced += bind_lateral_outer_references(input, outer, left_batch, row)?;
+            }
+        }
+        Some(proto::relation::RelType::WithRelations(with)) => {
+            if let Some(root) = &mut with.root {
+                replaced += bind_lateral_outer_references(root, outer, left_batch, row)?;
             }
         }
         Some(proto::relation::RelType::ToDf(to_df)) => {
@@ -19341,10 +19357,10 @@ fn bind_lateral_outer_expression(
                 }
             }
         }
-        ExprType::SubqueryExpression(_) => {
-            return Err(ConnectError::UnsupportedPlan(
-                "nested correlated subqueries inside LateralJoin are not supported yet".into(),
-            ));
+        ExprType::SubqueryExpression(subquery) => {
+            for value in &mut subquery.in_subquery_values {
+                replaced += bind_lateral_outer_expression(value, outer, left_batch, row)?;
+            }
         }
         ExprType::UnresolvedStar(star) if star.plan_id == Some(outer.plan_id) => {
             return Err(ConnectError::UnsupportedPlan(
@@ -24049,18 +24065,49 @@ fn connect_expression(
                     datafusion::logical_expr::expr::Exists::new(subquery_plan, false),
                 )),
                 Ok(SubqueryType::In) => {
-                    let values = subquery
+                    let mut values = subquery
                         .in_subquery_values
                         .iter()
                         .map(|value| connect_expression(value, session))
                         .collect::<Result<Vec<_>, _>>()?;
-                    let [value] = <[Expr; 1]>::try_from(values).map_err(|_| {
-                        ConnectError::UnsupportedPlan(
-                            "IN subquery with several values is not supported yet".into(),
-                        )
-                    })?;
+                    let rhs_len = subquery_plan.subquery.schema().fields().len();
+                    if values.is_empty() {
+                        return Err(ConnectError::UnsupportedPlan(
+                            "IN subquery requires at least one comparison expression".into(),
+                        ));
+                    }
+                    // PySpark's `F.struct("a", "b").isin(subq)` may send either
+                    // multiple `in_subquery_values` or a single `named_struct` / `struct`
+                    // call against a multi-column subquery.
+                    if values.len() == 1 && rhs_len > 1 {
+                        if let Expr::ScalarFunction(func) = &values[0] {
+                            let fname = func.func.name();
+                            if fname.eq_ignore_ascii_case("named_struct") && func.args.len() % 2 == 0 {
+                                values = func
+                                    .args
+                                    .iter()
+                                    .skip(1)
+                                    .step_by(2)
+                                    .cloned()
+                                    .collect();
+                            } else if fname.eq_ignore_ascii_case("struct") {
+                                values = func.args.clone();
+                            }
+                        }
+                    }
+                    let lhs_len = values.len();
+                    if lhs_len != rhs_len {
+                        return Err(ConnectError::UnsupportedPlan(format!(
+                            "[DATATYPE_MISMATCH.IN_SUBQUERY_LENGTH_MISMATCH] The number of columns in the left hand side of an IN subquery does not match the number of columns in the output of subquery. Left hand side columns(length: {lhs_len}), right hand side columns(length: {rhs_len}). SQLSTATE: 42K09"
+                        )));
+                    }
+                    let expr = if lhs_len == 1 {
+                        values.pop().expect("len == 1")
+                    } else {
+                        datafusion::functions::core::expr_fn::r#struct(values)
+                    };
                     Ok(Expr::InSubquery(datafusion::logical_expr::expr::InSubquery::new(
-                        Box::new(value),
+                        Box::new(expr),
                         subquery_plan,
                         false,
                     )))
