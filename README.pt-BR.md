@@ -98,24 +98,24 @@ Spark e DuckDB rodaram no próprio processo:
 
 | Consulta | Spark 4.3.0 | spark-rust `v1.0.0` | DuckDB 2.0.1 | vs. Spark | vs. DuckDB |
 |---|---:|---:|---:|---:|---:|
-| agregação, 10M linhas | 183 ms | **25 ms** | 32 ms | **7,3×** | **1,3×** |
-| `GROUP BY` 1.000 chaves, 10M linhas | 267 ms | **44 ms** | 116 ms | **6,1×** | **2,6×** |
-| `GROUP BY` 1M chaves, 10M linhas | 1.307 ms | **203 ms** | 559 ms | **6,5×** | **2,8×** |
-| join 5M × 1,7M | 959 ms | **65 ms** | 218 ms | **14,7×** | **3,3×** |
-| ordenação 10M, `LIMIT 5` | 253 ms | **33 ms** | 118 ms | **7,6×** | **3,5×** |
-| `concat` + `LIKE` em strings, 5M linhas | 281 ms | **80 ms** | 286 ms | **3,5×** | **3,6×** |
-| Parquet join 5M × 100k + agregação | 254 ms | **46 ms** | 60 ms | **5,5×** | **1,3×** |
-| Parquet ordenação 5M, `LIMIT 10` | 224 ms | **12 ms** | 31 ms | **19,4×** | **2,7×** |
-| escrita Parquet 5M linhas (Snappy) | 517 ms | **113 ms** | 325 ms | **4,6×** | **2,9×** |
-| **Pico RSS (`VmHWM`, suíte completa)** | 2.505 MB | **262 MB** | 488 MB | **9,5× menos** | **1,9× menos** |
+| agregação, 10M linhas | 162 ms | **26 ms** | 33 ms | **6,3×** | **1,3×** |
+| `GROUP BY` 1.000 chaves, 10M linhas | 240 ms | **42 ms** | 120 ms | **5,8×** | **2,9×** |
+| `GROUP BY` 1M chaves, 10M linhas | 1.209 ms | **235 ms** | 587 ms | **5,1×** | **2,5×** |
+| join 5M × 1,7M | 964 ms | **86 ms** | 243 ms | **11,3×** | **2,8×** |
+| ordenação 10M, `LIMIT 5` | 322 ms | **37 ms** | 121 ms | **8,8×** | **3,3×** |
+| `concat` + `LIKE` em strings, 5M linhas | 333 ms | **82 ms** | 307 ms | **4,0×** | **3,7×** |
+| Parquet filtro + `GROUP BY` 1k chaves, 5M linhas | 238 ms | **35 ms** | 38 ms | **6,7×** | **1,1×** |
+| Parquet join 5M × 100k + agregação | 282 ms | **48 ms** | 66 ms | **5,9×** | **1,4×** |
+| Parquet ordenação 5M, `LIMIT 10` | 244 ms | **12 ms** | 33 ms | **21,0×** | **2,9×** |
+| escrita Parquet 5M linhas (Snappy) | 618 ms | **114 ms** | 346 ms | **5,4×** | **3,0×** |
+| **Pico RSS (`VmHWM`, suíte completa)** | 2.413 MB | **263 MB** | 689 MB | **9,2× menos** | **2,6× menos** |
 
-- Mais rápido em **13 das 14 consultas** no geral frente ao DuckDB 2.0.1 (**10
-  de 10** sobre `range()` e **3 de 4** sobre Parquet, com empate técnico de
-  0,5 ms na consulta restante de filtro + `GROUP BY` sobre Parquet mesmo
-  incluindo ~5,7 ms de ida e volta cliente-servidor do Spark Connect).
-- Mais rápido que o Apache Spark 4.3.0 em **14 de 14 consultas** (de 1,6× até
-  19,4×), consumindo **9,5× menos memória** (e **1,9× menos** que o DuckDB
-  2.0.1).
+- Mais rápido em **14 das 14 consultas** frente a **ambos** Apache Spark 4.3.0
+  (de 1,7× até 21,0×) e DuckDB 2.0.1 (**10 de 10** sobre `range()` e **4 de 4**
+  sobre Parquet, de 1,1× até 3,7×), mesmo incluindo toda a ida e volta
+  cliente-servidor do Spark Connect gRPC+Arrow.
+- Consome **9,2× menos memória** que o Apache Spark 4.3.0 e **2,6× menos** que
+  o DuckDB 2.0.1.
 - Tabelas completas das 14 consultas, metodologia e ressalvas:
   [compatibilidade e benchmarks](docs/pt/compatibilidade.md).
 
