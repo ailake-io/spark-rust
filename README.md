@@ -54,19 +54,22 @@ spark = SparkSession.builder.remote("sc://localhost:15002").getOrCreate()
     4.3.0 Parquet model persistence verified live across **13 models**.
   - **GraphX**: distributed BSP/Pregel execution over in-process and
     multi-host TCP transports (`TcpBspCluster::bind_hosts` / scheduler worker
-    placement) with sender-side combiners and superstep checkpointing for
-    fault-tolerant worker recovery.
+    placement) with sender-side combiners, peer failure timeouts, and
+    superstep checkpointing verified across independent Docker containers.
   - **Python UDFs & RDD**: scalar, Arrow and pandas UDFs, `mapInPandas`
     planned through `PythonMapPartitionsNode` → `PythonMapPartitionsPlanner` →
-    `PythonMapPartitionsExec` (with HMAC-SHA256 Ballista logical/physical
-    codecs), `applyInPandas`, UDTFs and `python/spark_rust_rdd.py` (with
-    Spark-exact `cartesian` and `saveAsTextFile` partition layouts and
-    configurable `SPARK_RUST_PYSPARK_HASH_PROFILE`).
+    `PythonMapPartitionsExec` (with HMAC-SHA256 Ballista codecs and global
+    partition slicing, verified with live multi-host `SIGKILL` worker
+    failover), `applyInPandas`, UDTFs and `python/spark_rust_rdd.py` (with
+    distributed `cartesian`, 1-file-per-partition `saveAsTextFile` across
+    local/object storage and all 7 codecs, and configurable
+    `SPARK_RUST_PYSPARK_HASH_PROFILE`).
 - **Cluster & high availability**: master + workers (Apache Ballista), Arrow
   Flight shuffle, active leader failover, staged write retries with a
-  two-phase `WriteCommitLedger` (exclusive leases, crash-window orphan
-  recovery and concurrent retry coordination), and ready-to-use Docker Compose
-  and Kubernetes manifests—no YARN, Hadoop or ZooKeeper.
+  two-phase lease-fenced `WriteCommitLedger` (exclusive leases with
+  conditional renewal, stale-writer fencing, crash-window orphan recovery and
+  concurrent retry coordination), and ready-to-use Docker Compose and
+  Kubernetes manifests—no YARN, Hadoop or ZooKeeper.
 - **Lakehouse platform**: Unity Catalog (grants, groups, owners, row filters,
   column masks, lineage, personal access tokens and `admin`/`writer`/`reader`
   RBAC), Lakeflow-style declarative pipelines with expectations and CDC, DAG
@@ -91,22 +94,21 @@ gRPC + Arrow** client-server round trip, while Spark and DuckDB ran in-process:
 
 | Query | Spark 4.3.0 | spark-rust `v1.0.0` | DuckDB 2.0.1 | vs. Spark | vs. DuckDB |
 |---|---:|---:|---:|---:|---:|
-| aggregate, 10M rows | 216 ms | 49 ms | **39 ms** | **4.4×** | 0.8× |
-| `GROUP BY` 1,000 keys, 10M rows | 484 ms | **61 ms** | 147 ms | **8.0×** | **2.4×** |
-| `GROUP BY` 1M keys, 10M rows | 1,576 ms | **441 ms** | 845 ms | **3.6×** | **1.9×** |
-| join 5M × 1.7M | 1,242 ms | **109 ms** | 297 ms | **11.4×** | **2.7×** |
-| sort 10M, `LIMIT 5` | 366 ms | **53 ms** | 149 ms | **6.9×** | **2.8×** |
-| string `concat` + `LIKE`, 5M rows | 355 ms | **107 ms** | 363 ms | **3.3×** | **3.4×** |
-| Parquet join 5M × 100k + aggregate | 385 ms | **74 ms** | 118 ms | **5.2×** | **1.6×** |
-| Parquet sort 5M, `LIMIT 10` | 358 ms | **17 ms** | 53 ms | **21.7×** | **3.2×** |
-| Parquet write 5M rows (Snappy) | 661 ms | **585 ms** | 723 ms | **1.1×** | **1.2×** |
-| **Peak RSS (`VmHWM`, full suite)** | 2,608 MB | **270 MB** | 590 MB | **9.7× less** | **2.2× less** |
+| aggregate, 10M rows | 136 ms | **30 ms** | 31 ms | **4.6×** | **1.1×** |
+| `GROUP BY` 1,000 keys, 10M rows | 247 ms | **57 ms** | 115 ms | **4.3×** | **2.0×** |
+| `GROUP BY` 1M keys, 10M rows | 1,225 ms | **208 ms** | 554 ms | **5.9×** | **2.7×** |
+| join 5M × 1.7M | 995 ms | **70 ms** | 196 ms | **14.2×** | **2.8×** |
+| sort 10M, `LIMIT 5` | 271 ms | **40 ms** | 118 ms | **6.8×** | **3.0×** |
+| string `concat` + `LIKE`, 5M rows | 297 ms | **83 ms** | 279 ms | **3.6×** | **3.4×** |
+| Parquet join 5M × 100k + aggregate | 249 ms | **45 ms** | 60 ms | **5.6×** | **1.3×** |
+| Parquet sort 5M, `LIMIT 10` | 248 ms | **10 ms** | 30 ms | **24.0×** | **2.9×** |
+| Parquet write 5M rows (Snappy) | 523 ms | 373 ms | **321 ms** | **1.4×** | 0.9× |
+| **Peak RSS (`VmHWM`, full suite)** | 2,552 MB | **284 MB** | 602 MB | **9.0× less** | **2.1× less** |
 
-- Fastest on **12 of 14 queries** overall against DuckDB 2.0.1 (**9 of 10**
-  over `range()` and **3 of 4** over Parquet; **13 of 14** against DuckDB
-  1.5.3).
-- Faster than Apache Spark 4.3.0 on **14 of 14 queries** (1.1× to 21.7×), with
-  **9.7× lower peak memory** (and **2.2× lower** than DuckDB 2.0.1).
+- Fastest on **12 of 14 queries** overall against DuckDB 2.0.1 (**10 of 10**
+  over `range()` and **2 of 4** over Parquet).
+- Faster than Apache Spark 4.3.0 on **14 of 14 queries** (1.2× to 24.0×), with
+  **9.0× lower peak memory** (and **2.1× lower** than DuckDB 2.0.1).
 - Full 14-query tables, methodology and caveats:
   [compatibility and benchmarks](docs/en/compatibility.md).
 

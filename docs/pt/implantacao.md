@@ -236,6 +236,9 @@ local, NFSv4).
 | `SPARK_RUST_PYTHON_EXECUTABLE` | connect, worker | Python usado nas UDFs Python |
 | `SPARK_RUST_AVRO_SCHEMA_CA_CERT` | connect | certificado CA PEM adicional para `avroSchemaUrl` HTTPS (também lê `SSL_CERT_FILE`) |
 | `SPARK_RUST_PYSPARK_HASH_PROFILE` | connect, worker | perfil de hash CPython do `engine-rdd` (`auto`, `siphash13`, `siphash24`) |
+| `SPARK_RUST_EXECUTOR_TIMEOUT_SECS` | master | tempo limite de heartbeat para declarar um worker morto e reescalonar tarefas (padrão 180) |
+| `SPARK_RUST_EXPIRE_DEAD_EXECUTOR_SECS` | master | intervalo de varredura de workers mortos (padrão 15) |
+| `SPARK_RUST_EXECUTOR_HEARTBEAT_SECS` | worker | intervalo de heartbeat do worker para o master (padrão 60) |
 | `RUST_LOG` | todos | nível de log (`warn` por padrão) |
 
 ## Lacunas conhecidas
@@ -248,11 +251,13 @@ local, NFSv4).
   `SPARK_RUST_FAILOVER_TIMEOUT_SECS`, padrão 120); escritas em staging
   (Parquet, CSV, JSON, Avro) repetem automaticamente no novo líder via cache
   de líder ativo, e informar `commitId` (ou `spark.rust.write.commitId`)
-  habilita o protocolo em duas fases do `WriteCommitLedger`: lock exclusivo
-  com lease (`O_CREAT|O_EXCL` local / `PutMode::Create` em object store)
-  coordenando tentativas concorrentes, manifesto `.pending.json` gravado
-  antes da publicação e limpeza automática de arquivos órfãos na recuperação
-  após queda entre publicação e gravação do marcador `<commit_id>.json`.
+  habilita o protocolo em duas fases com fencing de lease do
+  `WriteCommitLedger`: lock exclusivo com lease e geração (`O_CREAT|O_EXCL`
+  local / `PutMode::Create` em object store), renovação condicional de lease
+  (`renew_lease`), manifesto `.pending.json` gravado antes da publicação,
+  revalidação de lease antes de cada arquivo promovido e criação exclusiva de
+  `<commit_id>.json`, impedindo que um escritor lento cujo lease expirou
+  publique sobre a nova tentativa e limpando arquivos órfãos após queda.
   Consultas que já devolviam linhas falham e o cliente repete. Um
   master parado com SIGTERM antes termina as consultas em execução.
 - Código com `SparkContext`/RDD não tem forma Spark Connect; veja

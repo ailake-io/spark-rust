@@ -233,6 +233,9 @@ The lock needs a filesystem with working `flock` (local disks, NFSv4).
 | `SPARK_RUST_PYTHON_EXECUTABLE` | connect, worker | Python used for Python UDFs |
 | `SPARK_RUST_AVRO_SCHEMA_CA_CERT` | connect | additional PEM root CA certificate for HTTPS `avroSchemaUrl` (also honors `SSL_CERT_FILE`) |
 | `SPARK_RUST_PYSPARK_HASH_PROFILE` | connect, worker | CPython hash profile for `engine-rdd` (`auto`, `siphash13`, `siphash24`) |
+| `SPARK_RUST_EXECUTOR_TIMEOUT_SECS` | master | heartbeat timeout before marking a worker dead and rescheduling tasks (default 180) |
+| `SPARK_RUST_EXPIRE_DEAD_EXECUTOR_SECS` | master | dead-worker sweep interval in seconds (default 15) |
+| `SPARK_RUST_EXECUTOR_HEARTBEAT_SECS` | worker | worker-to-master heartbeat interval in seconds (default 60) |
 | `RUST_LOG` | all | log level (`warn` by default) |
 
 ## Known gaps
@@ -245,13 +248,14 @@ The lock needs a filesystem with working `flock` (local disks, NFSv4).
   `SPARK_RUST_FAILOVER_TIMEOUT_SECS`, default 120); staged writes (Parquet,
   CSV, JSON, Avro) automatically retry on the newly elected leader via the
   active-leader cache, and supplying `commitId` (or
-  `spark.rust.write.commitId`) enables the two-phase `WriteCommitLedger`:
-  exclusive lease locks (`O_CREAT|O_EXCL` locally / `PutMode::Create` on
-  object storage) coordinate concurrent retries, `.pending.json` intent
-  manifests are recorded before publishing, and orphaned published files from
-  a crash between publication and writing `<commit_id>.json` are cleaned up
-  automatically on retry. Queries that were already streaming rows fail and
-  must be retried by the client. A master stopped with SIGTERM first finishes
-  its running queries.
+  `spark.rust.write.commitId`) enables the two-phase lease-fenced
+  `WriteCommitLedger`: generation-stamped exclusive lease locks
+  (`O_CREAT|O_EXCL` locally / `PutMode::Create` on object storage),
+  conditional lease renewal (`renew_lease`), `.pending.json` intent manifests
+  recorded before publishing, active lease verification before every promoted
+  file, and atomic exclusive creation of `<commit_id>.json`, fencing slow
+  writers whose lease expired and cleaning up orphaned files after crashes.
+  Queries that were already streaming rows fail and must be retried by the
+  client. A master stopped with SIGTERM first finishes its running queries.
 - `SparkContext`/RDD code has no Spark Connect form; see
   [legacy JVM code](legacy-jvm.md).

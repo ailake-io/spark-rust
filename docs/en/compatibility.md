@@ -47,16 +47,16 @@ engines (14/14).
 
 | Query | Spark 4.3.0 (ms) | spark-rust (ms) | DuckDB 2.0.1 (ms) |
 |---|---:|---:|---:|
-| aggregate, 10M rows | 216.2 | 49.2 | **39.1** |
-| `GROUP BY` 1,000 keys, 10M rows | 483.9 | **60.8** | 146.9 |
-| `GROUP BY` 1M keys, 10M rows | 1,576.0 | **441.3** | 845.2 |
-| join 5M × 1.7M | 1,241.8 | **109.1** | 296.6 |
-| `count(DISTINCT)`, 10M rows | 400.6 | **130.2** | 351.0 |
-| sort 10M, `LIMIT 5` | 365.8 | **53.2** | 148.7 |
-| `row_number()` window, 2M rows | 355.5 | **228.4** | 249.4 |
-| string `concat` + `LIKE`, 5M rows | 354.8 | **107.2** | 362.8 |
-| CTE + filter, 20M rows | 113.9 | **69.9** | 160.5 |
-| aggregate, 50M rows | 157.5 | **138.5** | 164.0 |
+| aggregate, 10M rows | 136.3 | **29.6** | 31.4 |
+| `GROUP BY` 1,000 keys, 10M rows | 246.9 | **57.1** | 114.8 |
+| `GROUP BY` 1M keys, 10M rows | 1,224.6 | **207.7** | 553.8 |
+| join 5M × 1.7M | 995.3 | **70.1** | 195.8 |
+| `count(DISTINCT)`, 10M rows | 282.7 | **69.4** | 213.5 |
+| sort 10M, `LIMIT 5` | 271.1 | **39.7** | 118.4 |
+| `row_number()` window, 2M rows | 269.7 | **152.8** | 166.2 |
+| string `concat` + `LIKE`, 5M rows | 296.5 | **82.6** | 278.8 |
+| CTE + filter, 20M rows | 69.0 | **52.2** | 123.1 |
+| aggregate, 50M rows | 126.0 | **106.8** | 129.3 |
 
 ### Queries over Parquet files (5M rows, Snappy) and peak memory
 
@@ -64,16 +64,16 @@ Pre-generated Parquet files on disk (four 1.25M-row `fact` files + one 100k-row 
 
 | Scenario | Spark 4.3.0 | spark-rust | DuckDB 2.0.1 |
 |---|---:|---:|---:|
-| Parquet filter + `GROUP BY` 1,000 keys, 5M rows | 332.4 ms | 77.3 ms | **54.4 ms** |
-| Parquet join 5M × 100k + aggregate | 385.0 ms | **73.7 ms** | 117.6 ms |
-| Parquet sort 5M, `LIMIT 10` | 357.7 ms | **16.5 ms** | 52.7 ms |
-| Parquet write 5M rows (Snappy) | 660.8 ms | **584.7 ms** | 723.0 ms |
-| Peak RSS (`VmHWM`, full suite) | 2,607.7 MB | **270.1 MB** | 590.3 MB |
+| Parquet filter + `GROUP BY` 1,000 keys, 5M rows | 215.3 ms | 44.5 ms | **36.0 ms** |
+| Parquet join 5M × 100k + aggregate | 249.1 ms | **44.6 ms** | 59.8 ms |
+| Parquet sort 5M, `LIMIT 10` | 247.6 ms | **10.3 ms** | 30.4 ms |
+| Parquet write 5M rows (Snappy) | 522.7 ms | 372.6 ms | **321.3 ms** |
+| Peak RSS (`VmHWM`, full suite) | 2,552.1 MB | **284.0 MB** | 602.1 MB |
 
 How to read it:
 
-- spark-rust was fastest on **12 of 14 queries** (**9 of 10** over `range()` and **3 of 4** over Parquet) against DuckDB 2.0.1 (13 of 14 against DuckDB 1.5.3) and beat Apache Spark 4.3.0 on **all 14 queries** (from **1.13×** up to **21.7×** on Parquet Top-N and **11.4×** on join 5M × 1.7M), while using **9.7× less RAM** than Spark (`270 MB` vs. `2,608 MB`) and **2.2× less** than DuckDB 2.0.1 (`590 MB`).
-- DuckDB 2.0.1 won on pure 10M-row `range()` aggregate (39.1 ms vs. 49.2 ms) and Parquet filter + 1,000-key `GROUP BY` (54.4 ms vs. 77.3 ms, where spark-rust includes the Spark Connect round trip).
+- spark-rust (`--release`, commit `ff94e30`) was fastest on **12 of 14 queries** (**10 of 10** over `range()` and **2 of 4** over Parquet) against DuckDB 2.0.1 and beat Apache Spark 4.3.0 on **all 14 queries** (from **1.18×** up to **23.95×** on Parquet Top-N and **14.19×** on join 5M × 1.7M), while using **9.0× less RAM** than Spark (`284 MB` vs. `2,552 MB`) and **2.1× less** than DuckDB 2.0.1 (`602 MB`).
+- DuckDB 2.0.1 won on Parquet filter + 1,000-key `GROUP BY` (36.0 ms vs. 44.5 ms) and 5M-row Parquet write (321.3 ms vs. 372.6 ms), where spark-rust includes the full Spark Connect round trip.
 - Spark Connect adds a round trip and Arrow transfer to spark-rust's numbers;
   Spark and DuckDB ran in-process.
 - This is one laptop and generated data: use it for orders of magnitude, not
@@ -99,13 +99,14 @@ The engine uses ICU4X for Unicode sort keys and locale tailoring. On the full `p
 
 ## Known differences
 
-- **Spark Connect 4.3.0** covers compressed plans, reattachment, schema and file analysis, catalog operations, the Python Data Source API, and all nine Pipeline subcommands. The `sameSemantics` matrix passed 5/5 and canonicalizes `Drop`/`WithColumnsRenamed`/`Repartition`/`Sample` with a normalized DataFusion logical-plan fallback; `semanticHash` uses cross-process deterministic SHA-256 consistent with `sameSemantics` (Catalyst's internal JVM `hashCode` integer is not a public contract). `ExecuteExternalCommand` uses the [JVM plugin](legacy-jvm.md).
-- **Write failover** uses the two-phase `WriteCommitLedger` protocol (`commitId` / `spark.rust.write.commitId`): an exclusive lease lock (`O_CREAT|O_EXCL` locally, `PutMode::Create` on object stores) serializes concurrent retries, a `.pending.json` intent manifest is written before promoting staged files, and retries automatically purge uncommitted orphan files if a crash occurs between publication and `<commit_id>.json` (verified across crash-window, 4-way concurrency, and `s3://` tests).
-- **Python in clusters**: `RelType::MapPartitions` (`mapInPandas`/`mapInArrow`) lowers directly to `PythonMapPartitionsNode` → `PythonMapPartitionsPlanner` → `PythonMapPartitionsExec` in DataFusion/Ballista plans, with HMAC-SHA256-authenticated `LogicalNodeCodec` and `PhysicalNodeCodec` registered on `connect`, `master`, and `worker` (5/5 unit tests + `test_spark_rust_rdd_lineage.py`).
+- **Spark Connect 4.3.0** covers compressed plans, reattachment, schema and file analysis, catalog operations, the Python Data Source API, and all nine Pipeline subcommands. The `sameSemantics` matrix passed 5/5 and canonicalizes `Drop`/`WithColumnsRenamed`/`Repartition`/`Sample` with a normalized DataFusion logical-plan fallback; `semanticHash` uses SHA-256 for a cross-process stable value on deterministic plans (Catalyst's internal JVM `hashCode` integer is not a public contract). `ExecuteExternalCommand` uses the [JVM plugin](legacy-jvm.md).
+- **Write failover** uses the two-phase lease-fenced `WriteCommitLedger` protocol (`commitId` / `spark.rust.write.commitId`): an exclusive generation-stamped lease lock (`O_CREAT|O_EXCL` locally, `PutMode::Create` on object stores), conditional lease renewal (`renew_lease` via `PutMode::Update` / inode check), active lease re-verification before `.pending.json`, before every promoted file, and atomic exclusive creation of `<commit_id>.json`, fencing slow writers whose lease expired and purging orphan files after crashes (verified across **7/7** `write_commit_ledger_tests`, including expired-lease fencing while a retry is in flight and after a retry commits on both local FS and S3 `InMemory`).
+- **Python in clusters**: `RelType::MapPartitions` (`mapInPandas`/`mapInArrow`) lowers directly to `PythonMapPartitionsNode` → `PythonMapPartitionsPlanner` → `PythonMapPartitionsExec` in DataFusion/Ballista plans, with HMAC-SHA256-authenticated `LogicalNodeCodec`, `PhysicalNodeCodec`, and `PartitionSlicer` (preserving global `SPARK_RUST_PARTITION_ID` across workers) registered on `connect`, `master`, and `worker`, plus logical codecs for `SortWithinPartitions`, `KeptSort`, `SparkLocalScan`, and multi-partition `MemTable`. Verified on a multi-host Docker cluster (4 independent containers on an isolated bridge network: `sr-master`, `sr-worker-1`, `sr-worker-2`, `sr-connect`), running `mapInPandas` across both workers (`pids=0..7`), multi-host `cartesian` with exact accumulators, and live `docker kill -s SIGKILL sr-worker-2` mid-flight with automatic rescheduling and exact recovery (`40/40` rows, `210/210` accumulators).
 - **MLlib** streams partitions in parallel for `LinearRegression` (including `weightCol`, verified to `3.91e-14` across all 8 `fitIntercept`/`standardization`/`regParam` combos against Spark 4.3.0), `KMeans`, and `NaiveBayes`. Bidirectional Spark 4.3.0 ↔ `spark-rust` Parquet persistence was verified live for **13/13 models** (`LinearRegression`, `LogisticRegression`, `LinearSVC`, `KMeans`, `NaiveBayes`, `StandardScaler`, `MaxAbsScaler`, `MinMaxScaler`, `PCA`, `StringIndexer`, `DecisionTreeClassifier`, `RandomForestClassifier`, `GeneralizedLinearRegression`).
-- **GraphX** provides distributed BSP/Pregel over TCP with multi-host binding (`TcpBspCluster::bind_hosts`), scheduler worker placement (`TcpBspCluster::from_scheduler_workers` / `plan_cluster_placement`), and fault-tolerant superstep checkpointing with worker crash recovery (`distributed_pregel_fault_tolerant`, 5/5 tests including mid-superstep injected failure).
+- **GraphX** provides distributed BSP/Pregel over TCP with multi-host binding (`TcpBspCluster::bind_hosts`), peer accept/read timeouts for dead-worker detection, scheduler worker placement (`TcpBspCluster::from_scheduler_workers` / `plan_cluster_placement`), and fault-tolerant superstep checkpointing with worker crash recovery (`distributed_pregel_fault_tolerant`, **5/5** unit tests + live multi-host verification across **3 independent Docker containers** with a superstep-2 crash, checkpoint rollback, and exact `12/12` vertex convergence).
 - **SQL and formats**: the `LATERAL` fallback uses `SPARK_RUST_LATERAL_MAX_BINDINGS` (default 10,000) as a bounded memoization cache (evicting on saturation rather than failing past 10k distinct outer values; verified live with 15 distinct outer values and `MAX_BINDINGS=3`). `to_avro` without schema matches Spark 4.3.0 byte-for-byte on literals (6/6), and partitioned Avro read/write on real MinIO S3 with HTTPS `avroSchemaUrl` was verified live against Spark 4.3.0. The `UNICODE_AI` `COUNT(DISTINCT)` difference (`28` vs. `27`) remains due to the ICU4J inconsistency noted above.
-- **RDD**: in the Python adapter (`python/spark_rust_rdd.py`), `cartesian` preserves `P_l * P_r` partitions, per-left-item re-evaluation, and skips right evaluation on empty left partitions; `saveAsTextFile` writes one file per partition (including empty partitions), supports `compressionCodecClass` (`GzipCodec`, `BZip2Codec`, `DeflateCodec`, etc.), and guards existing paths before evaluating partitions. In `engine-rdd`, `PySparkHashProfile::configured()` allows selecting the CPython profile process-wide via `SPARK_RUST_PYSPARK_HASH_PROFILE=auto|siphash13|siphash24` (keeping `SipHash24` default for backward compatibility with Python 3.10 fixtures), alongside `PySparkAutoPartitioner`.
+- **RDD**: in the Python adapter (`python/spark_rust_rdd.py`), `cartesian` runs fully distributed (no driver `.collect()` and no `crossJoin` fallback), preserving `P_l * P_r` partitions, per-left-item right re-evaluation, and empty-left short-circuiting for both known and unknown partition counts; `saveAsTextFile` uses `write_text_rdd_with_options` to emit exact 1-file-per-partition layouts (`part-00000..part-(N-1)` including empty partitions and `emptyRDD`), pre-evaluation `PATH_ALREADY_EXISTS` guards, and all 7 codecs (`uncompressed`, `gzip`, `bzip2`, `deflate`, `snappy`, `lz4`, `zstd`) on both local FS and remote object stores (`s3://`, `gs://`, `abfss://`, `oci://`) — verified live on local disk and real MinIO `s3://` + `test_spark_rust_rdd_lineage.py`. In `engine-rdd`, `PySparkHashProfile::configured()` allows selecting the CPython profile process-wide via `SPARK_RUST_PYSPARK_HASH_PROFILE=auto|siphash13|siphash24` (keeping `SipHash24` default for backward compatibility with Python 3.10 fixtures), alongside `PySparkAutoPartitioner`.
+- **Consolidated regression at commit `ff94e30`**: **373/373** workspace unit & compatibility tests (`engine-core` 0/0, `engine-graph` 5/5, `engine-ml` 16/16, `engine-rdd` 43/43, `engine-cluster` 4/4, `engine-platform` 11/11, `engine-sql` 164/164, `engine-connect` 130/130) + live differential suites against Apache Spark 4.3.0 (MLlib 13/13 + `weightCol` 8/8, `to_avro` 6/6, `LATERAL`, `semanticHash`, `p127`, Avro 8/8, MinIO S3/HTTPS, RDD local/MinIO, and multi-host Docker GraphX/Ballista `SIGKILL` failover) passed 100%.
 - **Accepted architectural differences**: `EXPLAIN` prints DataFusion plans rather than Catalyst/JVM codegen; row order without `ORDER BY` is deterministic in spark-rust; Unicode collations use ICU4X (Spark uses ICU4J).
 
 - `SparkContext`/RDD APIs are not part of Spark Connect. `python/spark_rust_rdd.py`
