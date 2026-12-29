@@ -94,23 +94,23 @@ gRPC + Arrow** client-server round trip, while Spark and DuckDB ran in-process:
 
 | Query | Spark 4.3.0 | spark-rust `v1.0.0` | DuckDB 2.0.1 | vs. Spark | vs. DuckDB |
 |---|---:|---:|---:|---:|---:|
-| aggregate, 10M rows | 162 ms | **26 ms** | 33 ms | **6.3×** | **1.3×** |
-| `GROUP BY` 1,000 keys, 10M rows | 240 ms | **42 ms** | 120 ms | **5.8×** | **2.9×** |
-| `GROUP BY` 1M keys, 10M rows | 1,209 ms | **235 ms** | 587 ms | **5.1×** | **2.5×** |
-| join 5M × 1.7M | 964 ms | **86 ms** | 243 ms | **11.3×** | **2.8×** |
-| sort 10M, `LIMIT 5` | 322 ms | **37 ms** | 121 ms | **8.8×** | **3.3×** |
-| string `concat` + `LIKE`, 5M rows | 333 ms | **82 ms** | 307 ms | **4.0×** | **3.7×** |
-| Parquet filter + `GROUP BY` 1k keys, 5M rows | 238 ms | **35 ms** | 38 ms | **6.7×** | **1.1×** |
-| Parquet join 5M × 100k + aggregate | 282 ms | **48 ms** | 66 ms | **5.9×** | **1.4×** |
-| Parquet sort 5M, `LIMIT 10` | 244 ms | **12 ms** | 33 ms | **21.0×** | **2.9×** |
-| Parquet write 5M rows (Snappy) | 618 ms | **114 ms** | 346 ms | **5.4×** | **3.0×** |
-| **Peak RSS (`VmHWM`, full suite)** | 2,413 MB | **263 MB** | 689 MB | **9.2× less** | **2.6× less** |
+| aggregate, 10M rows | 153 ms | **25 ms** | 33 ms | **6.2×** | **1.3×** |
+| `GROUP BY` 1,000 keys, 10M rows | 271 ms | **41 ms** | 120 ms | **6.6×** | **2.9×** |
+| `GROUP BY` 1M keys, 10M rows | 1,267 ms | **203 ms** | 589 ms | **6.2×** | **2.9×** |
+| join 5M × 1.7M | 1,009 ms | **65 ms** | 240 ms | **15.6×** | **3.7×** |
+| sort 10M, `LIMIT 5` | 274 ms | **33 ms** | 124 ms | **8.3×** | **3.8×** |
+| string `concat` + `LIKE`, 5M rows | 305 ms | **82 ms** | 298 ms | **3.7×** | **3.6×** |
+| Parquet filter + `GROUP BY` 1k keys, 5M rows | 244 ms | **38 ms** | 40 ms | **6.5×** | **1.1×** |
+| Parquet join 5M × 100k + aggregate | 294 ms | **49 ms** | 69 ms | **5.9×** | **1.4×** |
+| Parquet sort 5M, `LIMIT 10` | 238 ms | **12 ms** | 36 ms | **20.2×** | **3.0×** |
+| Parquet write 5M rows (Snappy) | 584 ms | **118 ms** | 325 ms | **5.0×** | **2.8×** |
+| **Peak RSS (`VmHWM`, full suite)** | 2,400 MB | **267 MB** | 500 MB | **9.0× less** | **1.9× less** |
 
 - Fastest on **14 of 14 queries** overall against **both** Apache Spark 4.3.0
-  (1.7× to 21.0×) and DuckDB 2.0.1 (**10 of 10** over `range()` and **4 of 4**
-  over Parquet, 1.1× to 3.7×), even including the full Spark Connect gRPC+Arrow
+  (1.4× to 20.2×) and DuckDB 2.0.1 (**10 of 10** over `range()` and **4 of 4**
+  over Parquet, 1.1× to 4.1×), even including the full Spark Connect gRPC+Arrow
   client-server round trip.
-- **9.2× lower peak memory** than Apache Spark 4.3.0 and **2.6× lower** than
+- **9.0× lower peak memory** than Apache Spark 4.3.0 and **1.9× lower** than
   DuckDB 2.0.1.
 - Full 14-query tables, methodology and caveats:
   [compatibility and benchmarks](docs/en/compatibility.md).

@@ -85,7 +85,7 @@ remedidos no benchmark igualitário `--release`:
    - `SaveMode::Overwrite` não apaga mais o destino antes de executar a consulta:
      no ledger, a purga ocorre somente em `promote_and_commit_with_options(..., true)`
      após a gravação completa no staging; fora do ledger local, grava em staging
-     irmão e faz troca atômica somente em caso de sucesso, invalidando
+     irmão e publica com dois renames após o sucesso da consulta, invalidando
      `list_files_cache` após escrita (`overwrite_failure_preserves_existing_published_output_in_ledger`
      + `write_overwrite_safety_tests::overwrite_failure_preserves_existing_local_output`).
 2. **P1 — Cancelamento do writer Parquet paralelo**:
@@ -96,7 +96,8 @@ remedidos no benchmark igualitário `--release`:
 3. **P1 — RDD em streaming, partições explícitas e testes versionados**:
    - `write_text_rdd_with_options` reescrito para streaming por partição em
      staging local (`BufWriter` + encoders streaming `gzip`/`bzip2`/`zstd`) ou
-     `put` por partição em object store, sem reter batches ou payloads em RAM.
+     `put` por partição em object store. O caminho remoto e alguns codecs locais
+     ainda montam o conteúdo de uma partição em memória.
    - `NativeSession::read_batches` agora coalesce partições explícitas com
      múltiplos batches, corrigindo a divisão indevida de `MemorySourceConfig::repartition_evenly_by_size`
      descoberta no teste de volume de 50k linhas (4 partições preservadas).
@@ -125,3 +126,122 @@ remedidos no benchmark igualitário `--release`:
      Spark 4.3.0 (1,72× a 21,02×, Pico RSS `262,7 MB` vs `2.413,2 MB`) e **14/14**
      contra DuckDB 2.0.1 (1,08× a 3,73×, Pico RSS `262,7 MB` vs `689,0 MB`, com
      `p01` em `35,3 ms` vs `38,3 ms` e `p04` em `113,7 ms` vs `345,8 ms`).
+
+## Revisão de `60766b2` após as correções
+
+`60766b2` acrescenta documentação a `ef39a50`. Os binários unitários
+disponíveis com os testes novos passaram **173/173 SQL** e **131/131 Connect**.
+Isso inclui cancelamento do writer Parquet, heartbeat, promoção suspensa local
+e preservação em falha da consulta de overwrite. A regressão de **584/584**
+e as integrações local e Ballista são resultados registrados da rodada de
+`ef39a50`. Esta revisão reexecutou apenas SQL e Connect.
+
+1. **P0 — Commit e recuperação.** O heartbeat protege a geração do staging.
+   Connect e a API idempotente o param antes de promover. Uma promoção lenta
+   ainda pode perder o lease. As verificações pré/pós-I/O e a criação exclusiva
+   protegem os casos testados. A limpeza de uma tentativa vencida usa nomes
+   de arquivo, sem verificar a identidade do objeto que está hoje naquele
+   caminho. Falta validar a sequência em que A publica, B recupera e publica
+   no mesmo nome e A volta para limpar. Falha de publicação de `_SUCCESS`
+   é ignorada após gravar o marcador. O retry retorna concluído ao encontrar
+   o marcador, sem restaurar `_SUCCESS`.
+2. **P0 — Overwrite na fase de publicação.** Com ledger, o staging pronto
+   antecede a exclusão da saída antiga. Uma falha depois da purga pode deixar
+   o destino vazio ou parcial. Sem ledger, o caminho remoto ainda exclui
+   o destino antes de executar a consulta. O caminho local usa dois renames
+   e tenta restaurar em caso de erro no segundo, com janela de queda entre
+   eles. Os testes atuais cobrem falha da consulta antes da promoção.
+3. **P1 — RDD em object storage.** A escrita remota monta o conteúdo de uma
+   partição em RAM e publica cada arquivo antes de consumir a partição
+   seguinte. Sem ledger, uma falha do stream ou da compressão depois de um
+   `put` pode sair por `?` sem passar pela limpeza. O teste de volume deve
+   incluir falha tardia, destino remoto e partições grandes. `cartesian`
+   emite pares por chunks, mas materializa ambas as entradas de cada tarefa.
+   O fallback que descobre partições registra cache sem liberação explícita.
+   Falta medir memória e testar o ciclo de cache em ações repetidas.
+4. **P2 — Cobertura estrita.** A bateria reportada cobre bibliotecas do
+   workspace e testes de integração de RDD, além dos diferenciais descritos.
+   Os demais alvos de integração não estão no total de 584. Os CSVs
+   continuam indicando cobertura parcial. `UNICODE_AI COUNT(DISTINCT)`
+   (28 no Spark, 27 no Rust) permanece como diferença aceita. A versão
+   do workspace ainda é 0.1.0, separada do alcance de paridade.
+
+## Fechamento dos resíduos de `60766b2` (commit `f69ccb3`)
+
+Todos os 4 itens residuais levantados na revisão de `60766b2` foram corrigidos
+em `f69ccb3` e validados com testes unitários, MinIO real (`s3://`), cluster
+Ballista e novo benchmark igualitário `--release`:
+
+1. **P0 — Failover durante a publicação**:
+   - `WriteCommitLeaseHeartbeat::current_guard()` + `WriteCommitLedger::promote_and_commit_with_heartbeat`
+     mantêm o heartbeat renovando o lease durante toda a fase de backup,
+     promoção de arquivos, criação exclusiva de `<commit_id>.json` e publicação
+     de `_SUCCESS` (conectado em `ConnectSession::execute_write_operation` e
+     `NativeQuery::write_to_path_idempotent`; teste `heartbeat_keeps_lease_alive_during_slow_promotion`).
+   - A limpeza de tentativa vencida agora captura e confere a identidade de cada
+     objeto publicado — `(dev, ino, len, ctime, ctime_nsec, mtime, mtime_nsec, head_tail_hash)`
+     no disco local (protegido até contra reuso imediato de inode no Linux/tmpfs)
+     e `(e_tag, version, size, last_modified_ms)` em object store — impedindo que
+     uma tentativa antiga remova um caminho já republicado por um peer vencedor
+     (`fenced_writer_cleanup_preserves_peer_republished_same_path_local_and_s3`).
+   - `<commit_id>.json` agora registra `success_files`, e `begin_commit` executa
+     `ensure_committed_success_markers` de forma idempotente ao encontrar o commit
+     já gravado, restaurando `_SUCCESS` em caso de queda entre `<commit_id>.json`
+     e `_SUCCESS` (`retry_recovers_missing_success_marker_after_commit_marker_written`
+     + validação ao vivo em MinIO `s3://` real).
+   - Em `spark_object_store::rename_relative_if_not_exists`, o fallback via
+     `PutMode::Create` (`If-None-Match: *`) passou a cobrir tanto
+     `object_store::Error::NotImplemented` quanto `Error::NotSupported`
+     (corrigindo a promoção condicional com `commitId` em S3/MinIO real).
+2. **P0 — Overwrite sob falha de publicação**:
+   - Com ledger (`WriteCommitLedger::promote_and_commit_inner(..., overwrite=true)`),
+     em vez de purgar a saída antiga antes da promoção, os arquivos existentes são
+     movidos para `backup_dir` registrado em `.pending.json`, restaurados
+     automaticamente tanto em falha no meio da promoção quanto em `recover_pending_crash`,
+     e removidos somente após `<commit_id>.json` exclusivo
+     (`ledger_overwrite_restores_previous_output_on_mid_promotion_failure`).
+   - No remoto sem ledger (`ConnectSession::execute_write_operation`), foi
+     removida a exclusão prévia antes da consulta: o novo output é gravado em
+     `<target>/_temporary/overwrite-<uuid>` e trocado via
+     `object_store_swap_overwrite` (com backup + restauração automática em falha)
+     somente após o sucesso da consulta (`connect_remote_overwrite_failure_preserves_existing_s3_output`
+     + validação ao vivo em MinIO `s3://` real).
+   - No local sem ledger, `swap_local_overwrite_dir` teve o rollback de falha no
+     segundo rename testado (`swap_local_overwrite_dir_restores_backup_when_second_rename_fails`).
+     Nota explícita: sob `unsafe_code = "forbid"` (sem syscall Linux `renameat2(RENAME_EXCHANGE)`),
+     a troca local sem ledger usa dois `rename`s POSIX; cargas que exigem
+     overwrite tolerante a queda entre renames devem usar `commitId` (`WriteCommitLedger`).
+3. **P1 — `saveAsTextFile` remoto em streaming e rollback completo**:
+   - `write_text_rdd_with_options` remoto agora encapsula todo o loop (leitura
+     de streams `batch?`, compressão, upload e `_SUCCESS`) em um bloco de rollback
+     que remove todas as partes já publicadas e aborta uploads multipart em aberto
+     diante de qualquer erro tardio.
+   - `RemoteTextPartUploader` + `stream_partition_to_remote_text` usam `put`
+     único abaixo de 5 MiB e `put_multipart` em streaming por chunks de 5 MiB
+     para `uncompressed`, `gzip`, `bzip2` e `zstd`, limitando a memória por
+     partição (`remote_save_as_text_file_streams_multipart_and_cleans_up_on_late_error`
+     + validação em MinIO `s3://` real com erro tardio deixando zero sobras e
+     multipart > 5 MiB plain/gzip com 6.000 linhas).
+4. **P1 — `cartesian` com spill em disco e ciclo de vida de cache**:
+   - `run_cartesian_partition` em `python/spark_rust_rdd.py` agora usa
+     `tempfile.SpooledTemporaryFile` (limiar padrão `4 MiB`, configurável via
+     `SPARK_RUST_CARTESIAN_SPILL_BYTES`) com registros prefixados por tamanho,
+     fazendo spill automático para disco em partições grandes/desbalanceadas.
+   - `_resolve_parts` reutiliza um único cache de descoberta por linhagem em
+     ações repetidas (`count()` + `collect()`) e libera explicitamente os caches
+     internos via `RDD.unpersist()` e `weakref.finalize`.
+5. **Regressão e benchmark `--release` em `f69ccb3`**:
+   - **624/624** testes Rust (`--workspace --lib` + `-p engine-rdd --tests`, 84 suítes,
+     incluindo **15/15** `write_commit_ledger_tests` e novos testes de overwrite em
+     `engine-connect`), integração completa em **MinIO `s3://` real**, testes
+     versionados RDD Python, spill forçado de `cartesian` (`4 KiB`) e cluster
+     Ballista (`master` + 2 `worker`s + `connect`) — **100% verdes**.
+   - **Benchmark igualitário `--release` (4 núcleos, `MemoryMax=3G`, 14/14 idênticos)**:
+     **14/14** vitórias contra Apache Spark 4.3.0 (`1,44×`–`20,17×`, Pico RSS
+     `266,9 MB` vs `2.400,1 MB`) e **14/14** vitórias contra DuckDB 2.0.1
+     (`1,07×`–`4,05×`, Pico RSS `266,9 MB` vs `500,0 MB`; `p01` `37,5 ms` vs
+     `40,1 ms`, `p04` `117,8 ms` vs `324,6 ms`), confirmando **zero regressão**.
+   - `target/` mantido em `103G` (< 150 GB). Diferenças aceitas inalteradas:
+     `UNICODE_AI COUNT(DISTINCT)` (28 no Spark vs 27 no Rust), `EXPLAIN` DataFusion,
+     ordem própria sem `ORDER BY`, Hadoop genérico via bridge JVM e troca local sem
+     ledger via dois `rename`s POSIX (use `commitId` para atomicidade sob crash).
