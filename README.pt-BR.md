@@ -45,8 +45,11 @@ spark = SparkSession.builder.remote("sc://localhost:15002").getOrCreate()
   Commits Delta e Iceberg em object storage são atômicos e diretórios de
   partição `k=v/` são descobertos automaticamente na leitura.
 - **Structured Streaming**: watermarks, janelas tumbling/sliding/session,
-  stream-stream joins (inner/outer/semi) e checkpoints resilientes a queda em
-  disco local e object storage (`s3://`, `gs://`, `abfss://`).
+  stream-stream joins (inner/outer/semi, inclusive compostos com
+  `dropDuplicates` e agregações com janela e watermark em modo `append`),
+  Python `DataSource.streamReader` com offsets em checkpoint e checkpoints
+  resilientes a queda em disco local e object storage (`s3://`, `gs://`,
+  `abfss://`).
 - **MLlib, GraphX e workers Python**:
   - **MLlib**: treinamento em streaming e paralelo por partição
     (`LinearRegression` via TSQR ponderado com `weightCol`, `KMeans`,
@@ -98,23 +101,23 @@ Spark e DuckDB rodaram no próprio processo:
 
 | Consulta | Spark 4.3.0 | spark-rust `v1.0.0` | DuckDB 2.0.1 | vs. Spark | vs. DuckDB |
 |---|---:|---:|---:|---:|---:|
-| agregação, 10M linhas | 153 ms | **25 ms** | 33 ms | **6,2×** | **1,3×** |
-| `GROUP BY` 1.000 chaves, 10M linhas | 271 ms | **41 ms** | 120 ms | **6,6×** | **2,9×** |
-| `GROUP BY` 1M chaves, 10M linhas | 1.267 ms | **203 ms** | 589 ms | **6,2×** | **2,9×** |
-| join 5M × 1,7M | 1.009 ms | **65 ms** | 240 ms | **15,6×** | **3,7×** |
-| ordenação 10M, `LIMIT 5` | 274 ms | **33 ms** | 124 ms | **8,3×** | **3,8×** |
-| `concat` + `LIKE` em strings, 5M linhas | 305 ms | **82 ms** | 298 ms | **3,7×** | **3,6×** |
-| Parquet filtro + `GROUP BY` 1k chaves, 5M linhas | 244 ms | **38 ms** | 40 ms | **6,5×** | **1,1×** |
-| Parquet join 5M × 100k + agregação | 294 ms | **49 ms** | 69 ms | **5,9×** | **1,4×** |
-| Parquet ordenação 5M, `LIMIT 10` | 238 ms | **12 ms** | 36 ms | **20,2×** | **3,0×** |
-| escrita Parquet 5M linhas (Snappy) | 584 ms | **118 ms** | 325 ms | **5,0×** | **2,8×** |
-| **Pico RSS (`VmHWM`, suíte completa)** | 2.400 MB | **267 MB** | 500 MB | **9,0× menos** | **1,9× menos** |
+| agregação, 10M linhas | 158 ms | **28 ms** | 32 ms | **5,7×** | **1,2×** |
+| `GROUP BY` 1.000 chaves, 10M linhas | 220 ms | **42 ms** | 121 ms | **5,3×** | **2,9×** |
+| `GROUP BY` 1M chaves, 10M linhas | 1.290 ms | **209 ms** | 587 ms | **6,2×** | **2,8×** |
+| join 5M × 1,7M | 1.078 ms | **67 ms** | 232 ms | **16,1×** | **3,5×** |
+| ordenação 10M, `LIMIT 5` | 284 ms | **35 ms** | 146 ms | **8,2×** | **4,2×** |
+| `concat` + `LIKE` em strings, 5M linhas | 308 ms | **86 ms** | 304 ms | **3,6×** | **3,6×** |
+| Parquet filtro + `GROUP BY` 1k chaves, 5M linhas | 298 ms | **36 ms** | 40 ms | **8,2×** | **1,1×** |
+| Parquet join 5M × 100k + agregação | 253 ms | **49 ms** | 65 ms | **5,2×** | **1,3×** |
+| Parquet ordenação 5M, `LIMIT 10` | 242 ms | **12 ms** | 33 ms | **20,6×** | **2,8×** |
+| escrita Parquet 5M linhas (Snappy) | 544 ms | **115 ms** | 340 ms | **4,7×** | **3,0×** |
+| **Pico RSS (`VmHWM`, suíte completa)** | 2.398 MB | **276 MB** | 462 MB | **8,7× menos** | **1,7× menos** |
 
 - Mais rápido em **14 das 14 consultas** frente a **ambos** Apache Spark 4.3.0
-  (de 1,4× até 20,2×) e DuckDB 2.0.1 (**10 de 10** sobre `range()` e **4 de 4**
-  sobre Parquet, de 1,1× até 4,1×), mesmo incluindo toda a ida e volta
+  (de 1,3× até 20,6×) e DuckDB 2.0.1 (**10 de 10** sobre `range()` e **4 de 4**
+  sobre Parquet, de 1,1× até 4,2×), mesmo incluindo toda a ida e volta
   cliente-servidor do Spark Connect gRPC+Arrow.
-- Consome **9,0× menos memória** que o Apache Spark 4.3.0 e **1,9× menos** que
+- Consome **8,7× menos memória** que o Apache Spark 4.3.0 e **1,7× menos** que
   o DuckDB 2.0.1.
 - Tabelas completas das 14 consultas, metodologia e ressalvas:
   [compatibilidade e benchmarks](docs/pt/compatibilidade.md).

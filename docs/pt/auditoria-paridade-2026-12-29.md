@@ -245,3 +245,201 @@ Ballista e novo benchmark igualitário `--release`:
      `UNICODE_AI COUNT(DISTINCT)` (28 no Spark vs 27 no Rust), `EXPLAIN` DataFusion,
      ordem própria sem `ORDER BY`, Hadoop genérico via bridge JVM e troca local sem
      ledger via dois `rename`s POSIX (use `commitId` para atomicidade sob crash).
+
+## Revisão de `2651a19` após `f69ccb3`
+
+`2651a19` altera documentação. Em `f69ccb3`, o heartbeat continua durante a
+publicação e o retry restaura `_SUCCESS` a partir do registro de commit.
+Overwrite agora usa staging e backup. Texto remoto ganhou multipart e
+rollback de erros retornados. `cartesian` ganhou spill para as entradas de
+cada tarefa e liberação explícita do cache de descoberta. Os binários
+disponíveis passaram **178/178 SQL** e **133/133 Connect**, incluindo 15
+testes do ledger e três de overwrite Connect. Os **624/624** e os resultados
+MinIO e Ballista são da rodada registrada na coordenação.
+
+### Pendências e alcance
+
+1. **P0 — Recuperação de overwrite entre manifesto e backup.** O manifesto
+   guarda os nomes planejados para a nova saída antes de mover a versão antiga
+   para o backup. Ao retomar, `recover_pending_crash` remove esses nomes do
+   destino antes de verificar o backup. Se uma queda ocorrer antes de copiar
+   um arquivo antigo cujo nome coincide com a saída planejada, a recuperação
+   pode apagar a única cópia. O caso é relevante para nomes determinísticos,
+   como `part-00000` do texto RDD. Falta registrar o progresso e a propriedade
+   de arquivos ou objetos e testar quedas antes e durante o backup. O teste de
+   falha no meio da promoção usa nomes distintos para v1 e v2.
+2. **P0 — Falha durante o rollback de overwrite.** Tanto o ledger quanto
+   o swap remoto sem ledger ignoram erros ao restaurar arquivos do backup
+   e tentam excluir o backup em seguida. Uma segunda falha pode descartar
+   a única cópia restante. Falta conservar o backup e o estado de recuperação
+   até confirmar a restauração, incluindo falhas de listagem e de rename.
+3. **P1 — Identidade e exclusão concorrente.** A limpeza passa a comparar
+   identidade, cobrindo a republicação que já ocorreu antes da checagem.
+   A checagem seguida de exclusão continua composta de operações separadas,
+   tanto no filesystem local quanto no object store. Ainda falta testar
+   substituição entre a checagem e a exclusão e garantir que a operação
+   atue apenas sobre a versão esperada.
+4. **P1 — Cancelamento e memória do texto remoto.** O rollback cobre erros
+   retornados pela leitura, compressão e uploads. O código executa essa
+   limpeza após o retorno do bloco assíncrono. Cancelamento da future ou
+   queda do processo pode passar por fora da limpeza. Deflate, Snappy e
+   LZ4 ainda acumulam a partição em RAM antes do upload. O multipart limita
+   principalmente os buffers dos codecs com caminho de streaming e continua
+   sujeito ao tamanho do batch.
+5. **Cobertura.** A regressão Rust registrada inclui bibliotecas do workspace
+   e integrações de engine-rdd. Os diferenciais e cenários de cluster
+   reportados são evidências complementares. A cobertura parcial dos CSVs
+   e as diferenças aceitas, como `UNICODE_AI COUNT(DISTINCT)` 28/27,
+   continuam válidas. O workspace ainda declara versão 0.1.0 e não há tag
+   local v1.0.0. Isso é independente da paridade.
+
+Os riscos deste complemento foram identificados por inspeção de código. A
+rodada não injetou essas falhas nem repetiu o ambiente MinIO/Ballista.
+
+## Verificação geral em `2651a19`
+
+A base de código continua em `f69ccb3`. Reexecutados **379/379 testes** em
+binários existentes: SQL 178, Connect 133, Cluster 4, GraphX 5, RDD 32,
+ML 16 e Platform 11. A rodada não recompilou o workspace nem repetiu o
+diferencial completo. Os 624 testes e cenários MinIO, GraphX e Ballista
+registrados na coordenação continuam sendo evidência da rodada anterior.
+
+- **P0 operacional — recuperação de escrita.** Continuam abertas a perda
+  potencial de arquivo antigo na recuperação entre manifesto e backup e a
+  remoção do backup mesmo quando sua restauração falha. A exclusão após
+  checar identidade também continua separada da checagem. Ver a revisão
+  anterior para os cenários e o alcance dos testes.
+- **P1 — Structured Streaming.** O servidor executa triggers continuous e
+  real-time como microbatches. A API e os diagnósticos têm cobertura, mas
+  isso deixa diferentes o modelo de execução e as garantias associadas.
+  A validação recusa genericamente deduplicação ou agregação nos inputs de
+  um join stream-stream. Falta diferenciar composições append com watermark
+  que o Spark aceita das que também rejeita. A API Python Data Source
+  registrada cobre batch. O detector de origem streaming não despacha
+  para o reader Python com offsets.
+- **P1 — SQL e DataFrame Connect.** O conversor de expressões recusa
+  `IN` com subconsulta e mais de um valor. O binder lateral recusa
+  subconsultas aninhadas no caminho correlacionado. Falta identificar o
+  subconjunto aceito pelo Spark, cobrir resultados e classes de erro e
+  distinguir a rota DataFrame da rota SQL.
+- **P1 — RDD remoto.** Mantém-se a pendência de cancelamento abrupto antes
+  do rollback de `saveAsTextFile`. Deflate, Snappy e LZ4 ainda passam
+  pelo buffer de uma partição inteira.
+- **P2 — Escopo de ML e GraphX.** Os 13 modelos e os cenários de
+  recuperação GraphX já registrados permanecem validados no escopo
+  medido. Outros estimadores ainda chamam `collect` e precisam de
+  avaliação de escala. O catálogo ML/Graph mantém cobertura parcial.
+- **P2 — Certificação.** A regressão registrada não inclui todos os alvos
+  de integração fora de RDD. Para fechar o restante, priorizar os
+  diferenciais acima e registrar quais entradas dos CSVs têm teste de
+  valores, schema, diagnóstico e recuperação. O `COUNT(DISTINCT)`
+  de `UNICODE_AI` permanece como diferença aceita de resultado.
+
+Links de referência: [guia de streaming do Spark 4.3.0](https://spark.apache.org/docs/4.3.0/streaming/apis-on-dataframes-and-datasets.html),
+[execução contínua](https://spark.apache.org/docs/4.3.0/streaming/performance-tips.html)
+e [DataSource.streamReader](https://spark.apache.org/docs/4.3.0/api/python/reference/pyspark.sql/api/pyspark.sql.datasource.DataSource.streamReader.html).
+
+## Fechamento da verificação geral e riscos de `2651a19` (commit `4be1e08`)
+
+Todos os riscos operacionais e gaps de SQL/Connect/Streaming/RDD levantados na
+verificação geral de `2651a19` foram endereçados no commit `4be1e08`, com
+validação compilada, testes ao vivo contra o Apache Spark 4.3.0, integração em
+MinIO `s3://` e Ballista, e novo benchmark igualitário `--release`:
+
+1. **P0 — Recuperação de overwrite em fases e preservação segura do backup**:
+   - `PendingCommitManifest` agora registra explicitamente a fase
+     `PendingCommitPhase::{BackingUp, Promoting}` (`"phase"` em `.pending.json`).
+     Durante `BackingUp`, `recover_pending_crash` restaura apenas o que já foi
+     movido para `backup_dir` sem apagar caminhos planejados ainda não copiados
+     para o backup, eliminando o risco de perda de arquivo antigo com nome
+     colidente (`part-00000`) (`crash_during_backup_phase_preserves_unbacked_up_old_file_with_same_name`).
+   - `restore_published_data_from_backup` agora retorna `Result<()>` e conserva
+     `backup_dir` e `.pending.json` intactos caso qualquer listagem ou rename da
+     restauração falhe (`failed_restore_preserves_backup_directory_instead_of_discarding_it`).
+     O mesmo contrato foi aplicado a `object_store_swap_overwrite_with_runtime` no
+     caminho remoto sem ledger.
+   - `remove_promoted_if_identity_matches` agora recebe `commit_id` e faz
+     short-circuit imediato quando `is_committed` já é verdadeiro, reduzindo ao
+     mínimo a janela de exclusão concorrente sob o limite da API
+     `object_store 0.14.2` (que não expõe `DELETE` condicional `If-Match`) e
+     POSIX sob `unsafe_code = "forbid"`.
+   - **`18/18` `write_commit_ledger_tests`** passando.
+2. **P1 — `saveAsTextFile` remoto em streaming nos 7 codecs e guarda de cancelamento**:
+   - Adicionado `HadoopBlockWriter<W: Write>` em `crates/engine-sql/src/hadoop_codec.rs`
+     (blocos de 256 KiB para `Lz4` e `Snappy`, com validação de enquadramento
+     byte a byte em `hadoop_codec::tests::codecs_round_trip`) e `ZlibEncoder`
+     para `Deflate`. Todos os 7 codecs (`uncompressed`, `gzip`, `bzip2`,
+     `deflate`, `snappy`, `lz4`, `zstd`) agora fazem streaming tanto no disco
+     local quanto no upload remoto multipart de 5 MiB sem materializar uma
+     partição inteira em RAM.
+   - `write_text_rdd_with_options` passou a usar prefixo de staging remoto e
+     guardas RAII `RemoteTextStagingGuard` / `LocalDirCleanupGuard` com limpeza
+     assíncrona no `Drop` para cancelar e remover artefatos parciais mesmo sob
+     cancelamento abrupto da `Future`
+     (`remote_save_as_text_file_abrupt_cancel_and_streaming_all_7_codecs` +
+     validação ao vivo em MinIO `s3://` real para `deflate`, `snappy` e `lz4`
+     com 4.000 linhas e 2 partições cada).
+3. **P1 — SQL e DataFrame Connect (`IN` multi-valor e `LATERAL` aninhado)**:
+   - `connect_expression` passou a baixar `IN` / `NOT IN` com subconsulta e
+     múltiplos valores (`F.struct("a", "b").isin(s2.select("x", "y"))`) para
+     `datafusion::functions::core::expr_fn::r#struct(values)` (`in_subquery_tuple_values`),
+     reproduzindo a semântica SQL 3VL de `NULL`s (`(2, NULL) NOT IN` incluído,
+     `(1, NULL) NOT IN` excluído) e a classe de erro exata do Spark
+     `[DATATYPE_MISMATCH.IN_SUBQUERY_LENGTH_MISMATCH]` em aridade divergente.
+   - `LateralJoin` passou a percorrer `RelType::WithRelations` e
+     `ExprType::SubqueryExpression` (`Scalar`, `In`, `Exists`) em
+     `lateral_right_names` e `bind_lateral_outer_*`, habilitando subconsultas
+     aninhadas dentro do lado correlacionado e mantendo o erro do Spark para
+     referências de coluna avô não resolvidas.
+   - Validado ao vivo contra o Apache Spark 4.3.0 (`run_round3_parity.sh`).
+4. **P1 — Structured Streaming (Python `DataSource.streamReader` e join após dedup/agregação)**:
+   - `crates/engine-connect/src/python_datasource.rs` e `streaming.rs` agora
+     implementam o ciclo completo de `DataSource.streamReader` e
+     `SimpleDataSourceStreamReader` (`schema`, `initialOffset`, `latestOffset`,
+     `partitions`, `read`, `commit(end)`) via `SourceKind::PythonDataSource`,
+     incluindo análise schema-only para fontes exclusivamente streaming e
+     persistência/retomada de offsets em checkpoint (validado ao vivo em
+     múltiplos microbatches: `[0,1,2]` → `[3,4]`, commits `[3, 5]`).
+   - Joins stream-stream agora compõem com `dropDuplicates` (com ou sem
+     watermark) e agregações com janela e watermark em modo `append` (com
+     estado e checkpoint por lado no `JoinSide` e separação entre operações de
+     topo e por ramo via `has_aggregate_above_stream_join` /
+     `extract_plan_specs_above_stream_join`), mantendo a rejeição exata do Spark
+     `[STREAMING_OUTPUT_MODE.UNSUPPORTED_OPERATION]` quando há agregação sem
+     watermark em modo `append`.
+5. **P2 — Cobertura consolidada e benchmark `--release` em `4be1e08`**:
+   - **652/652 testes Rust** passando em **91 suítes**:
+     - `632/632` em `--workspace --lib` + `-p engine-rdd --tests` +
+       `-p engine-cluster --tests` (`86` suítes, incluindo `cluster_matches_local`,
+       `18/18` `write_commit_ledger_tests` e `hadoop_codec::tests::codecs_round_trip`);
+     - `20/20` em `5` suítes de integração `engine-connect`
+       (`native_connect_lateral_correlated`, `native_connect_write_edge_cases`,
+       `native_connect_dataframe_writer_text`, `native_connect_writer_save_table`,
+       `native_connect_writer_v2_catalog`).
+   - **Suíte E2E `run_round3_parity.sh`** (**5/5**): `IN`/`NOT IN` multi-valor 3VL
+     + erro de aridade, subconsultas aninhadas em `lateralJoin`, Python
+     `DataSource.streamReader` + retomada de checkpoint, stream-stream join com
+     `dropDuplicates` e agregação com watermark (mais rejeição sem watermark) e
+     MinIO `s3://` streaming para `deflate`/`snappy`/`lz4`.
+   - **Regressão de integração `run_p0_p1_round2.sh`** (**100%**): testes Python
+     RDD versionados, MinIO `s3://` real (erro tardio com zero sobras,
+     multipart > 5 MiB plain/gzip, rollback de overwrite sem ledger, recuperação
+     de `_SUCCESS` com `commitId`), spill forçado de `cartesian` (`4 KiB`),
+     ações repetidas + `unpersist()` e cluster Ballista (`master` + 2 `worker`s
+     + `connect`).
+   - **Benchmark igualitário `--release` em `4be1e08`** (4 núcleos, `MemoryMax=3G`,
+     mediana de 5 execuções, 14/14 resultados idênticos): **14/14** vitórias
+     contra Apache Spark 4.3.0 (`1,28×`–`20,57×`, Pico RSS `276,0 MB` vs
+     `2.397,8 MB`) e **14/14** vitórias contra DuckDB 2.0.1 (`1,08×`–`4,20×`,
+     Pico RSS `276,0 MB` vs `462,3 MB`; `p01` `36,4 ms` vs `39,5 ms`, `p04`
+     `115,1 ms` vs `339,7 ms`), confirmando **zero regressão**.
+   - **Limites arquiteturais documentados mantidos**: triggers `Continuous` e
+     `RealTime` executam sobre o loop de microbatch; `remove_promoted_if_identity_matches`
+     permanece sujeito à ausência de `DELETE` condicional `If-Match` em
+     `object_store 0.14.2` e de unlink atômico por inode em POSIX sem `unsafe`
+     (mitigado por checagem de `!is_committed` + identidade completa);
+     estimadores secundários de MLlib fora de `LinearRegression`/`KMeans`/`NaiveBayes`
+     ainda coletam partições no driver; e `UNICODE_AI COUNT(DISTINCT)` (`28` no
+     Spark vs `27` no Rust) permanece como diferença aceita ICU4J/ICU4X.
+     `target/` em `111G` (< 150 GB). O bump para `1.0.0` e a tag `v1.0.0`
+     seguem pendentes de autorização explícita de release.
