@@ -63,3 +63,7 @@ all = "warn"
 # line tables keep file:line in backtraces at a fraction of the size.
 [profile.dev]
 debug = "line-tables-only"
+
+[profile.release]
+lto = "thin"
+codegen-units = 4

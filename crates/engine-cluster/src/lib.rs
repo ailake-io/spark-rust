@@ -160,10 +160,22 @@ pub const DEFAULT_MASTER_PORT: u16 = 7077;
 fn spark_state(config: Option<SessionConfig>) -> SessionState {
     let state = NativeSession::new().session_state();
     let rules = ballista_core::optimizer::with_ballista_optimizer_rules(state.optimizers());
+    let physical_rules: Vec<_> = state
+        .physical_optimizers()
+        .iter()
+        .filter(|rule| {
+            !matches!(
+                rule.name(),
+                "spark_fused_partial_agg" | "spark_local_parquet_io"
+            )
+        })
+        .cloned()
+        .collect();
     let config = config.unwrap_or_else(|| state.config().clone().upgrade_for_ballista());
     let mut rebuilt = SessionStateBuilder::new_from_existing(state.clone())
         .with_config(config)
         .with_optimizer_rules(rules)
+        .with_physical_optimizer_rules(physical_rules)
         .build();
     restore_functions(&state, &mut rebuilt);
     rebuilt

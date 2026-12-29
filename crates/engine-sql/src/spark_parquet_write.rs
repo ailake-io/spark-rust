@@ -2,6 +2,8 @@
 //! file per non-empty partition, named by the partition id, and partition 0
 //! always writes one (an empty file keeps the schema of an empty result).
 
+use std::io::{BufWriter, Write};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use datafusion::arrow::array::{RecordBatch, UInt64Array};
@@ -9,10 +11,92 @@ use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Schema, SchemaRef}
 use datafusion::dataframe::DataFrame;
 use datafusion::error::{DataFusionError, Result};
 use datafusion::parquet::arrow::ArrowWriter;
-use datafusion::parquet::file::properties::WriterProperties;
+use datafusion::parquet::file::properties::{EnabledStatistics, WriterProperties};
 use futures::StreamExt;
 
 use crate::spark_rebase::RebaseMode;
+
+/// Buffered file writer that computes Hadoop's 512-byte chunk CRC32 sidecar
+/// (`crc\0` + `512i32` + big-endian CRC32 per 512-byte chunk) on the fly
+/// while writing, avoiding a second sequential read of the entire output file.
+struct CrcBufWriter {
+    inner: BufWriter<std::fs::File>,
+    crc_path: PathBuf,
+    crc_buf: Vec<u8>,
+    tail: [u8; 512],
+    tail_len: usize,
+}
+
+impl CrcBufWriter {
+    const CHUNK_BYTES: usize = 512;
+    const BUF_CAPACITY: usize = 256 * 1024;
+
+    fn create(path: &std::path::Path) -> std::io::Result<Self> {
+        let file = std::fs::File::create(path)?;
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let crc_path = path.with_file_name(format!(".{name}.crc"));
+        let mut crc_buf = Vec::with_capacity(4096);
+        crc_buf.extend_from_slice(b"crc\0");
+        crc_buf.extend_from_slice(&(Self::CHUNK_BYTES as i32).to_be_bytes());
+        Ok(Self {
+            inner: BufWriter::with_capacity(Self::BUF_CAPACITY, file),
+            crc_path,
+            crc_buf,
+            tail: [0u8; Self::CHUNK_BYTES],
+            tail_len: 0,
+        })
+    }
+
+    fn update_crc(&mut self, mut bytes: &[u8]) {
+        if self.tail_len > 0 {
+            let take = (Self::CHUNK_BYTES - self.tail_len).min(bytes.len());
+            self.tail[self.tail_len..self.tail_len + take].copy_from_slice(&bytes[..take]);
+            self.tail_len += take;
+            bytes = &bytes[take..];
+            if self.tail_len == Self::CHUNK_BYTES {
+                self.crc_buf
+                    .extend_from_slice(&crc32fast::hash(&self.tail).to_be_bytes());
+                self.tail_len = 0;
+            }
+        }
+        let mut chunks = bytes.chunks_exact(Self::CHUNK_BYTES);
+        for chunk in &mut chunks {
+            self.crc_buf
+                .extend_from_slice(&crc32fast::hash(chunk).to_be_bytes());
+        }
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            self.tail[..rem.len()].copy_from_slice(rem);
+            self.tail_len = rem.len();
+        }
+    }
+
+    fn finish(mut self) -> std::io::Result<()> {
+        self.inner.flush()?;
+        if self.tail_len > 0 {
+            let crc = crc32fast::hash(&self.tail[..self.tail_len]);
+            self.crc_buf.extend_from_slice(&crc.to_be_bytes());
+            self.tail_len = 0;
+        }
+        std::fs::write(&self.crc_path, &self.crc_buf)?;
+        Ok(())
+    }
+}
+
+impl Write for CrcBufWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let written = self.inner.write(buf)?;
+        self.update_crc(&buf[..written]);
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
 
 /// Spark's Parquet write confs (`spark.sql.parquet.outputTimestampType`,
 /// `datetimeRebaseModeInWrite`, `int96RebaseModeInWrite`) and the session
@@ -119,7 +203,7 @@ fn with_timestamp_unit(data_type: &DataType, unit: datafusion::arrow::datatypes:
 /// the other columns go through Arrow column writers, INT96 ones through
 /// the typed column writer.
 struct Int96Writer {
-    file: datafusion::parquet::file::writer::SerializedFileWriter<std::fs::File>,
+    file: datafusion::parquet::file::writer::SerializedFileWriter<CrcBufWriter>,
     factory: datafusion::parquet::arrow::arrow_writer::ArrowRowGroupWriterFactory,
     schema: SchemaRef,
     /// Per top-level field: its leaves, or `None` for an INT96 column.
@@ -133,7 +217,7 @@ struct Int96Writer {
 const MAX_ROW_GROUP_ROWS: usize = 1024 * 1024;
 
 impl Int96Writer {
-    fn try_new(file: std::fs::File, schema: SchemaRef, properties: WriterProperties) -> Result<Self> {
+    fn try_new(file: CrcBufWriter, schema: SchemaRef, properties: WriterProperties) -> Result<Self> {
         use datafusion::parquet::basic::{Repetition, Type as Physical};
         use datafusion::parquet::schema::types::Type;
         let plain = datafusion::parquet::arrow::ArrowSchemaConverter::new()
@@ -265,7 +349,8 @@ impl Int96Writer {
         if self.rows > 0 {
             self.flush()?;
         }
-        self.file.close()?;
+        let writer = self.file.into_inner()?;
+        writer.finish()?;
         Ok(())
     }
 }
@@ -281,7 +366,7 @@ fn int96(micros: i64) -> datafusion::parquet::data_type::Int96 {
 }
 
 enum FileWriter {
-    Arrow(ArrowWriter<std::fs::File>),
+    Arrow(ArrowWriter<CrcBufWriter>),
     Int96(Box<Int96Writer>),
 }
 
@@ -295,7 +380,11 @@ impl FileWriter {
 
     fn close(self) -> Result<()> {
         match self {
-            Self::Arrow(writer) => writer.close().map(|_| ()).map_err(Into::into),
+            Self::Arrow(writer) => {
+                let inner = writer.into_inner()?;
+                inner.finish()?;
+                Ok(())
+            }
             Self::Int96(writer) => writer.close(),
         }
     }
@@ -362,12 +451,14 @@ pub(crate) async fn write_partitions(
         .collect();
     let properties = WriterProperties::builder()
         .set_compression(compression)
+        .set_statistics_enabled(EnabledStatistics::Chunk)
         .set_key_value_metadata(Some(metadata))
         .build();
     let int96 = int96_columns(&schema, options);
     std::fs::create_dir_all(dir)?;
     let job = crate::uuid_v4_string();
-    let tasks = (0..plan.properties().partitioning.partition_count()).map(|index| {
+    let partition_count = plan.properties().partitioning.partition_count();
+    let write_partition = |index: usize| {
         let (plan, context, schema, properties, int96) = (
             Arc::clone(&plan),
             Arc::clone(&context),
@@ -381,7 +472,7 @@ pub(crate) async fn write_partitions(
             let mut writer = None;
             let mut rows = 0_u64;
             let open = || -> Result<FileWriter> {
-                let output = std::fs::File::create(&file)?;
+                let output = CrcBufWriter::create(&file)?;
                 if int96 {
                     return Ok(FileWriter::Int96(Box::new(Int96Writer::try_new(
                         output,
@@ -414,11 +505,27 @@ pub(crate) async fn write_partitions(
             }
             Ok::<_, DataFusionError>(rows)
         }
-    });
-    let rows: u64 = futures::future::try_join_all(tasks)
-        .await?
-        .into_iter()
-        .sum();
+    };
+    let rows: u64 = if partition_count <= 1 {
+        let mut total = 0_u64;
+        for index in 0..partition_count {
+            total += write_partition(index).await?;
+        }
+        total
+    } else {
+        // Spawn each partition as an independent Tokio task so Parquet encoding
+        // and compression run in parallel across CPU cores.
+        let handles: Vec<_> = (0..partition_count)
+            .map(|index| tokio::spawn(write_partition(index)))
+            .collect();
+        let mut total = 0_u64;
+        for handle in handles {
+            total += handle.await.map_err(|error| {
+                DataFusionError::Execution(format!("parquet partition write task failed: {error}"))
+            })??;
+        }
+        total
+    };
     let count = Arc::new(Schema::new(vec![Field::new(
         "count",
         DataType::UInt64,
@@ -458,5 +565,33 @@ mod tests {
             DataType::List(std::sync::Arc::new(Field::new("element", item, true)))
         };
         assert_eq!(super::without_views(&nested(DataType::Utf8View)), nested(DataType::Utf8));
+    }
+
+    #[test]
+    fn crc_buf_writer_matches_write_hadoop_crc() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().expect("tempdir");
+        for (idx, len) in [0_usize, 1, 511, 512, 513, 1024, 1500, 300_000].into_iter().enumerate() {
+            let data: Vec<u8> = (0..len).map(|i| ((i * 31 + idx * 17) & 0xff) as u8).collect();
+            let streamed = dir.path().join(format!("streamed-{idx}.bin"));
+            let mut w = super::CrcBufWriter::create(&streamed).expect("create");
+            // Write in odd chunk sizes to exercise partial-tail buffering.
+            for chunk in data.chunks(137) {
+                w.write_all(chunk).expect("write");
+            }
+            w.finish().expect("finish");
+
+            let reference = dir.path().join(format!("ref-{idx}.bin"));
+            std::fs::write(&reference, &data).expect("write ref");
+            crate::write_hadoop_crc(&reference).expect("ref crc");
+
+            let got_data = std::fs::read(&streamed).expect("read streamed");
+            assert_eq!(got_data, data, "payload mismatch for len={len}");
+            let got_crc = std::fs::read(dir.path().join(format!(".streamed-{idx}.bin.crc")))
+                .expect("read streamed crc");
+            let want_crc = std::fs::read(dir.path().join(format!(".ref-{idx}.bin.crc")))
+                .expect("read ref crc");
+            assert_eq!(got_crc, want_crc, "crc mismatch for len={len}");
+        }
     }
 }

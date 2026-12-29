@@ -31,6 +31,9 @@ mod empty_map_rewrite;
 mod encode;
 mod exists_lambda_rewrite;
 mod spark_not_operand;
+mod spark_modulo_opt;
+mod spark_fused_agg;
+mod spark_local_parquet;
 mod find_in_set;
 mod first_last;
 mod first_last_window;
@@ -18715,6 +18718,7 @@ impl NativeSession {
             // Spark tasks read their own files: with stealing, rows of
             // unordered scans come back in a different order on every run.
             .set_bool("datafusion.execution.enable_file_stream_work_stealing", false)
+            .set_usize("datafusion.execution.batch_size", 16384)
             // Spark's default Parquet timestamps are INT96 instants with
             // microsecond values (years past the nanosecond range).
             .set_str("datafusion.execution.parquet.coerce_int96", "us")
@@ -18785,13 +18789,16 @@ impl NativeSession {
                 ))))
                 .with_physical_optimizer_rule(Arc::new(lambda_reindex::LambdaReindexRule))
                 .with_physical_optimizer_rule(Arc::new(spark_file_order::SparkFileOrderRule))
+                .with_physical_optimizer_rule(Arc::new(spark_local_parquet::SparkLocalParquetIoRule))
                 .with_physical_optimizer_rule(Arc::new(ordered_limit::OrderedLimitRule))
                 .with_physical_optimizer_rule(Arc::new(spark_broadcast_join::SparkBroadcastJoinRule))
                 .with_physical_optimizer_rule(Arc::new(spark_ordered_merge::SparkOrderedMergeRule))
                 .with_physical_optimizer_rule(Arc::new(spark_stable_sort::SparkStableSortRule))
+                .with_physical_optimizer_rule(Arc::new(spark_fused_agg::SparkFusedPartialAggRule))
                 .with_optimizer_rule(Arc::new(ordered_limit::ListingScanFullListingRule))
                 .with_optimizer_rule(Arc::new(spark_stable_sort::KeepSortUnderAggregateRule))
-                .with_optimizer_rule(Arc::new(spark_unnest_nullability::SparkUnnestNullability)),
+                .with_optimizer_rule(Arc::new(spark_unnest_nullability::SparkUnnestNullability))
+                .with_optimizer_rule(Arc::new(spark_modulo_opt::SparkModuloPowerOfTwoRule)),
         )
         .build();
         let mut context = SessionContext::new_with_state(state);
@@ -24206,6 +24213,9 @@ impl NativeQuery {
                 let target = file.with_file_name(format!(
                     "part-{index:05}-{job}{separator}c000{extension}"
                 ));
+                let src_crc = file.file_name().map(|name| {
+                    file.with_file_name(format!(".{}.crc", name.to_string_lossy()))
+                });
                 let moved = match hadoop {
                     Some(codec) => std::fs::read(file)
                         .and_then(|data| codec.compress(&data))
@@ -24219,7 +24229,26 @@ impl NativeQuery {
                         file.display()
                     ))
                 })?;
-                write_hadoop_crc(&target)?;
+                let crc_reused = if hadoop.is_none() {
+                    if let Some(src_crc) = src_crc.filter(|path| path.exists()) {
+                        let dst_name = target
+                            .file_name()
+                            .map(|name| name.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        let dst_crc = target.with_file_name(format!(".{dst_name}.crc"));
+                        std::fs::rename(&src_crc, &dst_crc).is_ok()
+                    } else {
+                        false
+                    }
+                } else {
+                    if let Some(src_crc) = src_crc.filter(|path| path.exists()) {
+                        let _ = std::fs::remove_file(&src_crc);
+                    }
+                    false
+                };
+                if !crc_reused {
+                    write_hadoop_crc(&target)?;
+                }
             }
             let success = root.join("_SUCCESS");
             if success.exists() {
