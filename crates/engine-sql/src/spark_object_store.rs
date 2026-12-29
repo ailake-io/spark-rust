@@ -714,6 +714,38 @@ pub(crate) async fn rename_relative(
         .map_err(store_error)
 }
 
+/// Move one staged object `<staged_root>/<rel>` to `<target_root>/<rel>` only
+/// if the destination does not already exist (`Ok(false)` on `AlreadyExists`),
+/// preventing a fenced writer from overwriting a peer's published file.
+pub(crate) async fn rename_relative_if_not_exists(
+    runtime: &RuntimeEnv,
+    staged_root: &str,
+    target_root: &str,
+    rel: &str,
+) -> Result<bool> {
+    let src = format!("{}/{}", staged_root.trim_end_matches('/'), rel);
+    let dst = format!("{}/{}", target_root.trim_end_matches('/'), rel);
+    let (store, src_key) = resolve(runtime, &src)?;
+    let (_, dst_key) = resolve(runtime, &dst)?;
+    match object_store::ObjectStoreExt::rename_if_not_exists(store.as_ref(), &src_key, &dst_key)
+        .await
+    {
+        Ok(()) => Ok(true),
+        Err(object_store::Error::AlreadyExists { .. }) => Ok(false),
+        Err(object_store::Error::NotImplemented { .. }) => {
+            // Fallback for object stores without native conditional copy:
+            // read staged payload and publish via `PutMode::Create`.
+            let bytes = get_bytes(runtime, &src, u64::MAX).await?;
+            let created = put_if_not_exists(runtime, &dst, bytes.to_vec()).await?;
+            if created {
+                let _ = delete_one(runtime, &src).await;
+            }
+            Ok(created)
+        }
+        Err(error) => Err(store_error(error)),
+    }
+}
+
 /// Delete a single object, ignoring `NotFound`.
 pub(crate) async fn delete_one(runtime: &RuntimeEnv, path: &str) -> Result<()> {
     let (store, key) = resolve(runtime, path)?;

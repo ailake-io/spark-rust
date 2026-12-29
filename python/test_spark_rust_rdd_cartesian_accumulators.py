@@ -31,15 +31,11 @@ try:
             right.cache()
         pairs = sorted(left.cartesian(right).collect())
         results[label] = {"pairs": pairs, "left": left_seen.value, "right": right_seen.value}
-    expected = ({
+    expected = {
         "both": {"left": 6, "right": 6},
         "cached_left": {"left": 3, "right": 6},
         "cached_both": {"left": 3, "right": 2},
-    } if classic else {
-        "both": {"left": 3, "right": 2},
-        "cached_left": {"left": 3, "right": 2},
-        "cached_both": {"left": 3, "right": 2},
-    })
+    }
     assert all([list(pair) for pair in value["pairs"]] == [[x, y] for x in (1, 2, 3) for y in ("a", "b")]
                and {side: value[side] for side in ("left", "right")} == expected[label]
                for label, value in results.items()), results

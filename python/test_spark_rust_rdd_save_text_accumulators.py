@@ -36,8 +36,11 @@ try:
     observed = {key: {"rows": value["rows"], "seen": value["seen"]}
                 for key, value in results.items()}
     assert observed == expected, (observed, expected)
-    if classic:
-        assert {key: value["parts"] for key, value in results.items()} == {"single": 1, "multi": 3, "cached": 2}
+    assert {key: value["parts"] for key, value in results.items()} == {
+        "single": 1,
+        "multi": 3,
+        "cached": 2,
+    }, results
     if os.environ.get("RDD_SAVE_TEXT_REPORT"):
         Path(os.environ["RDD_SAVE_TEXT_REPORT"]).write_text(json.dumps(results, indent=2) + "\n")
     print("RDD_SAVE_TEXT_ACCUMULATORS_OK", "classic" if classic else "native", flush=True)

@@ -10867,9 +10867,51 @@ impl ConnectSession {
                 engine_sql::CommitAttempt::AlreadyCommitted => return Ok(()),
                 engine_sql::CommitAttempt::Acquired(guard) => {
                     let staged = ledger.staging_dir_for(&guard);
-                    Some((ledger, guard, staged))
+                    let heartbeat = ledger.start_lease_heartbeat(Arc::clone(&commit_runtime), guard);
+                    Some((ledger, heartbeat, staged))
                 }
             }
+        } else {
+            None
+        };
+
+        let exists_initial = if let Some((ledger, _, _)) = &active_commit {
+            ledger
+                .has_published_data(&commit_runtime)
+                .await
+                .map_err(ConnectError::Sql)?
+        } else if remote {
+            self.sql
+                .object_store_exists(local_path)
+                .await
+                .map_err(ConnectError::Sql)?
+        } else {
+            std::path::Path::new(local_path).exists()
+        };
+
+        // For non-ledger local Overwrite over an existing non-Delta/non-Iceberg target,
+        // stage the entire new output into a sibling temporary path and swap only after
+        // the query finishes cleanly — so a mid-query failure never destroys existing data.
+        let local_overwrite_staging: Option<std::path::PathBuf> = if active_commit.is_none()
+            && mode == SaveMode::Overwrite
+            && exists_initial
+            && !remote
+            && format != "delta"
+            && format != "iceberg"
+        {
+            let target_p = std::path::Path::new(local_path);
+            let name = target_p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("output");
+            let parent = target_p
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| std::path::Path::new("."));
+            Some(parent.join(format!(
+                ".{name}.spark-rust-overwrite-{}",
+                uuid::Uuid::new_v4()
+            )))
         } else {
             None
         };
@@ -10878,37 +10920,27 @@ impl ConnectSession {
         let write_target: &str = if let Some((_, _, staged)) = &active_commit {
             write_target_owned = staged.clone();
             write_target_owned.as_str()
+        } else if let Some(staged_p) = &local_overwrite_staging {
+            write_target_owned = staged_p.to_string_lossy().into_owned();
+            write_target_owned.as_str()
         } else {
             local_path
         };
 
         let body_result: Result<(), ConnectError> = async {
             let target_path_obj = std::path::Path::new(write_target);
-            let exists = if let Some((ledger, _, _)) = &active_commit {
-                ledger
-                    .has_published_data(&commit_runtime)
-                    .await
-                    .map_err(ConnectError::Sql)?
-            } else if remote {
-                self.sql
-                    .object_store_exists(local_path)
-                    .await
-                    .map_err(ConnectError::Sql)?
-            } else {
-                std::path::Path::new(local_path).exists()
-            };
+            let exists = exists_initial;
             match mode {
                 SaveMode::Ignore if exists => return Ok(()),
                 SaveMode::ErrorIfExists if exists => {
                     return Err(path_already_exists(local_path));
                 }
                 SaveMode::Overwrite if exists && active_commit.is_some() => {
-                    if let Some((ledger, _, _)) = &active_commit {
-                        ledger
-                            .purge_published_data(&commit_runtime)
-                            .await
-                            .map_err(ConnectError::Sql)?;
-                    }
+                    // Deferred to `promote_and_commit_with_options(..., overwrite=true)`
+                    // so existing published data survives if the query fails mid-flight.
+                }
+                SaveMode::Overwrite if exists && local_overwrite_staging.is_some() => {
+                    // Deferred to post-write atomic swap so existing output survives failure.
                 }
                 SaveMode::Overwrite if exists && remote => {
                     self.sql
@@ -11292,7 +11324,8 @@ impl ConnectSession {
         .await;
 
         match (body_result, active_commit) {
-            (Ok(()), Some((ledger, guard, staged))) => {
+            (Ok(()), Some((ledger, heartbeat, staged))) => {
+                let guard = heartbeat.stop().await;
                 // Only promote if the staging directory actually produced output
                 // (e.g. SaveMode::Ignore on existing data returns Ok(()) with no staged files).
                 let has_staged = if remote {
@@ -11305,22 +11338,90 @@ impl ConnectSession {
                 };
                 if has_staged {
                     ledger
-                        .promote_and_commit(&commit_runtime, guard, &format, &staged)
+                        .promote_and_commit_with_options(
+                            &commit_runtime,
+                            guard,
+                            &format,
+                            &staged,
+                            mode == SaveMode::Overwrite,
+                        )
                         .await
                         .map_err(ConnectError::Sql)?;
                 } else {
                     ledger.abort_commit(&commit_runtime, guard, None).await;
                 }
+                if let Some(cache) = commit_runtime.cache_manager.get_list_files_cache() {
+                    cache.clear();
+                }
                 Ok(())
             }
-            (Ok(()), None) => Ok(()),
-            (Err(err), Some((ledger, guard, staged))) => {
+            (Ok(()), None) => {
+                if let Some(staged_p) = local_overwrite_staging {
+                    if staged_p.exists() {
+                        let dst = std::path::Path::new(local_path);
+                        let name = dst
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("output");
+                        let parent = dst
+                            .parent()
+                            .filter(|p| !p.as_os_str().is_empty())
+                            .unwrap_or_else(|| std::path::Path::new("."));
+                        let backup = parent.join(format!(
+                            ".{name}.spark-rust-backup-{}",
+                            uuid::Uuid::new_v4()
+                        ));
+                        let moved_old = if dst.exists() {
+                            std::fs::rename(dst, &backup).map_err(|error| {
+                                let _ = std::fs::remove_dir_all(&staged_p);
+                                ConnectError::UnsupportedPlan(format!(
+                                    "could not stage backup of existing output {local_path}: {error}"
+                                ))
+                            })?;
+                            true
+                        } else {
+                            false
+                        };
+                        if let Err(error) = std::fs::rename(&staged_p, dst) {
+                            if moved_old {
+                                let _ = std::fs::rename(&backup, dst);
+                            }
+                            let _ = std::fs::remove_dir_all(&staged_p);
+                            return Err(ConnectError::UnsupportedPlan(format!(
+                                "could not publish overwritten output {local_path}: {error}"
+                            )));
+                        }
+                        if moved_old {
+                            if backup.is_dir() {
+                                let _ = std::fs::remove_dir_all(&backup);
+                            } else {
+                                let _ = std::fs::remove_file(&backup);
+                            }
+                        }
+                    }
+                }
+                if let Some(cache) = commit_runtime.cache_manager.get_list_files_cache() {
+                    cache.clear();
+                }
+                Ok(())
+            }
+            (Err(err), Some((ledger, heartbeat, staged))) => {
+                let guard = heartbeat.stop().await;
                 ledger
                     .abort_commit(&commit_runtime, guard, Some(&staged))
                     .await;
                 Err(err)
             }
-            (Err(err), None) => Err(err),
+            (Err(err), None) => {
+                if let Some(staged_p) = local_overwrite_staging {
+                    if staged_p.is_dir() {
+                        let _ = std::fs::remove_dir_all(&staged_p);
+                    } else {
+                        let _ = std::fs::remove_file(&staged_p);
+                    }
+                }
+                Err(err)
+            }
         }
     }
 
@@ -26079,4 +26180,118 @@ fn spark_murmur3_bytes(bytes: &[u8], seed: i32) -> i32 {
     h ^= ((h as u32) >> 13) as i32;
     h = h.wrapping_mul(0xc2b2_ae35_u32 as i32);
     h ^ ((h as u32) >> 16) as i32
+}
+
+#[cfg(test)]
+mod write_overwrite_safety_tests {
+    use super::*;
+
+    fn sql_relation(query: &str) -> proto::Relation {
+        proto::Relation {
+            common: None,
+            rel_type: Some(proto::relation::RelType::Sql(proto::Sql {
+                query: query.to_owned(),
+                args: HashMap::new(),
+                pos_args: Vec::new(),
+                named_arguments: HashMap::new(),
+                pos_arguments: Vec::new(),
+            })),
+        }
+    }
+
+    fn write_op(query: &str, path: &str, mode: proto::write_operation::SaveMode) -> proto::WriteOperation {
+        proto::WriteOperation {
+            input: Some(sql_relation(query)),
+            source: Some("parquet".to_owned()),
+            mode: mode as i32,
+            sort_column_names: Vec::new(),
+            partitioning_columns: Vec::new(),
+            bucket_by: None,
+            options: Vec::new(),
+            clustering_columns: Vec::new(),
+            save_type: Some(proto::write_operation::SaveType::Path(path.to_owned())),
+            with_schema_evolution: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn overwrite_failure_preserves_existing_local_output() {
+        let dir = std::env::temp_dir().join(format!("sr_ow_safe_{}", uuid::Uuid::new_v4()));
+        let out = dir.join("dataset");
+        let out_str = out.to_string_lossy().into_owned();
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let session = ConnectSession::new();
+        // 1. Initial write: 3 rows.
+        session
+            .execute_write_operation(&write_op(
+                "SELECT id FROM range(3)",
+                &out_str,
+                proto::write_operation::SaveMode::Overwrite,
+            ))
+            .await
+            .expect("initial write succeeds");
+
+        // 2. Overwrite with a query that fails at runtime (ANSI DIVIDE_BY_ZERO).
+        let err = session
+            .execute_write_operation(&write_op(
+                "SELECT 1 / (id - 1) AS x FROM range(3)",
+                &out_str,
+                proto::write_operation::SaveMode::Overwrite,
+            ))
+            .await;
+        assert!(err.is_err(), "failing overwrite query must error");
+
+        // Existing 3-row output must remain intact and readable.
+        let batches = session
+            .sql
+            .sql(&format!("SELECT count(*) FROM parquet.`{out_str}`"))
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        let cnt = batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<datafusion::arrow::array::Int64Array>()
+            .unwrap()
+            .value(0);
+        assert_eq!(cnt, 3, "failed overwrite must preserve original 3 rows");
+
+        // 3. Subsequent valid overwrite replaces the dataset cleanly with 5 rows.
+        session
+            .execute_write_operation(&write_op(
+                "SELECT id FROM range(5)",
+                &out_str,
+                proto::write_operation::SaveMode::Overwrite,
+            ))
+            .await
+            .expect("valid overwrite succeeds");
+        let batches2 = session
+            .sql
+            .sql(&format!("SELECT count(*) FROM parquet.`{out_str}`"))
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        let cnt2 = batches2[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<datafusion::arrow::array::Int64Array>()
+            .unwrap()
+            .value(0);
+        assert_eq!(cnt2, 5);
+
+        // No leftover staging or backup directories beside `dataset`.
+        let entries: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["dataset".to_owned()]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

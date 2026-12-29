@@ -783,4 +783,53 @@ mod tests {
             ]
         );
     }
+
+    #[tokio::test]
+    async fn fuses_high_cardinality_overflow_keys_above_direct_cap() {
+        let session = NativeSession::new();
+        let n = 50_000_i64;
+        let ids: Vec<i64> = (0..n * 2).collect();
+        // 50,000 distinct keys spanning both direct (0..16384) and overflow (>= 16384 + negatives).
+        let ks: Vec<i64> = ids.iter().map(|&i| (i / 2) - 5_000).collect();
+        let vals: Vec<f64> = ids.iter().map(|&i| if i % 2 == 0 { 1.25 } else { 999.0 }).collect();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("k", DataType::Int64, false),
+            Field::new("val", DataType::Float64, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(ids)),
+                Arc::new(Int64Array::from(ks)),
+                Arc::new(Float64Array::from(vals)),
+            ],
+        )
+        .expect("batch");
+        session
+            .register_batches("big_fact", schema, vec![vec![batch]])
+            .expect("register");
+
+        let batches = session
+            .sql("SELECT count(*), sum(s) FROM (SELECT k, sum(val) AS s FROM big_fact WHERE id % 2 = 0 GROUP BY k)")
+            .await
+            .expect("sql")
+            .collect()
+            .await
+            .expect("collect");
+        let cnt = batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("cnt")
+            .value(0);
+        let total = batches[0]
+            .column(1)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .expect("sum")
+            .value(0);
+        assert_eq!(cnt, n);
+        assert!((total - (n as f64) * 1.25).abs() < 1e-6, "total={total}");
+    }
 }

@@ -438,11 +438,21 @@ pub(crate) async fn write_partitions(
     codec: &str,
     options: &ParquetWriteOptions,
 ) -> Result<Vec<RecordBatch>> {
+    let context = Arc::new(frame.task_ctx());
+    let plan = frame.create_physical_plan().await?;
+    write_physical_plan_partitions(plan, context, dir, codec, options).await
+}
+
+pub(crate) async fn write_physical_plan_partitions(
+    plan: Arc<dyn datafusion::physical_plan::ExecutionPlan>,
+    context: Arc<datafusion::execution::TaskContext>,
+    dir: &str,
+    codec: &str,
+    options: &ParquetWriteOptions,
+) -> Result<Vec<RecordBatch>> {
     let compression = codec
         .parse()
         .map_err(|error| DataFusionError::Plan(format!("parquet codec {codec}: {error}")))?;
-    let context = Arc::new(frame.task_ctx());
-    let plan = frame.create_physical_plan().await?;
     let schema = plan.schema();
     let metadata = options
         .key_value_metadata(&schema)
@@ -514,15 +524,35 @@ pub(crate) async fn write_partitions(
         total
     } else {
         // Spawn each partition as an independent Tokio task so Parquet encoding
-        // and compression run in parallel across CPU cores.
-        let handles: Vec<_> = (0..partition_count)
-            .map(|index| tokio::spawn(write_partition(index)))
-            .collect();
+        // and compression run in parallel across CPU cores. On the first failure,
+        // abort and await all remaining partition tasks before returning so the
+        // caller can safely clean up the staging directory without races.
+        let mut tasks = tokio::task::JoinSet::new();
+        for index in 0..partition_count {
+            tasks.spawn(write_partition(index));
+        }
         let mut total = 0_u64;
-        for handle in handles {
-            total += handle.await.map_err(|error| {
-                DataFusionError::Execution(format!("parquet partition write task failed: {error}"))
-            })??;
+        let mut first_err: Option<DataFusionError> = None;
+        while let Some(joined) = tasks.join_next().await {
+            match joined {
+                Ok(Ok(rows)) => total += rows,
+                Ok(Err(err)) => {
+                    first_err = Some(err);
+                    tasks.abort_all();
+                    break;
+                }
+                Err(join_err) => {
+                    first_err = Some(DataFusionError::Execution(format!(
+                        "parquet partition write task failed: {join_err}"
+                    )));
+                    tasks.abort_all();
+                    break;
+                }
+            }
+        }
+        if let Some(err) = first_err {
+            while tasks.join_next().await.is_some() {}
+            return Err(err);
         }
         total
     };
@@ -593,5 +623,161 @@ mod tests {
                 .expect("read ref crc");
             assert_eq!(got_crc, want_crc, "crc mismatch for len={len}");
         }
+    }
+
+    #[tokio::test]
+    async fn write_partitions_aborts_and_awaits_sibling_tasks_on_error() {
+        use std::fmt;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        use datafusion::arrow::array::Int64Array;
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::arrow::record_batch::RecordBatch;
+        use datafusion::common::tree_node::TreeNodeRecursion;
+        use datafusion::error::{DataFusionError, Result};
+        use datafusion::execution::TaskContext;
+        use datafusion::physical_expr::{EquivalenceProperties, PhysicalExpr};
+        use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
+        use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+        use datafusion::physical_plan::{
+            DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties,
+            SendableRecordBatchStream,
+        };
+
+        struct ActiveGuard(Arc<AtomicBool>);
+        impl Drop for ActiveGuard {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::SeqCst);
+            }
+        }
+
+        #[derive(Debug)]
+        struct OneFailingOneSlowExec {
+            schema: Arc<Schema>,
+            props: Arc<PlanProperties>,
+            slow_active: Arc<AtomicBool>,
+            slow_started: Arc<tokio::sync::Notify>,
+        }
+
+        impl DisplayAs for OneFailingOneSlowExec {
+            fn fmt_as(&self, _: DisplayFormatType, f: &mut fmt::Formatter) -> fmt::Result {
+                write!(f, "OneFailingOneSlowExec")
+            }
+        }
+
+        impl ExecutionPlan for OneFailingOneSlowExec {
+            fn name(&self) -> &str {
+                "OneFailingOneSlowExec"
+            }
+            fn properties(&self) -> &Arc<PlanProperties> {
+                &self.props
+            }
+            fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+                vec![]
+            }
+            fn apply_expressions(
+                &self,
+                _: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
+            ) -> Result<TreeNodeRecursion> {
+                Ok(TreeNodeRecursion::Continue)
+            }
+            fn with_new_children(
+                self: Arc<Self>,
+                _: Vec<Arc<dyn ExecutionPlan>>,
+            ) -> Result<Arc<dyn ExecutionPlan>> {
+                Ok(self)
+            }
+            fn execute(
+                &self,
+                partition: usize,
+                _: Arc<TaskContext>,
+            ) -> Result<SendableRecordBatchStream> {
+                let schema = Arc::clone(&self.schema);
+                let batch = RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![Arc::new(Int64Array::from(vec![1_i64, 2, 3]))],
+                )?;
+                if partition == 0 {
+                    let started = Arc::clone(&self.slow_started);
+                    let s = futures::stream::unfold(0_u8, move |step| {
+                        let batch = batch.clone();
+                        let started = Arc::clone(&started);
+                        async move {
+                            match step {
+                                0 => Some((Ok(batch), 1)),
+                                1 => {
+                                    // Wait until partition 1 is actively writing, then fail.
+                                    started.notified().await;
+                                    Some((
+                                        Err(DataFusionError::Execution("injected partition-0 error".into())),
+                                        2,
+                                    ))
+                                }
+                                _ => None,
+                            }
+                        }
+                    });
+                    Ok(Box::pin(RecordBatchStreamAdapter::new(schema, s)))
+                } else {
+                    let active = Arc::clone(&self.slow_active);
+                    let started = Arc::clone(&self.slow_started);
+                    active.store(true, Ordering::SeqCst);
+                    let guard = ActiveGuard(active);
+                    let s = futures::stream::unfold((0_u64, guard), move |(i, guard)| {
+                        let batch = batch.clone();
+                        let started = Arc::clone(&started);
+                        async move {
+                            if i == 0 {
+                                started.notify_waiters();
+                                return Some((Ok(batch), (1, guard)));
+                            }
+                            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                            if i < 500 {
+                                Some((Ok(batch), (i + 1, guard)))
+                            } else {
+                                None
+                            }
+                        }
+                    });
+                    Ok(Box::pin(RecordBatchStreamAdapter::new(schema, s)))
+                }
+            }
+        }
+
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let props = Arc::new(PlanProperties::new(
+            EquivalenceProperties::new(Arc::clone(&schema)),
+            Partitioning::UnknownPartitioning(2),
+            EmissionType::Incremental,
+            Boundedness::Bounded,
+        ));
+        let slow_active = Arc::new(AtomicBool::new(false));
+        let plan: Arc<dyn ExecutionPlan> = Arc::new(OneFailingOneSlowExec {
+            schema: Arc::clone(&schema),
+            props,
+            slow_active: Arc::clone(&slow_active),
+            slow_started: Arc::new(tokio::sync::Notify::new()),
+        });
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let staged = dir.path().join("staging");
+        let context = Arc::new(TaskContext::default());
+        let res = super::write_physical_plan_partitions(
+            plan,
+            context,
+            &staged.to_string_lossy(),
+            "snappy",
+            &super::ParquetWriteOptions::default(),
+        )
+        .await;
+        assert!(res.is_err(), "expected partition-0 failure to propagate");
+        assert!(
+            !slow_active.load(Ordering::SeqCst),
+            "sibling partition-1 writer task must be aborted and awaited before returning"
+        );
+        // Caller can immediately clean up staging without competing with any live writer.
+        std::fs::remove_dir_all(&staged).expect("cleanup staging after failure");
+        assert!(!staged.exists());
     }
 }

@@ -1268,10 +1268,15 @@ class RDD:
 
         def _resolve_parts(src, known):
             if known is not None:
-                return known
+                return known, src._df
             inferred = _known_dataframe_partition_count(src._df)
             if inferred is not None:
-                return inferred
+                return inferred, src._df
+
+            # Unknown metadata (e.g. eager Python relation): cache once before
+            # discovering partition IDs so upstream callbacks/accumulators run
+            # once instead of being re-evaluated during cartesian execution.
+            cached_df = src._df.cache()
 
             def _part_id(batches):
                 import os
@@ -1283,15 +1288,15 @@ class RDD:
 
             ids = [
                 int(r["pid"])
-                for r in src._df.mapInPandas(_part_id, "pid int").collect()
+                for r in cached_df.mapInPandas(_part_id, "pid int").collect()
             ]
-            return (max(ids) + 1) if ids else 0
+            return ((max(ids) + 1) if ids else 0), cached_df
 
         def build():
             left_src, left_funcs = self._take_partition_source()
             right_src, right_funcs = other._take_partition_source()
-            nl = _resolve_parts(left_src, p_left)
-            nr = _resolve_parts(right_src, p_right)
+            nl, left_df = _resolve_parts(left_src, p_left)
+            nr, right_df = _resolve_parts(right_src, p_right)
             if nl == 0 or nr == 0:
                 return self.context._spark.range(0, 0, 1, 1).selectExpr(
                     "CAST(NULL AS BINARY) AS v"
@@ -1303,6 +1308,7 @@ class RDD:
             num_right = nr
             l_funcs = left_funcs
             r_funcs = right_funcs
+            chunk_limit = 2048
 
             # Distributed CartesianRDD without driver data collection:
             # replicate each left partition lp -> (lp * nr + rp) and each right
@@ -1314,51 +1320,61 @@ class RDD:
 
                 lp = int(os.environ.get("SPARK_RUST_PARTITION_ID", "0"))
                 upstream = []
-                raw_items = []
+                buf = []
+                # Sentinel ensures every (lp, rp) output partition runs even when empty.
+                for rp in range(num_right):
+                    buf.append((keys[lp * num_right + rp], -1, -1, b""))
+                seq = 0
                 for batch in batches:
                     for b in batch["v"]:
                         raw = bytes(b)
                         if raw[:4] == _ACC:
                             upstream.append(raw)
                         else:
-                            raw_items.append(raw)
-                rows = []
-                for rp in range(num_right):
-                    target = keys[lp * num_right + rp]
-                    # Sentinel ensures every (lp, rp) output partition runs even when empty
-                    rows.append((target, -1, -1, b""))
-                    for seq, raw in enumerate(raw_items):
-                        rows.append((target, 0, seq, raw))
+                            for rp in range(num_right):
+                                buf.append((keys[lp * num_right + rp], 0, seq, raw))
+                            seq += 1
+                            if len(buf) >= chunk_limit:
+                                yield from _chunks(buf, ["p", "side", "seq", "v"])
+                                buf = []
                 if upstream:
                     target = keys[lp * num_right]
-                    for seq, ctrl in enumerate(upstream):
-                        rows.append((target, 2, seq, ctrl))
-                yield from _chunks(rows, ["p", "side", "seq", "v"])
+                    for u_seq, ctrl in enumerate(upstream):
+                        buf.append((target, 2, u_seq, ctrl))
+                        if len(buf) >= chunk_limit:
+                            yield from _chunks(buf, ["p", "side", "seq", "v"])
+                            buf = []
+                if buf:
+                    yield from _chunks(buf, ["p", "side", "seq", "v"])
 
             def tag_right(batches):
                 import os
 
                 rp = int(os.environ.get("SPARK_RUST_PARTITION_ID", "0"))
                 upstream = []
-                raw_items = []
+                buf = []
+                seq = 0
                 for batch in batches:
                     for b in batch["v"]:
                         raw = bytes(b)
                         if raw[:4] == _ACC:
                             upstream.append(raw)
                         else:
-                            raw_items.append(raw)
-                rows = []
-                for lp in range(num_left):
-                    target = keys[lp * num_right + rp]
-                    for seq, raw in enumerate(raw_items):
-                        rows.append((target, 1, seq, raw))
+                            for lp in range(num_left):
+                                buf.append((keys[lp * num_right + rp], 1, seq, raw))
+                            seq += 1
+                            if len(buf) >= chunk_limit:
+                                yield from _chunks(buf, ["p", "side", "seq", "v"])
+                                buf = []
                 if upstream:
                     target = keys[rp]
-                    for seq, ctrl in enumerate(upstream):
-                        rows.append((target, 2, seq, ctrl))
-                if rows:
-                    yield from _chunks(rows, ["p", "side", "seq", "v"])
+                    for u_seq, ctrl in enumerate(upstream):
+                        buf.append((target, 2, u_seq, ctrl))
+                        if len(buf) >= chunk_limit:
+                            yield from _chunks(buf, ["p", "side", "seq", "v"])
+                            buf = []
+                if buf:
+                    yield from _chunks(buf, ["p", "side", "seq", "v"])
 
             def run_cartesian_partition(batches):
                 import os
@@ -1384,28 +1400,33 @@ class RDD:
                 for fn in l_funcs:
                     l_iter = iter(fn(l_iter))
 
-                pairs = []
+                # Stream emitted pairs in bounded chunks rather than holding the
+                # entire O(|L| * |R|) cross product in memory per task.
+                out_buf = []
                 for l_item in l_iter:
                     os.environ["SPARK_RUST_PARTITION_ID"] = str(rp)
                     r_iter = iter(r_raw)
                     for fn in r_funcs:
                         r_iter = iter(fn(r_iter))
                     for r_item in r_iter:
-                        pairs.append((_dumps((l_item, r_item)),))
+                        out_buf.append((_dumps((l_item, r_item)),))
+                        if len(out_buf) >= chunk_limit:
+                            yield from _chunks(out_buf, ["v"])
+                            out_buf = []
 
                 os.environ["SPARK_RUST_PARTITION_ID"] = str(pid)
                 terminal = []
                 _drain(terminal)
                 for ctrl in upstream_ctrl:
-                    pairs.append((ctrl,))
+                    out_buf.append((ctrl,))
                 for ctrl in terminal:
-                    pairs.append((ctrl,))
-                if pairs:
-                    yield from _chunks(pairs, ["v"])
+                    out_buf.append((ctrl,))
+                if out_buf:
+                    yield from _chunks(out_buf, ["v"])
 
             part_schema = "p long, side int, seq long, v binary"
-            left_expanded = left_src._df.mapInPandas(tag_left, part_schema)
-            right_expanded = right_src._df.mapInPandas(tag_right, part_schema)
+            left_expanded = left_df.mapInPandas(tag_left, part_schema)
+            right_expanded = right_df.mapInPandas(tag_right, part_schema)
             combined = (
                 left_expanded.unionAll(right_expanded)
                 .repartition(n_out, "p")

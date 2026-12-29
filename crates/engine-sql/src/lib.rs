@@ -21075,6 +21075,20 @@ impl NativeSession {
         schema: SchemaRef,
         partitions: Vec<Vec<RecordBatch>>,
     ) -> Result<NativeQuery> {
+        // Coalesce multi-batch partitions so DataFusion's `MemorySourceConfig::repartitioned`
+        // (`repartition_evenly_by_size`) cannot flatten and re-split explicit partitions
+        // when `partitions.len() < target_partitions` and total batches >= `target_partitions`.
+        let partitions: Vec<Vec<RecordBatch>> = partitions
+            .into_iter()
+            .map(|batches| {
+                if batches.len() <= 1 {
+                    Ok(batches)
+                } else {
+                    let merged = datafusion::arrow::compute::concat_batches(&schema, &batches)?;
+                    Ok(vec![merged])
+                }
+            })
+            .collect::<Result<Vec<_>>>()?;
         let table = Arc::new(MemTable::try_new(schema, partitions)?);
         self.context.read_table(table).map(NativeQuery)
     }
@@ -23946,6 +23960,9 @@ impl NativeQuery {
     /// Write one text file per physical partition (`part-00000[ext]` .. `part-(N-1)[ext]`),
     /// including empty partitions, plus `_SUCCESS`, on both local FS and remote object stores
     /// (`s3://`, `gs://`, `abfss://`, `oci://`). Used by `RDD.saveAsTextFile`.
+    ///
+    /// Streams each partition directly to staged files (or one object-store `put`
+    /// per partition) without retaining batches or all partitions' payloads in memory.
     pub async fn write_text_rdd_with_options(
         &self,
         path: &str,
@@ -23953,7 +23970,8 @@ impl NativeQuery {
         compression: Option<&str>,
         expected_partitions: Option<usize>,
     ) -> Result<Vec<RecordBatch>> {
-        use futures::TryStreamExt;
+        use futures::StreamExt;
+        use std::io::Write;
 
         if line_sep.is_empty() {
             return Err(DataFusionError::Plan(
@@ -23996,76 +24014,168 @@ impl NativeQuery {
             ));
         }
 
-        // Execute every physical partition independently so empty partitions
-        // still produce their own `part-NNNNN[ext]` file.
+        let line_sep_bytes = line_sep.as_bytes();
         let streams = self.0.clone().execute_stream_partitioned().await?;
-        let mut all_batches = Vec::new();
-        let mut part_payloads: Vec<(usize, Vec<u8>)> = Vec::with_capacity(streams.len());
-        if expected_partitions == Some(0) {
-            // `emptyRDD().saveAsTextFile(path)` writes `_SUCCESS` with zero part files.
-            for stream in streams {
-                let _ = stream.try_collect::<Vec<RecordBatch>>().await?;
-            }
-        } else {
-            for (pid, stream) in streams.into_iter().enumerate() {
-                let part_batches: Vec<RecordBatch> = stream.try_collect().await?;
-                let (_, content) =
-                    text_file_content(&part_batches, line_sep, compression.as_deref())
-                        .map_err(|error| DataFusionError::Execution(error.to_string()))?;
-                part_payloads.push((pid, content));
-                all_batches.extend(part_batches);
-            }
-            if let Some(expected) = expected_partitions {
-                if part_payloads.len() < expected {
-                    let (_, empty_content) =
-                        text_file_content(&[], line_sep, compression.as_deref())
-                            .map_err(|error| DataFusionError::Execution(error.to_string()))?;
-                    for pid in part_payloads.len()..expected {
-                        part_payloads.push((pid, empty_content.clone()));
-                    }
-                }
-            }
-        }
 
         if remote {
             let base = path.trim_end_matches('/');
             let runtime = self.0.task_ctx().runtime_env();
-            let mut written_keys: Vec<String> = Vec::with_capacity(part_payloads.len());
-            for (pid, content) in part_payloads {
-                let file = format!("{base}/part-{pid:05}{rdd_ext}");
-                if let Err(err) = spark_object_store::put(&runtime, &file, content).await {
-                    for key in written_keys {
-                        let _ = spark_object_store::delete_one(&runtime, &key).await;
+            let mut written_keys: Vec<String> = Vec::with_capacity(streams.len());
+            let mut part_count = 0usize;
+            if expected_partitions == Some(0) {
+                for mut stream in streams {
+                    while let Some(batch) = stream.next().await {
+                        let _ = batch?;
                     }
-                    return Err(err);
                 }
-                written_keys.push(file);
+            } else {
+                for (pid, mut stream) in streams.into_iter().enumerate() {
+                    part_count = pid + 1;
+                    let mut raw = Vec::new();
+                    while let Some(batch) = stream.next().await {
+                        let batch = batch?;
+                        write_text_batch_bytes(&mut raw, &batch, line_sep_bytes)
+                            .map_err(|e| DataFusionError::Execution(e.to_string()))?;
+                    }
+                    let encoded = compress_text_bytes(raw, compression.as_deref())
+                        .map_err(|e| DataFusionError::Execution(e.to_string()))?;
+                    let file = format!("{base}/part-{pid:05}{rdd_ext}");
+                    if let Err(err) = spark_object_store::put(&runtime, &file, encoded).await {
+                        for key in written_keys {
+                            let _ = spark_object_store::delete_one(&runtime, &key).await;
+                        }
+                        return Err(err);
+                    }
+                    written_keys.push(file);
+                }
+                if let Some(expected) = expected_partitions {
+                    if part_count < expected {
+                        let empty_encoded = compress_text_bytes(Vec::new(), compression.as_deref())
+                            .map_err(|e| DataFusionError::Execution(e.to_string()))?;
+                        for pid in part_count..expected {
+                            let file = format!("{base}/part-{pid:05}{rdd_ext}");
+                            if let Err(err) = spark_object_store::put(
+                                &runtime,
+                                &file,
+                                empty_encoded.clone(),
+                            )
+                            .await
+                            {
+                                for key in written_keys {
+                                    let _ = spark_object_store::delete_one(&runtime, &key).await;
+                                }
+                                return Err(err);
+                            }
+                            written_keys.push(file);
+                        }
+                    }
+                }
             }
-            spark_object_store::put(&runtime, &format!("{base}/_SUCCESS"), Vec::new()).await?;
-            return Ok(all_batches);
+            if let Err(err) =
+                spark_object_store::put(&runtime, &format!("{base}/_SUCCESS"), Vec::new()).await
+            {
+                for key in written_keys {
+                    let _ = spark_object_store::delete_one(&runtime, &key).await;
+                }
+                return Err(err);
+            }
+            return Ok(Vec::new());
         }
 
+        // Local filesystem: stream each partition directly to a staging directory
+        // and atomically publish into `output_dir` once every partition succeeds.
         let output_dir = std::path::Path::new(local_path);
-        std::fs::create_dir_all(output_dir).map_err(|error| {
+        let parent = output_dir
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        std::fs::create_dir_all(parent).map_err(|error| {
             DataFusionError::Execution(format!(
-                "could not create text output directory {local_path:?}: {error}"
+                "could not create parent directory for {local_path:?}: {error}"
             ))
         })?;
-        let result = (|| -> std::io::Result<()> {
-            for (pid, content) in part_payloads {
-                let name = format!("part-{pid:05}{rdd_ext}");
-                std::fs::write(output_dir.join(name), content)?;
+        let out_name = output_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("text-out");
+        let staging_dir = parent.join(format!(
+            ".{out_name}.spark-rust-rdd-text-{}",
+            uuid_v4_string()
+        ));
+        std::fs::create_dir_all(&staging_dir).map_err(|error| {
+            DataFusionError::Execution(format!(
+                "could not create text staging directory {}: {error}",
+                staging_dir.display()
+            ))
+        })?;
+
+        let stream_res: Result<()> = async {
+            if expected_partitions == Some(0) {
+                for mut stream in streams {
+                    while let Some(batch) = stream.next().await {
+                        let _ = batch?;
+                    }
+                }
+            } else {
+                let mut part_count = 0usize;
+                for (pid, mut stream) in streams.into_iter().enumerate() {
+                    part_count = pid + 1;
+                    let part_path = staging_dir.join(format!("part-{pid:05}{rdd_ext}"));
+                    stream_partition_to_text_file(
+                        &part_path,
+                        &mut stream,
+                        line_sep_bytes,
+                        compression.as_deref(),
+                    )
+                    .await?;
+                }
+                if let Some(expected) = expected_partitions {
+                    if part_count < expected {
+                        let empty_encoded = compress_text_bytes(Vec::new(), compression.as_deref())
+                            .map_err(|e| DataFusionError::Execution(e.to_string()))?;
+                        for pid in part_count..expected {
+                            let part_path = staging_dir.join(format!("part-{pid:05}{rdd_ext}"));
+                            std::fs::write(&part_path, &empty_encoded).map_err(|error| {
+                                DataFusionError::Execution(format!(
+                                    "could not write empty text partition {}: {error}",
+                                    part_path.display()
+                                ))
+                            })?;
+                        }
+                    }
+                }
             }
-            std::fs::File::create(output_dir.join("_SUCCESS"))?;
+            let mut success = std::fs::File::create(staging_dir.join("_SUCCESS")).map_err(|e| {
+                DataFusionError::Execution(format!("could not create _SUCCESS: {e}"))
+            })?;
+            success.flush().map_err(|e| {
+                DataFusionError::Execution(format!("could not flush _SUCCESS: {e}"))
+            })?;
             Ok(())
-        })();
-        if let Err(error) = result {
-            let _ = std::fs::remove_dir_all(output_dir);
+        }
+        .await;
+
+        if let Err(err) = stream_res {
+            let _ = std::fs::remove_dir_all(&staging_dir);
+            return Err(err);
+        }
+
+        if output_dir.exists() {
+            // Move staged files into existing target dir (e.g. ledger staging dir).
+            let promote_res = promote_staged_output(&staging_dir, output_dir);
+            let _ = std::fs::remove_dir_all(&staging_dir);
+            promote_res.map_err(|error| {
+                DataFusionError::Execution(format!(
+                    "could not publish text output to {local_path:?}: {error}"
+                ))
+            })?;
+        } else if let Err(error) = std::fs::rename(&staging_dir, output_dir) {
+            let _ = std::fs::remove_dir_all(&staging_dir);
             return Err(DataFusionError::Execution(format!(
-                "could not write text output at {local_path:?}: {error}"
+                "could not publish text output at {local_path:?}: {error}"
             )));
         }
-        Ok(all_batches)
+        Ok(Vec::new())
     }
 
     /// Grava em um formato de arquivo nativo do DataFusion, mantendo a execução
@@ -24518,9 +24628,11 @@ impl NativeQuery {
             CommitAttempt::Acquired(guard) => guard,
         };
         let staged = ledger.staging_dir_for(&guard);
+        let heartbeat = ledger.start_lease_heartbeat(Arc::clone(&runtime), guard);
         let write_res = self
             .write_to_path_with_options(format, &staged, partition_by, sort_by, csv_options)
             .await;
+        let guard = heartbeat.stop().await;
         match write_res {
             Ok(written) => {
                 if let Err(err) = ledger
@@ -24726,6 +24838,175 @@ fn text_file_content(
             None => Err(std::io::Error::other(format!("unknown text codec {name}"))),
         },
         None => Ok(("txt", content)),
+    }
+}
+
+fn write_text_batch_bytes<W: std::io::Write>(
+    writer: &mut W,
+    batch: &RecordBatch,
+    line_sep: &[u8],
+) -> std::io::Result<()> {
+    use datafusion::arrow::array::{Array, StringArray};
+    let col = batch.column(0);
+    if let Some(arr) = col.as_any().downcast_ref::<StringArray>() {
+        for i in 0..arr.len() {
+            if arr.is_valid(i) {
+                writer.write_all(arr.value(i).as_bytes())?;
+            }
+            writer.write_all(line_sep)?;
+        }
+        return Ok(());
+    }
+    if let Some(arr) = col
+        .as_any()
+        .downcast_ref::<datafusion::arrow::array::LargeStringArray>()
+    {
+        for i in 0..arr.len() {
+            if arr.is_valid(i) {
+                writer.write_all(arr.value(i).as_bytes())?;
+            }
+            writer.write_all(line_sep)?;
+        }
+        return Ok(());
+    }
+    if let Some(arr) = col
+        .as_any()
+        .downcast_ref::<datafusion::arrow::array::StringViewArray>()
+    {
+        for i in 0..arr.len() {
+            if arr.is_valid(i) {
+                writer.write_all(arr.value(i).as_bytes())?;
+            }
+            writer.write_all(line_sep)?;
+        }
+        return Ok(());
+    }
+    for row in 0..batch.num_rows() {
+        match ScalarValue::try_from_array(col, row)
+            .map_err(|error| std::io::Error::other(error.to_string()))?
+        {
+            ScalarValue::Utf8(Some(value))
+            | ScalarValue::LargeUtf8(Some(value))
+            | ScalarValue::Utf8View(Some(value)) => writer.write_all(value.as_bytes())?,
+            value if value.is_null() => {}
+            value => {
+                return Err(std::io::Error::other(format!(
+                    "text data source requires string values, received {value:?}"
+                )));
+            }
+        }
+        writer.write_all(line_sep)?;
+    }
+    Ok(())
+}
+
+fn compress_text_bytes(raw: Vec<u8>, codec: Option<&str>) -> std::io::Result<Vec<u8>> {
+    use std::io::Write;
+    match codec {
+        None => Ok(raw),
+        Some("gzip" | "gzipcodec") => {
+            let mut encoder =
+                flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            encoder.write_all(&raw)?;
+            encoder.finish()
+        }
+        Some("bzip2") => {
+            let mut encoder =
+                bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::default());
+            encoder.write_all(&raw)?;
+            encoder.finish()
+        }
+        Some("zstd" | "zstandard") => zstd::stream::encode_all(raw.as_slice(), 0),
+        Some("defaultcodec") => hadoop_codec::Codec::Deflate.compress(&raw),
+        Some(name) => match hadoop_codec::Codec::from_name(name) {
+            Some(c) => c.compress(&raw),
+            None => Err(std::io::Error::other(format!("unknown text codec {name}"))),
+        },
+    }
+}
+
+async fn stream_partition_to_text_file(
+    part_path: &std::path::Path,
+    stream: &mut datafusion::execution::SendableRecordBatchStream,
+    line_sep: &[u8],
+    codec: Option<&str>,
+) -> Result<()> {
+    use futures::StreamExt;
+    use std::io::{BufWriter, Write};
+
+    let io_err = |e: std::io::Error| {
+        DataFusionError::Execution(format!(
+            "could not write text partition {}: {e}",
+            part_path.display()
+        ))
+    };
+
+    match codec {
+        None => {
+            let file = std::fs::File::create(part_path).map_err(io_err)?;
+            let mut writer = BufWriter::with_capacity(64 * 1024, file);
+            while let Some(batch) = stream.next().await {
+                let batch = batch?;
+                write_text_batch_bytes(&mut writer, &batch, line_sep).map_err(io_err)?;
+            }
+            writer.flush().map_err(io_err)?;
+            Ok(())
+        }
+        Some("gzip" | "gzipcodec") => {
+            let file = std::fs::File::create(part_path).map_err(io_err)?;
+            let mut encoder = flate2::write::GzEncoder::new(
+                BufWriter::with_capacity(64 * 1024, file),
+                flate2::Compression::default(),
+            );
+            while let Some(batch) = stream.next().await {
+                let batch = batch?;
+                write_text_batch_bytes(&mut encoder, &batch, line_sep).map_err(io_err)?;
+            }
+            let mut buf = encoder.finish().map_err(io_err)?;
+            buf.flush().map_err(io_err)?;
+            Ok(())
+        }
+        Some("bzip2") => {
+            let file = std::fs::File::create(part_path).map_err(io_err)?;
+            let mut encoder = bzip2::write::BzEncoder::new(
+                BufWriter::with_capacity(64 * 1024, file),
+                bzip2::Compression::default(),
+            );
+            while let Some(batch) = stream.next().await {
+                let batch = batch?;
+                write_text_batch_bytes(&mut encoder, &batch, line_sep).map_err(io_err)?;
+            }
+            let mut buf = encoder.finish().map_err(io_err)?;
+            buf.flush().map_err(io_err)?;
+            Ok(())
+        }
+        Some("zstd" | "zstandard") => {
+            let file = std::fs::File::create(part_path).map_err(io_err)?;
+            let mut encoder = zstd::stream::write::Encoder::new(
+                BufWriter::with_capacity(64 * 1024, file),
+                0,
+            )
+            .map_err(io_err)?;
+            while let Some(batch) = stream.next().await {
+                let batch = batch?;
+                write_text_batch_bytes(&mut encoder, &batch, line_sep).map_err(io_err)?;
+            }
+            let mut buf = encoder.finish().map_err(io_err)?;
+            buf.flush().map_err(io_err)?;
+            Ok(())
+        }
+        other => {
+            // Hadoop framed codecs (`deflate`, `snappy`, `lz4`): buffer only this single
+            // partition's bytes, compress, write to disk, and immediately drop the buffer.
+            let mut raw = Vec::new();
+            while let Some(batch) = stream.next().await {
+                let batch = batch?;
+                write_text_batch_bytes(&mut raw, &batch, line_sep).map_err(io_err)?;
+            }
+            let encoded = compress_text_bytes(raw, other).map_err(io_err)?;
+            std::fs::write(part_path, &encoded).map_err(io_err)?;
+            Ok(())
+        }
     }
 }
 
@@ -24974,11 +25255,36 @@ fn relabel_like(
 ///   `O_CREAT | O_EXCL` on local FS or `PutMode::Create` on object stores)
 ///   serializes concurrent writers with the same `commit_id` so at most one
 ///   attempt writes while peers wait and observe `AlreadyCommitted`.
+#[derive(Debug, Clone)]
 pub struct WriteCommitLedger {
     root: String,
     remote: bool,
     lease_ttl_ms: u64,
     wait_timeout_ms: u64,
+}
+
+/// Background lease-renewal handle that keeps a healthy long-running write
+/// alive past `lease_ttl_ms` by periodically invoking [`WriteCommitLedger::renew_lease`].
+pub struct WriteCommitLeaseHeartbeat {
+    guard: Arc<tokio::sync::Mutex<WriteCommitGuard>>,
+    task: tokio::task::JoinHandle<()>,
+    fenced: Arc<AtomicBool>,
+}
+
+impl WriteCommitLeaseHeartbeat {
+    /// Returns `true` if a background renewal observed that the lease was lost or fenced.
+    pub fn is_fenced(&self) -> bool {
+        self.fenced.load(Ordering::Relaxed)
+    }
+
+    /// Stop the heartbeat task, await its termination, and return the latest
+    /// renewed [`WriteCommitGuard`].
+    pub async fn stop(self) -> WriteCommitGuard {
+        self.task.abort();
+        let _ = self.task.await;
+        let guard = self.guard.lock().await;
+        guard.clone()
+    }
 }
 
 /// Result of attempting to begin a coordinated idempotent commit.
@@ -25647,6 +25953,39 @@ impl WriteCommitLedger {
         Ok(())
     }
 
+    /// Spawn a background heartbeat that renews `guard` every `lease_ttl_ms / 3`
+    /// (at least 20 ms) so healthy writes longer than `lease_ttl_ms` stay active.
+    pub fn start_lease_heartbeat(
+        &self,
+        runtime: Arc<datafusion::execution::runtime_env::RuntimeEnv>,
+        guard: WriteCommitGuard,
+    ) -> WriteCommitLeaseHeartbeat {
+        let interval_ms = (self.lease_ttl_ms / 3).max(20);
+        let ledger = self.clone();
+        let shared_guard = Arc::new(tokio::sync::Mutex::new(guard));
+        let fenced = Arc::new(AtomicBool::new(false));
+        let task_guard = Arc::clone(&shared_guard);
+        let task_fenced = Arc::clone(&fenced);
+        let task = tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_millis(interval_ms)).await;
+                let mut g = task_guard.lock().await;
+                if g.commit_id.trim().is_empty() {
+                    break;
+                }
+                if ledger.renew_lease(&runtime, &mut g).await.is_err() {
+                    task_fenced.store(true, Ordering::Relaxed);
+                    break;
+                }
+            }
+        });
+        WriteCommitLeaseHeartbeat {
+            guard: shared_guard,
+            task,
+            fenced,
+        }
+    }
+
     /// Clean up any uncommitted published files recorded by an earlier attempt
     /// that crashed between publishing data files and writing `<commit_id>.json`.
     async fn recover_pending_crash(
@@ -25755,17 +26094,46 @@ impl WriteCommitLedger {
     /// 1. Verifies the writer still holds an unexpired lease and no peer has committed.
     /// 2. Records all staged relative file paths in `<commit_id>.pending.json`
     ///    *before* publishing a single file into `<target>`, then re-verifies the lease.
-    /// 3. Promotes staged files one-by-one into `<target>`, re-verifying the lease
-    ///    before every file so a stalled writer whose lease expired is fenced before
-    ///    polluting `<target>`.
-    /// 4. Exclusively creates `<commit_id>.json` (`O_CREAT|O_EXCL` / `PutMode::Create`),
-    ///    removes its own `.pending.json`, and releases its `.lock`.
+    /// 3. If `overwrite` is true, purges previously published data *only after*
+    ///    the new staged output is complete and the lease is verified.
+    /// 4. Promotes non-`_SUCCESS` data files one-by-one using non-overwriting
+    ///    atomic link/create (`hard_link`/`create_new` locally, `rename_if_not_exists`
+    ///    on object stores), verifying the lease BOTH before AND immediately after
+    ///    each file so a suspended writer waking up after lease loss cannot
+    ///    overwrite a peer's file or leave stale debris.
+    /// 5. Exclusively creates `<commit_id>.json` (`O_CREAT|O_EXCL` / `PutMode::Create`),
+    ///    then publishes `_SUCCESS`, removes its own `.pending.json`, and releases its `.lock`.
     pub async fn promote_and_commit(
         &self,
         runtime: &Arc<datafusion::execution::runtime_env::RuntimeEnv>,
         guard: WriteCommitGuard,
         format: &str,
         staged_dir: &str,
+    ) -> Result<()> {
+        self.promote_and_commit_with_options(runtime, guard, format, staged_dir, false)
+            .await
+    }
+
+    pub async fn promote_and_commit_with_options(
+        &self,
+        runtime: &Arc<datafusion::execution::runtime_env::RuntimeEnv>,
+        guard: WriteCommitGuard,
+        format: &str,
+        staged_dir: &str,
+        overwrite: bool,
+    ) -> Result<()> {
+        self.promote_and_commit_inner(runtime, guard, format, staged_dir, overwrite, None)
+            .await
+    }
+
+    async fn promote_and_commit_inner(
+        &self,
+        runtime: &Arc<datafusion::execution::runtime_env::RuntimeEnv>,
+        guard: WriteCommitGuard,
+        format: &str,
+        staged_dir: &str,
+        overwrite: bool,
+        before_file_io: Option<&(dyn Fn(&str) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync)>,
     ) -> Result<()> {
         // Fencing Check 1: never publish or overwrite `.pending.json` if lease was lost/expired.
         if let Err(err) = self.verify_active_lease(runtime, &guard).await {
@@ -25787,11 +26155,15 @@ impl WriteCommitLedger {
             list.sort();
             list
         };
-        let data_files: Vec<String> = files
-            .iter()
-            .filter(|rel| *rel != "_SUCCESS" && !rel.ends_with("/_SUCCESS"))
-            .cloned()
-            .collect();
+        let mut data_files: Vec<String> = Vec::with_capacity(files.len());
+        let mut success_files: Vec<String> = Vec::new();
+        for rel in files {
+            if rel == "_SUCCESS" || rel.ends_with("/_SUCCESS") {
+                success_files.push(rel);
+            } else {
+                data_files.push(rel);
+            }
+        }
 
         if !guard.commit_id.is_empty() {
             // Fencing Check 1b right before writing `.pending.json`.
@@ -25813,7 +26185,7 @@ impl WriteCommitLedger {
                 return Err(err);
             }
             // Fencing Check 2: confirm lease is still ours after recording `.pending.json`
-            // and before moving a single file into `<target>`.
+            // and before modifying `<target>`.
             if let Err(err) = self.verify_active_lease(runtime, &guard).await {
                 self.remove_pending(runtime, &guard.commit_id, Some(&guard.owner))
                     .await;
@@ -25822,15 +26194,50 @@ impl WriteCommitLedger {
             }
         }
 
-        // Promote staged files one-by-one with lease fencing before each file.
-        let mut promoted_files: Vec<String> = Vec::with_capacity(files.len());
+        // For SaveMode::Overwrite, purge previously published data ONLY NOW that
+        // the new staged output is completely written and our lease is verified.
+        if overwrite {
+            if let Err(err) = self.verify_active_lease(runtime, &guard).await {
+                self.remove_pending(runtime, &guard.commit_id, Some(&guard.owner))
+                    .await;
+                self.cleanup_staging_dir(runtime, staged_dir).await;
+                return Err(err);
+            }
+            if let Err(err) = self.purge_published_data(runtime).await {
+                self.release_lock(runtime, &guard.commit_id, Some(&guard.owner))
+                    .await;
+                self.cleanup_staging_dir(runtime, staged_dir).await;
+                return Err(err);
+            }
+        }
+
+        // Promote non-`_SUCCESS` data files one-by-one using non-overwriting
+        // link/create so a paused zombie writer can never overwrite a peer's file,
+        // re-checking active lease both before AND immediately after each file.
+        let mut promoted_files: Vec<String> = Vec::with_capacity(data_files.len());
         let promote_res: Result<()> = async {
             if self.remote {
-                for rel in &files {
+                for rel in &data_files {
                     self.verify_active_lease(runtime, &guard).await?;
-                    spark_object_store::rename_relative(runtime, staged_dir, &self.root, rel)
-                        .await?;
+                    if let Some(hook) = before_file_io {
+                        hook(rel).await;
+                    }
+                    let created = spark_object_store::rename_relative_if_not_exists(
+                        runtime,
+                        staged_dir,
+                        &self.root,
+                        rel,
+                    )
+                    .await?;
+                    if !created {
+                        return Err(DataFusionError::Execution(format!(
+                            "write commit lease fenced: target object {rel} already published by another writer"
+                        )));
+                    }
                     promoted_files.push(rel.clone());
+                    // Re-verify immediately after I/O in case the operation was
+                    // suspended across a lease expiration + peer takeover.
+                    self.verify_active_lease(runtime, &guard).await?;
                 }
             } else {
                 let staged_path = std::path::Path::new(staged_dir);
@@ -25841,8 +26248,11 @@ impl WriteCommitLedger {
                         target_root.display()
                     ))
                 })?;
-                for rel in &files {
+                for rel in &data_files {
                     self.verify_active_lease(runtime, &guard).await?;
+                    if let Some(hook) = before_file_io {
+                        hook(rel).await;
+                    }
                     let src = staged_path.join(rel);
                     let dst = target_root.join(rel);
                     if let Some(parent) = dst.parent() {
@@ -25853,34 +26263,70 @@ impl WriteCommitLedger {
                             ))
                         })?;
                     }
-                    if let Err(rename_err) = std::fs::rename(&src, &dst) {
-                        std::fs::copy(&src, &dst).map_err(|copy_err| {
-                            DataFusionError::Execution(format!(
-                                "could not promote staged file {} to {}: {rename_err}; copy fallback failed: {copy_err}",
-                                src.display(),
+                    // Atomic non-overwriting link first; never clobbers a peer's file.
+                    match std::fs::hard_link(&src, &dst) {
+                        Ok(()) => {
+                            let _ = std::fs::remove_file(&src);
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                            return Err(DataFusionError::Execution(format!(
+                                "write commit lease fenced: target file {} already exists",
                                 dst.display()
-                            ))
-                        })?;
-                        let _ = std::fs::remove_file(&src);
+                            )));
+                        }
+                        Err(_) => {
+                            // Cross-device fallback: O_CREAT | O_EXCL copy.
+                            let mut in_file = std::fs::File::open(&src).map_err(|e| {
+                                DataFusionError::Execution(format!(
+                                    "could not open staged file {}: {e}",
+                                    src.display()
+                                ))
+                            })?;
+                            let mut out_file = std::fs::OpenOptions::new()
+                                .write(true)
+                                .create_new(true)
+                                .open(&dst)
+                                .map_err(|e| {
+                                    if e.kind() == std::io::ErrorKind::AlreadyExists {
+                                        DataFusionError::Execution(format!(
+                                            "write commit lease fenced: target file {} already exists",
+                                            dst.display()
+                                        ))
+                                    } else {
+                                        DataFusionError::Execution(format!(
+                                            "could not create target file {}: {e}",
+                                            dst.display()
+                                        ))
+                                    }
+                                })?;
+                            std::io::copy(&mut in_file, &mut out_file).map_err(|e| {
+                                let _ = std::fs::remove_file(&dst);
+                                DataFusionError::Execution(format!(
+                                    "could not copy staged file {} to {}: {e}",
+                                    src.display(),
+                                    dst.display()
+                                ))
+                            })?;
+                            let _ = std::fs::remove_file(&src);
+                        }
                     }
                     promoted_files.push(rel.clone());
+                    // Re-verify immediately after I/O in case the promotion was
+                    // suspended while another writer took over the lease.
+                    self.verify_active_lease(runtime, &guard).await?;
                 }
             }
             Ok(())
         }
         .await;
 
-        self.cleanup_staging_dir(runtime, staged_dir).await;
-
         if let Err(err) = promote_res {
-            // If we got fenced mid-promotion, remove only any files WE just
-            // promoted that are not `_SUCCESS` so we never leave partial debris,
-            // while leaving any peer's lock/commit untouched.
+            self.cleanup_staging_dir(runtime, staged_dir).await;
+            // If we got fenced mid-promotion, remove ONLY the files WE created
+            // (guaranteed ours by non-overwriting link/create), leaving any
+            // peer's files/lock/commit completely untouched.
             if self.verify_active_lease(runtime, &guard).await.is_err() {
                 for rel in &promoted_files {
-                    if rel == "_SUCCESS" || rel.ends_with("/_SUCCESS") {
-                        continue;
-                    }
                     if self.remote {
                         let _ = spark_object_store::delete_one(
                             runtime,
@@ -25905,7 +26351,8 @@ impl WriteCommitLedger {
         // Fencing Check 3: verify lease one final time and atomically create `<commit_id>.json`
         // exclusively (`O_CREAT|O_EXCL` / `PutMode::Create`).
         if let Err(err) = self.verify_active_lease(runtime, &guard).await {
-            for rel in &data_files {
+            self.cleanup_staging_dir(runtime, staged_dir).await;
+            for rel in &promoted_files {
                 if self.remote {
                     let _ = spark_object_store::delete_one(
                         runtime,
@@ -25927,15 +26374,27 @@ impl WriteCommitLedger {
         {
             Ok(created) => created,
             Err(err) => {
-                // Leave `.pending.json` intact so a retry cleans up the published
-                // files and replays cleanly.
+                self.cleanup_staging_dir(runtime, staged_dir).await;
                 self.release_lock(runtime, &guard.commit_id, Some(&guard.owner))
                     .await;
                 return Err(err);
             }
         };
         if !created {
-            // Another writer won the exclusive commit marker creation.
+            // Another writer won the exclusive commit marker creation; purge
+            // only the files we created so zero debris remains.
+            self.cleanup_staging_dir(runtime, staged_dir).await;
+            for rel in &promoted_files {
+                if self.remote {
+                    let _ = spark_object_store::delete_one(
+                        runtime,
+                        &format!("{}/{}", self.root, rel),
+                    )
+                    .await;
+                } else {
+                    let _ = std::fs::remove_file(std::path::Path::new(&self.root).join(rel));
+                }
+            }
             self.remove_pending(runtime, &guard.commit_id, Some(&guard.owner))
                 .await;
             self.release_lock(runtime, &guard.commit_id, Some(&guard.owner))
@@ -25945,6 +26404,25 @@ impl WriteCommitLedger {
                 guard.commit_id
             )));
         }
+
+        // Only the committed winner publishes `_SUCCESS`.
+        for rel in &success_files {
+            if self.remote {
+                let _ = spark_object_store::rename_relative(runtime, staged_dir, &self.root, rel)
+                    .await;
+            } else {
+                let src = std::path::Path::new(staged_dir).join(rel);
+                let dst = std::path::Path::new(&self.root).join(rel);
+                if let Some(parent) = dst.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                if std::fs::rename(&src, &dst).is_err() {
+                    let _ = std::fs::copy(&src, &dst);
+                    let _ = std::fs::remove_file(&src);
+                }
+            }
+        }
+        self.cleanup_staging_dir(runtime, staged_dir).await;
         self.remove_pending(runtime, &guard.commit_id, Some(&guard.owner))
             .await;
         self.release_lock(runtime, &guard.commit_id, Some(&guard.owner))
@@ -26521,5 +26999,183 @@ mod write_commit_ledger_tests {
             .filter(|r| !r.starts_with("_spark_rust_commits/") && !r.starts_with("_temporary/"))
             .collect();
         assert_eq!(published, vec!["part-00000-writer-b.parquet".to_owned()]);
+    }
+
+    #[tokio::test]
+    async fn lease_heartbeat_keeps_long_write_alive_past_ttl() {
+        let session = NativeSession::new();
+        let dir = std::env::temp_dir().join(format!("spark_rust_hb_{}", uuid_v4_string()));
+        let dir_str = dir.to_string_lossy().into_owned();
+        let runtime = session.session_state().runtime_env().clone();
+        // Short 90ms lease TTL; simulated write runs 280ms (> 3x TTL).
+        let ledger = WriteCommitLedger::for_path(&dir_str).with_timeouts(90, 5_000);
+        let commit_id = "op-heartbeat-1";
+
+        let guard = match ledger.begin_commit(&runtime, commit_id).await.unwrap() {
+            CommitAttempt::Acquired(g) => g,
+            CommitAttempt::AlreadyCommitted => panic!("expected fresh lease"),
+        };
+        let staged = ledger.staging_dir_for(&guard);
+        let hb = ledger.start_lease_heartbeat(Arc::clone(&runtime), guard);
+
+        tokio::time::sleep(std::time::Duration::from_millis(280)).await;
+        assert!(!hb.is_fenced(), "healthy heartbeat must not get fenced");
+        std::fs::create_dir_all(&staged).unwrap();
+        std::fs::write(
+            std::path::Path::new(&staged).join("part-00000-long.parquet"),
+            b"healthy-long-write",
+        )
+        .unwrap();
+
+        let renewed_guard = hb.stop().await;
+        ledger
+            .promote_and_commit(&runtime, renewed_guard, "parquet", &staged)
+            .await
+            .expect("long write kept alive by heartbeat must commit");
+        assert!(dir.join("part-00000-long.parquet").is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn suspended_promotion_resuming_after_lease_switch_cannot_corrupt_peer_output() {
+        let session = NativeSession::new();
+        let dir = std::env::temp_dir().join(format!("spark_rust_susp_{}", uuid_v4_string()));
+        let dir_str = dir.to_string_lossy().into_owned();
+        let runtime = session.session_state().runtime_env().clone();
+        let ledger = WriteCommitLedger::for_path(&dir_str).with_timeouts(70, 5_000);
+        let commit_id = "op-suspended-promo-1";
+
+        let guard_a = match ledger.begin_commit(&runtime, commit_id).await.unwrap() {
+            CommitAttempt::Acquired(g) => g,
+            CommitAttempt::AlreadyCommitted => panic!("expected lease for A"),
+        };
+        let staged_a = ledger.staging_dir_for(&guard_a);
+        std::fs::create_dir_all(&staged_a).unwrap();
+        // Writer A stages BOTH a same-named file (collision with B) and a unique file.
+        std::fs::write(
+            std::path::Path::new(&staged_a).join("part-00000.parquet"),
+            b"STALE-CORRUPT-A",
+        )
+        .unwrap();
+        std::fs::write(
+            std::path::Path::new(&staged_a).join("part-00001-only-a.parquet"),
+            b"STALE-UNIQUE-A",
+        )
+        .unwrap();
+        std::fs::write(std::path::Path::new(&staged_a).join("_SUCCESS"), b"").unwrap();
+
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let resume = Arc::new(tokio::sync::Notify::new());
+        let entered_hook = Arc::clone(&entered);
+        let resume_hook = Arc::clone(&resume);
+
+        let ledger_a = ledger.clone();
+        let rt_a = Arc::clone(&runtime);
+        let staged_a_task = staged_a.clone();
+        let task_a = tokio::spawn(async move {
+            let hook = move |_rel: &str| {
+                let entered_hook = Arc::clone(&entered_hook);
+                let resume_hook = Arc::clone(&resume_hook);
+                Box::pin(async move {
+                    entered_hook.notify_one();
+                    resume_hook.notified().await;
+                }) as std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+            };
+            ledger_a
+                .promote_and_commit_inner(&rt_a, guard_a, "parquet", &staged_a_task, false, Some(&hook))
+                .await
+        });
+
+        // Wait until Writer A passed pre-check and is suspended right before moving its file.
+        entered.notified().await;
+        // Let Writer A's lease expire, then Writer B reclaims, publishes, and commits.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let guard_b = match ledger.begin_commit(&runtime, commit_id).await.unwrap() {
+            CommitAttempt::Acquired(g) => g,
+            CommitAttempt::AlreadyCommitted => panic!("expected B to reclaim expired lease"),
+        };
+        let staged_b = ledger.staging_dir_for(&guard_b);
+        std::fs::create_dir_all(&staged_b).unwrap();
+        std::fs::write(
+            std::path::Path::new(&staged_b).join("part-00000.parquet"),
+            b"WINNER-B-DATA",
+        )
+        .unwrap();
+        std::fs::write(std::path::Path::new(&staged_b).join("_SUCCESS"), b"").unwrap();
+        ledger
+            .promote_and_commit(&runtime, guard_b, "parquet", &staged_b)
+            .await
+            .expect("writer B must commit cleanly");
+
+        // Resume Writer A's suspended promotion I/O — it must fail and leave B's output untouched.
+        resume.notify_waiters();
+        let res_a = task_a.await.unwrap();
+        assert!(
+            res_a.is_err(),
+            "suspended writer A must be fenced upon resuming after B committed"
+        );
+        assert_eq!(
+            std::fs::read(dir.join("part-00000.parquet")).unwrap(),
+            b"WINNER-B-DATA"
+        );
+        assert!(
+            !dir.join("part-00001-only-a.parquet").exists(),
+            "unique file from suspended writer A must not remain in target"
+        );
+        assert!(dir.join("_SUCCESS").is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn overwrite_failure_preserves_existing_published_output_in_ledger() {
+        let session = NativeSession::new();
+        let dir = std::env::temp_dir().join(format!("spark_rust_ow_{}", uuid_v4_string()));
+        let dir_str = dir.to_string_lossy().into_owned();
+        let runtime = session.session_state().runtime_env().clone();
+        let ledger = WriteCommitLedger::for_path(&dir_str).with_timeouts(5_000, 5_000);
+
+        // Initial published commit.
+        let g1 = match ledger.begin_commit(&runtime, "ow-v1").await.unwrap() {
+            CommitAttempt::Acquired(g) => g,
+            CommitAttempt::AlreadyCommitted => panic!("expected v1 lease"),
+        };
+        let s1 = ledger.staging_dir_for(&g1);
+        std::fs::create_dir_all(&s1).unwrap();
+        std::fs::write(std::path::Path::new(&s1).join("part-00000-v1.parquet"), b"v1").unwrap();
+        ledger
+            .promote_and_commit_with_options(&runtime, g1, "parquet", &s1, true)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(dir.join("part-00000-v1.parquet")).unwrap(), b"v1");
+
+        // Second overwrite attempt fails before promotion -> abort_commit preserves v1!
+        let g2 = match ledger.begin_commit(&runtime, "ow-v2-fail").await.unwrap() {
+            CommitAttempt::Acquired(g) => g,
+            CommitAttempt::AlreadyCommitted => panic!("expected v2 lease"),
+        };
+        let s2 = ledger.staging_dir_for(&g2);
+        std::fs::create_dir_all(&s2).unwrap();
+        ledger.abort_commit(&runtime, g2, Some(&s2)).await;
+        assert_eq!(
+            std::fs::read(dir.join("part-00000-v1.parquet")).unwrap(),
+            b"v1",
+            "failed overwrite must preserve previously published data"
+        );
+
+        // Third overwrite succeeds and atomically replaces v1 with v3.
+        let g3 = match ledger.begin_commit(&runtime, "ow-v3-ok").await.unwrap() {
+            CommitAttempt::Acquired(g) => g,
+            CommitAttempt::AlreadyCommitted => panic!("expected v3 lease"),
+        };
+        let s3 = ledger.staging_dir_for(&g3);
+        std::fs::create_dir_all(&s3).unwrap();
+        std::fs::write(std::path::Path::new(&s3).join("part-00000-v3.parquet"), b"v3").unwrap();
+        ledger
+            .promote_and_commit_with_options(&runtime, g3, "parquet", &s3, true)
+            .await
+            .unwrap();
+        assert!(!dir.join("part-00000-v1.parquet").exists());
+        assert_eq!(std::fs::read(dir.join("part-00000-v3.parquet")).unwrap(), b"v3");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
