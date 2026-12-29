@@ -94,21 +94,23 @@ gRPC + Arrow** client-server round trip, while Spark and DuckDB ran in-process:
 
 | Query | Spark 4.3.0 | spark-rust `v1.0.0` | DuckDB 2.0.1 | vs. Spark | vs. DuckDB |
 |---|---:|---:|---:|---:|---:|
-| aggregate, 10M rows | 136 ms | **30 ms** | 31 ms | **4.6×** | **1.1×** |
-| `GROUP BY` 1,000 keys, 10M rows | 247 ms | **57 ms** | 115 ms | **4.3×** | **2.0×** |
-| `GROUP BY` 1M keys, 10M rows | 1,225 ms | **208 ms** | 554 ms | **5.9×** | **2.7×** |
-| join 5M × 1.7M | 995 ms | **70 ms** | 196 ms | **14.2×** | **2.8×** |
-| sort 10M, `LIMIT 5` | 271 ms | **40 ms** | 118 ms | **6.8×** | **3.0×** |
-| string `concat` + `LIKE`, 5M rows | 297 ms | **83 ms** | 279 ms | **3.6×** | **3.4×** |
-| Parquet join 5M × 100k + aggregate | 249 ms | **45 ms** | 60 ms | **5.6×** | **1.3×** |
-| Parquet sort 5M, `LIMIT 10` | 248 ms | **10 ms** | 30 ms | **24.0×** | **2.9×** |
-| Parquet write 5M rows (Snappy) | 523 ms | 373 ms | **321 ms** | **1.4×** | 0.9× |
-| **Peak RSS (`VmHWM`, full suite)** | 2,552 MB | **284 MB** | 602 MB | **9.0× less** | **2.1× less** |
+| aggregate, 10M rows | 183 ms | **25 ms** | 32 ms | **7.3×** | **1.3×** |
+| `GROUP BY` 1,000 keys, 10M rows | 267 ms | **44 ms** | 116 ms | **6.1×** | **2.6×** |
+| `GROUP BY` 1M keys, 10M rows | 1,307 ms | **203 ms** | 559 ms | **6.5×** | **2.8×** |
+| join 5M × 1.7M | 959 ms | **65 ms** | 218 ms | **14.7×** | **3.3×** |
+| sort 10M, `LIMIT 5` | 253 ms | **33 ms** | 118 ms | **7.6×** | **3.5×** |
+| string `concat` + `LIKE`, 5M rows | 281 ms | **80 ms** | 286 ms | **3.5×** | **3.6×** |
+| Parquet join 5M × 100k + aggregate | 254 ms | **46 ms** | 60 ms | **5.5×** | **1.3×** |
+| Parquet sort 5M, `LIMIT 10` | 224 ms | **12 ms** | 31 ms | **19.4×** | **2.7×** |
+| Parquet write 5M rows (Snappy) | 517 ms | **113 ms** | 325 ms | **4.6×** | **2.9×** |
+| **Peak RSS (`VmHWM`, full suite)** | 2,505 MB | **262 MB** | 488 MB | **9.5× less** | **1.9× less** |
 
-- Fastest on **12 of 14 queries** overall against DuckDB 2.0.1 (**10 of 10**
-  over `range()` and **2 of 4** over Parquet).
-- Faster than Apache Spark 4.3.0 on **14 of 14 queries** (1.2× to 24.0×), with
-  **9.0× lower peak memory** (and **2.1× lower** than DuckDB 2.0.1).
+- Fastest on **13 of 14 queries** overall against DuckDB 2.0.1 (**10 of 10**
+  over `range()` and **3 of 4** over Parquet, with a 0.5 ms near-tie on the
+  remaining Parquet filter + `GROUP BY` query despite the ~5.7 ms Spark Connect
+  client-server round trip).
+- Faster than Apache Spark 4.3.0 on **14 of 14 queries** (1.6× to 19.4×), with
+  **9.5× lower peak memory** (and **1.9× lower** than DuckDB 2.0.1).
 - Full 14-query tables, methodology and caveats:
   [compatibility and benchmarks](docs/en/compatibility.md).
 

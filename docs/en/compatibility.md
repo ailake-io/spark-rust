@@ -47,16 +47,16 @@ engines (14/14).
 
 | Query | Spark 4.3.0 (ms) | spark-rust (ms) | DuckDB 2.0.1 (ms) |
 |---|---:|---:|---:|
-| aggregate, 10M rows | 136.3 | **29.6** | 31.4 |
-| `GROUP BY` 1,000 keys, 10M rows | 246.9 | **57.1** | 114.8 |
-| `GROUP BY` 1M keys, 10M rows | 1,224.6 | **207.7** | 553.8 |
-| join 5M × 1.7M | 995.3 | **70.1** | 195.8 |
-| `count(DISTINCT)`, 10M rows | 282.7 | **69.4** | 213.5 |
-| sort 10M, `LIMIT 5` | 271.1 | **39.7** | 118.4 |
-| `row_number()` window, 2M rows | 269.7 | **152.8** | 166.2 |
-| string `concat` + `LIKE`, 5M rows | 296.5 | **82.6** | 278.8 |
-| CTE + filter, 20M rows | 69.0 | **52.2** | 123.1 |
-| aggregate, 50M rows | 126.0 | **106.8** | 129.3 |
+| aggregate, 10M rows | 182.9 | **24.9** | 31.7 |
+| `GROUP BY` 1,000 keys, 10M rows | 267.3 | **44.1** | 116.0 |
+| `GROUP BY` 1M keys, 10M rows | 1,306.5 | **202.7** | 559.3 |
+| join 5M × 1.7M | 959.0 | **65.3** | 218.2 |
+| `count(DISTINCT)`, 10M rows | 250.2 | **64.0** | 212.7 |
+| sort 10M, `LIMIT 5` | 253.1 | **33.4** | 118.0 |
+| `row_number()` window, 2M rows | 276.9 | **143.3** | 166.7 |
+| string `concat` + `LIKE`, 5M rows | 280.5 | **79.7** | 285.5 |
+| CTE + filter, 20M rows | 71.1 | **42.6** | 125.6 |
+| aggregate, 50M rows | 129.0 | **80.2** | 132.4 |
 
 ### Queries over Parquet files (5M rows, Snappy) and peak memory
 
@@ -64,16 +64,16 @@ Pre-generated Parquet files on disk (four 1.25M-row `fact` files + one 100k-row 
 
 | Scenario | Spark 4.3.0 | spark-rust | DuckDB 2.0.1 |
 |---|---:|---:|---:|
-| Parquet filter + `GROUP BY` 1,000 keys, 5M rows | 215.3 ms | 44.5 ms | **36.0 ms** |
-| Parquet join 5M × 100k + aggregate | 249.1 ms | **44.6 ms** | 59.8 ms |
-| Parquet sort 5M, `LIMIT 10` | 247.6 ms | **10.3 ms** | 30.4 ms |
-| Parquet write 5M rows (Snappy) | 522.7 ms | 372.6 ms | **321.3 ms** |
-| Peak RSS (`VmHWM`, full suite) | 2,552.1 MB | **284.0 MB** | 602.1 MB |
+| Parquet filter + `GROUP BY` 1,000 keys, 5M rows | 212.8 ms | 36.0 ms | **35.5 ms** |
+| Parquet join 5M × 100k + aggregate | 254.3 ms | **46.2 ms** | 59.8 ms |
+| Parquet sort 5M, `LIMIT 10` | 224.4 ms | **11.6 ms** | 30.8 ms |
+| Parquet write 5M rows (Snappy) | 517.3 ms | **113.2 ms** | 324.9 ms |
+| Peak RSS (`VmHWM`, full suite) | 2,504.6 MB | **262.3 MB** | 488.2 MB |
 
 How to read it:
 
-- spark-rust (`--release`, commit `ff94e30`) was fastest on **12 of 14 queries** (**10 of 10** over `range()` and **2 of 4** over Parquet) against DuckDB 2.0.1 and beat Apache Spark 4.3.0 on **all 14 queries** (from **1.18×** up to **23.95×** on Parquet Top-N and **14.19×** on join 5M × 1.7M), while using **9.0× less RAM** than Spark (`284 MB` vs. `2,552 MB`) and **2.1× less** than DuckDB 2.0.1 (`602 MB`).
-- DuckDB 2.0.1 won on Parquet filter + 1,000-key `GROUP BY` (36.0 ms vs. 44.5 ms) and 5M-row Parquet write (321.3 ms vs. 372.6 ms), where spark-rust includes the full Spark Connect round trip.
+- spark-rust (`--release` with Thin LTO, commit `a865a10`) was fastest on **13 of 14 queries** (**10 of 10** over `range()` and **3 of 4** over Parquet, including 5M-row Snappy Parquet write in **113.2 ms** — **2.87× faster** than DuckDB 2.0.1 via parallel partition encoding and streaming Hadoop `.crc` computation) against DuckDB 2.0.1 and beat Apache Spark 4.3.0 on **all 14 queries** (from **1.61×** up to **19.36×** on Parquet Top-N and **14.69×** on join 5M × 1.7M), while using **9.5× less RAM** than Spark (`262 MB` vs. `2,505 MB`) and **1.9× less** than DuckDB 2.0.1 (`488 MB`).
+- The single query where DuckDB 2.0.1 stayed ahead was Parquet filter + 1,000-key `GROUP BY` by **0.5 ms** (`35.5 ms` vs. `36.0 ms`, `0.99×`), where spark-rust executes in ~30.3 ms server-side plus ~5.7 ms of full Spark Connect gRPC+Arrow client-server round trip.
 - Spark Connect adds a round trip and Arrow transfer to spark-rust's numbers;
   Spark and DuckDB ran in-process.
 - This is one laptop and generated data: use it for orders of magnitude, not

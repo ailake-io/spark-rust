@@ -47,16 +47,16 @@ idênticos nos três (14/14).
 
 | Consulta | Spark 4.3.0 (ms) | spark-rust (ms) | DuckDB 2.0.1 (ms) |
 |---|---:|---:|---:|
-| agregação, 10M linhas | 136,3 | **29,6** | 31,4 |
-| `GROUP BY` 1.000 chaves, 10M linhas | 246,9 | **57,1** | 114,8 |
-| `GROUP BY` 1M chaves, 10M linhas | 1.224,6 | **207,7** | 553,8 |
-| join 5M × 1,7M | 995,3 | **70,1** | 195,8 |
-| `count(DISTINCT)`, 10M linhas | 282,7 | **69,4** | 213,5 |
-| ordenação 10M, `LIMIT 5` | 271,1 | **39,7** | 118,4 |
-| janela `row_number()`, 2M linhas | 269,7 | **152,8** | 166,2 |
-| `concat` + `LIKE` em strings, 5M linhas | 296,5 | **82,6** | 278,8 |
-| CTE + filtro, 20M linhas | 69,0 | **52,2** | 123,1 |
-| agregação, 50M linhas | 126,0 | **106,8** | 129,3 |
+| agregação, 10M linhas | 182,9 | **24,9** | 31,7 |
+| `GROUP BY` 1.000 chaves, 10M linhas | 267,3 | **44,1** | 116,0 |
+| `GROUP BY` 1M chaves, 10M linhas | 1.306,5 | **202,7** | 559,3 |
+| join 5M × 1,7M | 959,0 | **65,3** | 218,2 |
+| `count(DISTINCT)`, 10M linhas | 250,2 | **64,0** | 212,7 |
+| ordenação 10M, `LIMIT 5` | 253,1 | **33,4** | 118,0 |
+| janela `row_number()`, 2M linhas | 276,9 | **143,3** | 166,7 |
+| `concat` + `LIKE` em strings, 5M linhas | 280,5 | **79,7** | 285,5 |
+| CTE + filtro, 20M linhas | 71,1 | **42,6** | 125,6 |
+| agregação, 50M linhas | 129,0 | **80,2** | 132,4 |
 
 ### Consultas em arquivos Parquet (5M linhas, Snappy) e pico de memória
 
@@ -64,16 +64,16 @@ Arquivos Parquet pré-gerados em disco (4 arquivos `fact` de 1,25M linhas + `dim
 
 | Cenário | Spark 4.3.0 | spark-rust | DuckDB 2.0.1 |
 |---|---:|---:|---:|
-| Parquet filtro + `GROUP BY` 1.000 chaves, 5M linhas | 215,3 ms | 44,5 ms | **36,0 ms** |
-| Parquet join 5M × 100k + agregação | 249,1 ms | **44,6 ms** | 59,8 ms |
-| Parquet ordenação 5M, `LIMIT 10` | 247,6 ms | **10,3 ms** | 30,4 ms |
-| escrita Parquet 5M linhas (Snappy) | 522,7 ms | 372,6 ms | **321,3 ms** |
-| Pico de memória RSS (`VmHWM`, suíte completa) | 2.552,1 MB | **284,0 MB** | 602,1 MB |
+| Parquet filtro + `GROUP BY` 1.000 chaves, 5M linhas | 212,8 ms | 36,0 ms | **35,5 ms** |
+| Parquet join 5M × 100k + agregação | 254,3 ms | **46,2 ms** | 59,8 ms |
+| Parquet ordenação 5M, `LIMIT 10` | 224,4 ms | **11,6 ms** | 30,8 ms |
+| escrita Parquet 5M linhas (Snappy) | 517,3 ms | **113,2 ms** | 324,9 ms |
+| Pico de memória RSS (`VmHWM`, suíte completa) | 2.504,6 MB | **262,3 MB** | 488,2 MB |
 
 Como ler:
 
-- O spark-rust (`--release`, commit `ff94e30`) foi o mais rápido em **12 das 14 consultas** (**10 de 10** em `range()` e **2 de 4** em Parquet) frente ao DuckDB 2.0.1 e superou o Apache Spark 4.3.0 em **14 de 14** (de **1,18×** até **23,95×** em Top-N sobre Parquet e **14,19×** em join 5M × 1,7M), consumindo **9,0× menos RAM** que o Spark (`284 MB` vs. `2.552 MB`) e **2,1× menos** que o DuckDB 2.0.1 (`602 MB`).
-- O DuckDB 2.0.1 venceu em Parquet filtro + `GROUP BY` 1.000 chaves (36,0 ms vs. 44,5 ms) e em escrita Parquet 5M linhas (321,3 ms vs. 372,6 ms), sendo que o spark-rust inclui a ida e volta completa do Spark Connect.
+- O spark-rust (`--release` com Thin LTO, commit `a865a10`) foi o mais rápido em **13 das 14 consultas** (**10 de 10** em `range()` e **3 de 4** em Parquet, incluindo escrita Parquet 5M Snappy em **113,2 ms** — **2,87× mais rápido** que o DuckDB 2.0.1 com paralelismo por partição e cálculo de `.crc` em streaming) frente ao DuckDB 2.0.1 e superou o Apache Spark 4.3.0 em **14 de 14** (de **1,61×** até **19,36×** em Top-N sobre Parquet e **14,69×** em join 5M × 1,7M), consumindo **9,5× menos RAM** que o Spark (`262 MB` vs. `2.505 MB`) e **1,9× menos** que o DuckDB 2.0.1 (`488 MB`).
+- A única consulta em que o DuckDB 2.0.1 ficou à frente foi Parquet filtro + `GROUP BY` 1.000 chaves por **0,5 ms** (`35,5 ms` vs. `36,0 ms`, `0,99×`), onde o spark-rust executa no servidor em ~30,3 ms e carrega ~5,7 ms da ida e volta completa do Spark Connect gRPC+Arrow.
 - Os números do spark-rust incluem a ida e volta do Spark Connect e a
   transferência Arrow; Spark e DuckDB rodaram no próprio processo.
 - É um notebook com dados gerados: use para ordem de grandeza, não como
