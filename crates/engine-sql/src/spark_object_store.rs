@@ -732,9 +732,12 @@ pub(crate) async fn rename_relative_if_not_exists(
     {
         Ok(()) => Ok(true),
         Err(object_store::Error::AlreadyExists { .. }) => Ok(false),
-        Err(object_store::Error::NotImplemented { .. }) => {
-            // Fallback for object stores without native conditional copy:
-            // read staged payload and publish via `PutMode::Create`.
+        Err(
+            object_store::Error::NotImplemented { .. }
+            | object_store::Error::NotSupported { .. },
+        ) => {
+            // Fallback for object stores without native conditional copy (e.g. S3/MinIO):
+            // read staged payload and publish atomically via `PutMode::Create` (`If-None-Match: *`).
             let bytes = get_bytes(runtime, &src, u64::MAX).await?;
             let created = put_if_not_exists(runtime, &dst, bytes.to_vec()).await?;
             if created {
@@ -744,6 +747,73 @@ pub(crate) async fn rename_relative_if_not_exists(
         }
         Err(error) => Err(store_error(error)),
     }
+}
+
+/// Identity metadata for an object-store entry used to fence stale cleanup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RemoteObjectIdentity {
+    pub e_tag: Option<String>,
+    pub version: Option<String>,
+    pub size: u64,
+    pub last_modified_ms: i64,
+}
+
+impl RemoteObjectIdentity {
+    /// Whether this store provided a strong version token (`e_tag` or `version`)
+    /// sufficient to distinguish two independent writes to the same path.
+    pub(crate) fn has_version_token(&self) -> bool {
+        self.e_tag.is_some() || self.version.is_some()
+    }
+}
+
+/// Fetch object identity (`e_tag`, `version`, `size`, `last_modified_ms`) via HEAD,
+/// or `Ok(None)` if missing.
+pub(crate) async fn head_identity(
+    runtime: &RuntimeEnv,
+    path: &str,
+) -> Result<Option<RemoteObjectIdentity>> {
+    let (store, key) = resolve(runtime, path)?;
+    match object_store::ObjectStoreExt::head(store.as_ref(), &key).await {
+        Ok(meta) => Ok(Some(RemoteObjectIdentity {
+            e_tag: meta.e_tag,
+            version: meta.version,
+            size: meta.size,
+            last_modified_ms: meta.last_modified.timestamp_millis(),
+        })),
+        Err(object_store::Error::NotFound { .. }) => Ok(None),
+        Err(error) => Err(store_error(error)),
+    }
+}
+
+/// Delete a single object ONLY if its current identity still matches `expected`.
+/// Returns `Ok(true)` if the object was deleted, `Ok(false)` if missing or replaced.
+pub(crate) async fn delete_one_if_identity_matches(
+    runtime: &RuntimeEnv,
+    path: &str,
+    expected: &RemoteObjectIdentity,
+) -> Result<bool> {
+    if !expected.has_version_token() {
+        return Ok(false);
+    }
+    let Some(current) = head_identity(runtime, path).await? else {
+        return Ok(false);
+    };
+    if &current != expected {
+        return Ok(false);
+    }
+    delete_one(runtime, path).await?;
+    Ok(true)
+}
+
+/// Open a streaming multipart upload for `path`.
+pub(crate) async fn open_multipart(
+    runtime: &RuntimeEnv,
+    path: &str,
+) -> Result<Box<dyn object_store::MultipartUpload>> {
+    let (store, key) = resolve(runtime, path)?;
+    object_store::ObjectStoreExt::put_multipart(store.as_ref(), &key)
+        .await
+        .map_err(store_error)
 }
 
 /// Delete a single object, ignoring `NotFound`.

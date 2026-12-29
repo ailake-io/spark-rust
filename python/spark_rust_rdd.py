@@ -865,6 +865,15 @@ def _BoundedFloat(mean, confidence, low, high):
     return BoundedFloat(mean, confidence, low, high)
 
 
+def _unpersist_frames(frames):
+    for frame in list(frames):
+        try:
+            frame.unpersist(blocking=False)
+        except Exception:
+            pass
+    frames.clear()
+
+
 class RDD:
     def __init__(self, df, sc, partition_count=None, *, parents=(), builder=None):
         self._frame = df
@@ -879,6 +888,8 @@ class RDD:
         self._partition_map = None
         self._partition_parent = None
         self._persisted = False
+        self._internal_caches = []
+        self._discovery_caches = None
 
     def _lineage_token(self):
         return (self._revision, tuple(parent._lineage_token() for parent in self._parents))
@@ -1074,6 +1085,14 @@ class RDD:
 
     def unpersist(self, blocking=False):
         self._df.unpersist(blocking=blocking)
+        for frame in list(self._internal_caches):
+            try:
+                frame.unpersist(blocking=blocking)
+            except Exception:
+                pass
+        self._internal_caches.clear()
+        if self._discovery_caches is not None:
+            self._discovery_caches.clear()
         self._storage_level = None
         self._persisted = False
         return self
@@ -1266,12 +1285,23 @@ class RDD:
             else None
         )
 
+        # Track any temporary discovery caches created when partition counts
+        # are unknown so repeated builds reuse one cache and `unpersist()` / GC
+        # always release it instead of leaking cached relations on the server.
+        discovery_caches = {}
+        owned_caches = []
+
         def _resolve_parts(src, known):
             if known is not None:
                 return known, src._df
             inferred = _known_dataframe_partition_count(src._df)
             if inferred is not None:
                 return inferred, src._df
+
+            cache_key = (id(src), src._lineage_token())
+            cached_entry = discovery_caches.get(cache_key)
+            if cached_entry is not None:
+                return cached_entry
 
             # Unknown metadata (e.g. eager Python relation): cache once before
             # discovering partition IDs so upstream callbacks/accumulators run
@@ -1290,7 +1320,10 @@ class RDD:
                 int(r["pid"])
                 for r in cached_df.mapInPandas(_part_id, "pid int").collect()
             ]
-            return ((max(ids) + 1) if ids else 0), cached_df
+            entry = (((max(ids) + 1) if ids else 0), cached_df)
+            discovery_caches[cache_key] = entry
+            owned_caches.append(cached_df)
+            return entry
 
         def build():
             left_src, left_funcs = self._take_partition_source()
@@ -1378,51 +1411,78 @@ class RDD:
 
             def run_cartesian_partition(batches):
                 import os
+                import struct
+                import tempfile
 
                 pid = int(os.environ.get("SPARK_RUST_PARTITION_ID", "0"))
                 lp = pid // num_right
                 rp = pid % num_right
-                l_raw = []
-                r_raw = []
+                spill_bytes = int(
+                    os.environ.get("SPARK_RUST_CARTESIAN_SPILL_BYTES", str(4 * 1024 * 1024))
+                )
+                l_spool = tempfile.SpooledTemporaryFile(max_size=spill_bytes)
+                r_spool = tempfile.SpooledTemporaryFile(max_size=spill_bytes)
+                l_count = 0
                 upstream_ctrl = []
-                for batch in batches:
-                    for side, raw in zip(batch["side"], batch["v"]):
-                        s = int(side)
-                        if s == 0:
-                            l_raw.append(_loads(bytes(raw)))
-                        elif s == 1:
-                            r_raw.append(_loads(bytes(raw)))
-                        elif s == 2:
-                            upstream_ctrl.append(bytes(raw))
 
-                os.environ["SPARK_RUST_PARTITION_ID"] = str(lp)
-                l_iter = iter(l_raw)
-                for fn in l_funcs:
-                    l_iter = iter(fn(l_iter))
+                def _iter_spool(spool):
+                    spool.seek(0)
+                    while True:
+                        hdr = spool.read(4)
+                        if not hdr:
+                            break
+                        (n,) = struct.unpack("<I", hdr)
+                        yield _loads(spool.read(n))
 
-                # Stream emitted pairs in bounded chunks rather than holding the
-                # entire O(|L| * |R|) cross product in memory per task.
-                out_buf = []
-                for l_item in l_iter:
-                    os.environ["SPARK_RUST_PARTITION_ID"] = str(rp)
-                    r_iter = iter(r_raw)
-                    for fn in r_funcs:
-                        r_iter = iter(fn(r_iter))
-                    for r_item in r_iter:
-                        out_buf.append((_dumps((l_item, r_item)),))
-                        if len(out_buf) >= chunk_limit:
-                            yield from _chunks(out_buf, ["v"])
-                            out_buf = []
+                try:
+                    for batch in batches:
+                        for side, raw in zip(batch["side"], batch["v"]):
+                            s = int(side)
+                            if s == 0:
+                                raw_b = bytes(raw)
+                                l_spool.write(struct.pack("<I", len(raw_b)))
+                                l_spool.write(raw_b)
+                                l_count += 1
+                            elif s == 1:
+                                raw_b = bytes(raw)
+                                r_spool.write(struct.pack("<I", len(raw_b)))
+                                r_spool.write(raw_b)
+                            elif s == 2:
+                                upstream_ctrl.append(bytes(raw))
 
-                os.environ["SPARK_RUST_PARTITION_ID"] = str(pid)
-                terminal = []
-                _drain(terminal)
-                for ctrl in upstream_ctrl:
-                    out_buf.append((ctrl,))
-                for ctrl in terminal:
-                    out_buf.append((ctrl,))
-                if out_buf:
-                    yield from _chunks(out_buf, ["v"])
+                    out_buf = []
+                    if l_count > 0 or l_funcs:
+                        os.environ["SPARK_RUST_PARTITION_ID"] = str(lp)
+                        l_iter = _iter_spool(l_spool)
+                        for fn in l_funcs:
+                            l_iter = iter(fn(l_iter))
+
+                        # Stream emitted pairs in bounded chunks while reading both
+                        # sides lazily from spooled storage so skewed partitions stay
+                        # memory-bounded even when inputs exceed RAM thresholds.
+                        for l_item in l_iter:
+                            os.environ["SPARK_RUST_PARTITION_ID"] = str(rp)
+                            r_iter = _iter_spool(r_spool)
+                            for fn in r_funcs:
+                                r_iter = iter(fn(r_iter))
+                            for r_item in r_iter:
+                                out_buf.append((_dumps((l_item, r_item)),))
+                                if len(out_buf) >= chunk_limit:
+                                    yield from _chunks(out_buf, ["v"])
+                                    out_buf = []
+
+                    os.environ["SPARK_RUST_PARTITION_ID"] = str(pid)
+                    terminal = []
+                    _drain(terminal)
+                    for ctrl in upstream_ctrl:
+                        out_buf.append((ctrl,))
+                    for ctrl in terminal:
+                        out_buf.append((ctrl,))
+                    if out_buf:
+                        yield from _chunks(out_buf, ["v"])
+                finally:
+                    l_spool.close()
+                    r_spool.close()
 
             part_schema = "p long, side int, seq long, v binary"
             left_expanded = left_df.mapInPandas(tag_left, part_schema)
@@ -1434,7 +1494,13 @@ class RDD:
             )
             return combined.mapInPandas(run_cartesian_partition, _SCHEMA)
 
-        return self._derived(build, partition_count=out_parts, other=other)
+        import weakref
+
+        res = self._derived(build, partition_count=out_parts, other=other)
+        res._internal_caches = owned_caches
+        res._discovery_caches = discovery_caches
+        weakref.finalize(res, _unpersist_frames, owned_caches)
+        return res
 
     def zipWithIndex(self):
         counts = self.mapPartitionsWithIndex(
