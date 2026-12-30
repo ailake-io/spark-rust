@@ -1,5 +1,29 @@
 # Roadmap
 
+## Próximos passos (`v1.1+`, pós-release `v1.0.0`)
+
+1. **Leitura distribuída de texto remoto nos workers (`SparkRemoteTextExec`)**:
+   substituir o caminho via driver em modo cluster por um nó lógico/físico
+   serializável nos codecs DataFusion/Ballista, permitindo leitura paralela em
+   streaming de arquivos texto em `s3://`, `gs://`, `abfss://` e `oci://`
+   diretamente nos workers.
+2. **Treinamento distribuído para estimadores secundários de MLlib**:
+   estender o padrão de agregação em streaming por partição (já implementado em
+   `LinearRegression` com `weightCol`, `KMeans` e `NaiveBayes`) para:
+   - estimadores de 1 passada (`StandardScaler`, `MinMaxScaler`, `MaxAbsScaler`,
+     `PCA`, `StringIndexer`, `Imputer`, `CountVectorizer`, `IDF`);
+   - modelos iterativos L-BFGS/IRLS (`LogisticRegression`, `LinearSVC`,
+     `GeneralizedLinearRegression`, `AFT`, `MLP`, `GaussianMixture`,
+     `BisectingKMeans`);
+   - estimadores de árvores e fatoração (`DecisionTree`, `RandomForest`, `GBT`,
+     `ALS`, `LDA`, `FPGrowth`).
+3. **Runtime contínuo dedicado para triggers `Continuous` e `RealTime`**:
+   implementar tarefas contínuas de longa duração por partição com checkpoint
+   assíncrono por barreiras de época e conector Kafka nativo, além do loop de
+   microbatch atual.
+
+---
+
 ## Spark SQL `encode` and `decode`
 
 Native Rust overrides implement Spark 4's canonical charset allowlist for

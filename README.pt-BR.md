@@ -171,7 +171,7 @@ Registros de auditoria por função e inventários ficam em
 [`compat/spark-4.3.0/`](compat/spark-4.3.0/SOURCES.md) e
 [`docs/roadmap.md`](docs/roadmap.md).
 
-## Diferenças arquiteturais aceitas e escopo documentado
+## Diferenças arquiteturais aceitas
 
 - **RDD / `SparkContext`**: o protocolo Spark Connect não inclui APIs RDD;
   `python/spark_rust_rdd.py` cobre a superfície comum sobre DataFrames e os
@@ -185,17 +185,23 @@ Registros de auditoria por função e inventários ficam em
   4.3.0, com um caso-limite conhecido entre ICU4J e ICU4X
   (`UNICODE_AI COUNT(DISTINCT)` 28 no Spark vs. 27 no ICU4X pela inconsistência
   interna do ICU4J em `"ss"` vs. `"ß"`) e possíveis nuances de tabela ICU fora
-  da matriz auditada.
-- **Triggers de Structured Streaming**: os triggers `Continuous` e `RealTime`
-  executam sobre o loop de microbatch (o próprio Real-Time Mode do Spark 4.3.0
-  restringe-se a Kafka).
-- **Estimadores secundários de MLlib**: `LinearRegression` (com `weightCol`),
-  `KMeans` e `NaiveBayes` treinam em streaming paralelo por partição; demais
-  estimadores secundários ainda coletam partições no driver.
-- **`Overwrite` local sem ledger e texto remoto em cluster**: sem `commitId`, o
-  `Overwrite` local usa dois `rename`s POSIX (com rollback em erro no segundo
-  rename) sob `unsafe_code = "forbid"` — use `commitId` (`WriteCommitLedger`)
-  para atomicidade tolerante a queda. Em cluster, texto remoto em modo linha
-  ainda passa pelo driver. Veja
-  [compatibilidade e diferenças conhecidas](docs/pt/compatibilidade.md#diferenças-conhecidas)
-  para os detalhes completos.
+  da matriz auditada ([detalhes](docs/pt/compatibilidade.md)).
+
+## Próximos passos (`v1.1+`)
+
+- **Leitura distribuída de texto remoto nos workers**: adicionar um nó de scan
+  serializável DataFusion/Ballista (`SparkRemoteTextExec`) para que arquivos de
+  texto em modo linha em object storage (`s3://`, `gs://`, `abfss://`,
+  `oci://`) sejam lidos diretamente nos workers do cluster em paralelo, sem
+  passar pelo driver.
+- **Treinamento distribuído para estimadores secundários de MLlib**: estender o
+  treinamento em streaming paralelo por partição (já presente em
+  `LinearRegression` com `weightCol`, `KMeans` e `NaiveBayes`) para estimadores
+  de 1 passada (`StandardScaler`, `MinMaxScaler`, `MaxAbsScaler`, `PCA`,
+  `StringIndexer`, `Imputer`, `CountVectorizer`, `IDF`), modelos iterativos
+  L-BFGS/IRLS (`LogisticRegression`, `LinearSVC`, `GeneralizedLinearRegression`)
+  e estimadores de árvores/ALS/LDA.
+- **Runtime contínuo dedicado para triggers `Continuous` e `RealTime`**:
+  implementar tarefas de longa duração por partição com checkpoint assíncrono
+  por barreiras de época (e conector Kafka nativo) para execução contínua real
+  além do loop atual de microbatch.
