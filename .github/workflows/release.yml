@@ -25,7 +25,7 @@ jobs:
   build-linux:
     name: Build Linux (${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 90
+    timeout-minutes: 180
     strategy:
       fail-fast: false
       matrix:
@@ -75,7 +75,9 @@ jobs:
 
       - name: Build release binaries
         run: |
-          # Link each binary sequentially so ThinLTO stays within runner RAM.
+          # Compile all shared library crates using all cores first, then link
+          # each binary sequentially so ThinLTO stays within runner RAM.
+          cargo build --release --workspace --lib
           cargo build --release -j 2 -p spark-rust --bin master
           cargo build --release -j 2 -p spark-rust --bin worker
           cargo build --release -j 2 -p spark-rust --bin connect
