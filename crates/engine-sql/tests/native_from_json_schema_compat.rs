@@ -2,6 +2,49 @@
 #[path = "../src/from_json_schema.rs"]
 mod from_json_schema;
 #[allow(dead_code)]
+mod spark_complex_string {
+    pub(crate) fn java_double_string(value: f64) -> String {
+        java_float_text(value, format!("{value:e}"))
+    }
+    pub(crate) fn java_float_string(value: f32) -> String {
+        java_float_text(f64::from(value), format!("{value:e}"))
+    }
+    fn java_float_text(value: f64, scientific: String) -> String {
+        if value.is_nan() {
+            return "NaN".into();
+        }
+        if value.is_infinite() {
+            return if value > 0.0 { "Infinity" } else { "-Infinity" }.into();
+        }
+        if value == 0.0 {
+            return if value.is_sign_negative() { "-0.0" } else { "0.0" }.into();
+        }
+        let (mantissa, exponent) = scientific.split_once('e').expect("{:e} has an exponent");
+        let exponent: i32 = exponent.parse().expect("integer exponent");
+        let (sign, mantissa) = match mantissa.strip_prefix('-') {
+            Some(rest) => ("-", rest),
+            None => ("", mantissa),
+        };
+        let digits: String = mantissa.chars().filter(char::is_ascii_digit).collect();
+        let magnitude = value.abs();
+        if (1e-3..1e7).contains(&magnitude) {
+            let point = exponent + 1;
+            let (integer, fraction) = if point <= 0 {
+                ("0".to_owned(), format!("{}{digits}", "0".repeat((-point) as usize)))
+            } else if point as usize >= digits.len() {
+                (format!("{digits}{}", "0".repeat(point as usize - digits.len())), String::new())
+            } else {
+                (digits[..point as usize].to_owned(), digits[point as usize..].to_owned())
+            };
+            let fraction = if fraction.is_empty() { "0".to_owned() } else { fraction };
+            format!("{sign}{integer}.{fraction}")
+        } else {
+            let fraction = if digits.len() > 1 { &digits[1..] } else { "0" };
+            format!("{sign}{}.{fraction}E{exponent}", &digits[..1])
+        }
+    }
+}
+#[allow(dead_code)]
 #[path = "../src/spark_variant.rs"]
 mod spark_variant;
 #[path = "../src/to_json.rs"]

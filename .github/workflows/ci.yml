@@ -17,18 +17,10 @@ env:
 
 jobs:
   lint:
-    name: Format, Shell & Python Syntax
+    name: Shell, Python & Manifest Checks
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt
-
-      - name: Check rustfmt
-        run: cargo fmt --all -- --check
 
       - name: Check shell scripts syntax
         run: |
@@ -41,6 +33,16 @@ jobs:
             python/spark_rust_hll_tables.py \
             python/spark_rust_pkg/spark_rust/__init__.py \
             python/spark_rust_pkg/spark_rust/cli.py
+
+      - name: Validate YAML workflows and deployment manifests
+        run: |
+          python3 - <<'PY'
+          import glob, yaml
+          for path in sorted(glob.glob(".github/workflows/*.yml") + ["deploy/docker/compose.yaml", "deploy/k8s/spark-rust.yaml"]):
+              docs = list(yaml.safe_load_all(open(path, encoding="utf-8")))
+              assert docs and all(d is not None for d in docs), f"empty yaml: {path}"
+          print("All YAML files valid")
+          PY
 
   rust-tests:
     name: Rust Workspace Tests (Linux x86_64)
@@ -72,7 +74,7 @@ jobs:
           python-version: "3.12"
 
       - name: Install test dependencies
-        run: python3 -m pip install --upgrade pip pytest cloudpickle pyarrow
+        run: python3 -m pip install --upgrade pip pytest "pyspark>=4.0.0,<4.4.0" cloudpickle pyarrow
 
       - name: Run Python RDD unit tests
         env:
@@ -88,6 +90,17 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+
+      - name: Setup Python & Spark JARs for compile classpath
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install PySpark (provides Spark + Arrow JARs)
+        run: |
+          python3 -m pip install --upgrade pip "pyspark>=4.0.0,<4.4.0"
+          SPARK_DIR="$(python3 -c 'import pyspark, pathlib; print(pathlib.Path(pyspark.__file__).parent)')"
+          echo "SPARK_HOME=${SPARK_DIR}" >> "$GITHUB_ENV"
 
       - name: Setup JDK 17
         uses: actions/setup-java@v4

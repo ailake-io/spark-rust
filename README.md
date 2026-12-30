@@ -163,7 +163,10 @@ docker run --rm -p 15002:15002 -e SPARK_RUST_CONNECT_ADDR=0.0.0.0:15002 \
 
 All three distribution artifacts (Linux tarballs, Python wheels and the multi-arch
 `ghcr.io/ailake-io/spark-rust` container image) are built and published automatically
-by `.github/workflows/release.yml` on `v*` tags.
+by `.github/workflows/release.yml` on `v*` tags. Prebuilt Linux tarballs and
+PEP 600 wheels (`manylinux_2_39_<arch>`) target Linux distributions with
+`glibc >= 2.39` (e.g., Ubuntu 24.04+, Debian 13+, Fedora 40+); on older Linux
+distributions, use the Docker image or `deploy/install.sh --from-source`.
 
 ### Run in all 3 Spark deployment modes
 

@@ -19,6 +19,11 @@ Para empacotar localmente: `deploy/package.sh` gera
 
 ### Pacote Python (`pip install spark-rust`)
 
+Os tarballs Linux pré-compilados e wheels PEP 600 (`manylinux_2_39_<arch>`)
+requerem `glibc >= 2.39` (Ubuntu 24.04+, Debian 13+, Fedora 40+); em distros
+mais antigas, use a imagem Docker abaixo ou compile com
+`deploy/install.sh --from-source`.
+
 ```bash
 deploy/build-wheel.sh
 pip install dist/spark_rust-1.0.0-py3-none-manylinux_*_<arch>.whl

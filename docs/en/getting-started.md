@@ -19,6 +19,10 @@ To package from a local checkout: `deploy/package.sh` produces
 
 ### Python wheel (`pip install spark-rust`)
 
+Prebuilt Linux tarballs and PEP 600 wheels (`manylinux_2_39_<arch>`) target
+`glibc >= 2.39` (Ubuntu 24.04+, Debian 13+, Fedora 40+); for older distros use
+the Docker image below or build locally with `deploy/install.sh --from-source`.
+
 ```bash
 deploy/build-wheel.sh
 pip install dist/spark_rust-1.0.0-py3-none-manylinux_*_<arch>.whl
