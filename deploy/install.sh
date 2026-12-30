@@ -2,7 +2,7 @@
 # Universal Linux installer for spark-rust (Apache Spark-style SPARK_RUST_HOME layout).
 #
 # Quick install from GitHub Releases (Linux x86_64 / aarch64):
-#   curl -fsSL https://raw.githubusercontent.com/ailake-io/spark-rust/develop/deploy/install.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/ailake-io/spark-rust/main/deploy/install.sh | bash
 #
 # Options:
 #   deploy/install.sh [PREFIX]                 (default ~/.local; builds from source inside a repo checkout)

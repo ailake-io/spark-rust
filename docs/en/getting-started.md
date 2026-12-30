@@ -7,7 +7,7 @@
 ### Distribution archive (Apache Spark `SPARK_HOME` layout)
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/ailake-io/spark-rust/develop/deploy/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/ailake-io/spark-rust/main/deploy/install.sh | bash
 spark-rust start-connect-server         # Mode 1 — Single-node (127.0.0.1:15002)
 spark-rust start-all                    # Mode 2 — Standalone cluster (master :7077, UI :8080, worker, connect)
 spark-rust k8s deploy --workers 4       # Mode 3 — Kubernetes cluster

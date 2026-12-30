@@ -142,7 +142,7 @@ Spark e DuckDB rodaram no próprio processo:
 **Opção 1 — Distribuição no estilo Apache Spark (`curl | bash` ou tarball):**
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/ailake-io/spark-rust/develop/deploy/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/ailake-io/spark-rust/main/deploy/install.sh | bash
 ```
 
 Instala em `~/.local/share/spark-rust` (`bin/`, `sbin/`, `conf/`,

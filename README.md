@@ -137,7 +137,7 @@ gRPC + Arrow** client-server round trip, while Spark and DuckDB ran in-process:
 **Option 1 — Apache Spark–style distribution (`curl | bash` or tarball):**
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/ailake-io/spark-rust/develop/deploy/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/ailake-io/spark-rust/main/deploy/install.sh | bash
 ```
 
 Installs into `~/.local/share/spark-rust` (`bin/`, `sbin/`, `conf/`,
