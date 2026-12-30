@@ -150,8 +150,20 @@ via `deploy/install.sh --from-source`.
 
 ```bash
 deploy/build-wheel.sh
-pip install dist/spark_rust-1.0.0-py3-none-manylinux_2_17_x86_64.whl
+pip install dist/spark_rust-1.0.0-py3-none-manylinux_*_x86_64.whl
 ```
+
+**Option 3 — Published multi-arch Docker image (`linux/amd64` + `linux/arm64`, GHCR):**
+
+```bash
+docker pull ghcr.io/ailake-io/spark-rust:1.0.0
+docker run --rm -p 15002:15002 -e SPARK_RUST_CONNECT_ADDR=0.0.0.0:15002 \
+  ghcr.io/ailake-io/spark-rust:1.0.0 connect
+```
+
+All three distribution artifacts (Linux tarballs, Python wheels and the multi-arch
+`ghcr.io/ailake-io/spark-rust` container image) are built and published automatically
+by `.github/workflows/release.yml` on `v*` tags.
 
 ### Run in all 3 Spark deployment modes
 

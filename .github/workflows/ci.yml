@@ -1,0 +1,105 @@
+name: CI (Linux)
+
+on:
+  push:
+    branches: [develop, main]
+  pull_request:
+    branches: [develop, main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_MIN_STACK: "16777216"
+
+jobs:
+  lint:
+    name: Format, Shell & Python Syntax
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: Check rustfmt
+        run: cargo fmt --all -- --check
+
+      - name: Check shell scripts syntax
+        run: |
+          bash -n deploy/*.sh deploy/docker/*.sh deploy/dist/bin/spark-rust deploy/dist/sbin/*.sh
+
+      - name: Check Python syntax
+        run: |
+          python3 -m py_compile \
+            python/spark_rust_rdd.py \
+            python/spark_rust_hll_tables.py \
+            python/spark_rust_pkg/spark_rust/__init__.py \
+            python/spark_rust_pkg/spark_rust/cli.py
+
+  rust-tests:
+    name: Rust Workspace Tests (Linux x86_64)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check workspace compilation
+        run: cargo check --workspace --bins --tests
+
+      - name: Run workspace unit tests
+        run: cargo test --workspace --lib -- --test-threads=4
+
+  python-rdd-unit:
+    name: Python RDD Unit Tests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install test dependencies
+        run: python3 -m pip install --upgrade pip pytest cloudpickle pyarrow
+
+      - name: Run Python RDD unit tests
+        env:
+          PYTHONPATH: python
+        run: |
+          pytest -v \
+            python/test_spark_rust_rdd_broadcast_unit.py \
+            python/test_spark_rust_rdd_resources_unit.py \
+            python/test_spark_rust_rdd_spark_layout_unit.py
+
+  jvm-bridge:
+    name: JVM Bridge Plugin Build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.11.1"
+
+      - name: Build JVM bridge
+        working-directory: plugins/jvm-bridge
+        run: gradle installDist --no-daemon

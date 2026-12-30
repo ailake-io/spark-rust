@@ -21,7 +21,7 @@ To package from a local checkout: `deploy/package.sh` produces
 
 ```bash
 deploy/build-wheel.sh
-pip install dist/spark_rust-1.0.0-py3-none-manylinux_2_17_<arch>.whl
+pip install dist/spark_rust-1.0.0-py3-none-manylinux_*_<arch>.whl
 ```
 
 ```python
@@ -29,6 +29,14 @@ import spark_rust
 spark = spark_rust.connect(mode="local", rdd=True)         # Mode 1: single-node
 # spark = spark_rust.connect(mode="standalone", workers=2) # Mode 2: distributed standalone
 # spark = spark_rust.connect(mode="k8s", namespace="default") # Mode 3: Kubernetes
+```
+
+### Published Docker image (GHCR — `linux/amd64` & `linux/arm64`)
+
+```bash
+docker pull ghcr.io/ailake-io/spark-rust:1.0.0
+docker run --rm -p 15002:15002 -e SPARK_RUST_CONNECT_ADDR=0.0.0.0:15002 \
+  ghcr.io/ailake-io/spark-rust:1.0.0 connect
 ```
 
 ## Build from source

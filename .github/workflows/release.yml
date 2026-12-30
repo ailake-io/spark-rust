@@ -1,0 +1,251 @@
+name: Release (Linux Tarball, Python Wheel & Multi-Arch Docker)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      docker_tag:
+        description: "Optional extra Docker tag when triggered manually (e.g. edge)"
+        required: false
+        default: "edge"
+
+permissions:
+  contents: write
+  packages: write
+  id-token: write
+
+env:
+  CARGO_TERM_COLOR: always
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}
+
+jobs:
+  build-linux:
+    name: Build Linux (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            docker_arch: amd64
+            docker_platform: linux/amd64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            docker_arch: arm64
+            docker_platform: linux/arm64
+            runner: ubuntu-24.04-arm
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Determine version
+        id: meta
+        run: |
+          VERSION="$(awk -F'"' '/^version *= *"/ {print $2; exit}' Cargo.toml)"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          IMAGE_LOWER="$(echo "${IMAGE_NAME}" | tr '[:upper:]' '[:lower:]')"
+          echo "image=${REGISTRY}/${IMAGE_LOWER}" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.arch }}
+
+      - name: Build release binaries
+        run: cargo build --release -p spark-rust --bin master --bin worker --bin connect
+
+      - name: Package SPARK_HOME tarball (Linux ${{ matrix.arch }})
+        run: deploy/package.sh --skip-build --out-dir dist
+
+      - name: Build Linux Python wheel (${{ matrix.arch }})
+        run: deploy/build-wheel.sh --skip-build --out-dir dist
+
+      - name: Stage stripped binaries for Docker image
+        run: |
+          rm -rf deploy/docker/bin deploy/docker/jvm
+          mkdir -p deploy/docker/bin deploy/docker/jvm
+          cp target/release/{master,worker,connect} deploy/docker/bin/
+          strip --strip-unneeded deploy/docker/bin/{master,worker,connect}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push single-arch Docker image by digest (${{ matrix.docker_platform }})
+        id: docker-build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/docker/Dockerfile
+          platforms: ${{ matrix.docker_platform }}
+          build-args: |
+            VERSION=${{ steps.meta.outputs.version }}
+            WITH_JVM=0
+          outputs: type=image,name=${{ steps.meta.outputs.image }},push-by-digest=true,name-canonical=true,push=true
+
+      - name: Export Docker image digest
+        run: |
+          mkdir -p digests
+          digest="${{ steps.docker-build.outputs.digest }}"
+          touch "digests/${digest#sha256:}"
+
+      - name: Upload release packages (${{ matrix.arch }})
+        uses: actions/upload-artifact@v4
+        with:
+          name: packages-${{ matrix.arch }}
+          path: |
+            dist/*.tar.gz
+            dist/*.tar.gz.sha256
+            dist/*.whl
+            dist/*.whl.sha256
+          if-no-files-found: error
+
+      - name: Upload Docker digest (${{ matrix.docker_arch }})
+        uses: actions/upload-artifact@v4
+        with:
+          name: docker-digest-${{ matrix.docker_arch }}
+          path: digests/*
+          if-no-files-found: error
+
+  docker-manifest:
+    name: Publish Multi-Arch Docker Manifest (GHCR)
+    needs: build-linux
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download Docker digests
+        uses: actions/download-artifact@v4
+        with:
+          path: digests
+          pattern: docker-digest-*
+          merge-multiple: true
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Create and push multi-arch manifest list
+        run: |
+          IMAGE="${REGISTRY}/$(echo "${IMAGE_NAME}" | tr '[:upper:]' '[:lower:]')"
+          VERSION="$(awk -F'"' '/^version *= *"/ {print $2; exit}' Cargo.toml)"
+
+          TAGS=()
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG_NAME="${GITHUB_REF#refs/tags/}"
+            SEMVER="${TAG_NAME#v}"
+            MAJOR_MINOR="$(echo "$SEMVER" | awk -F. '{print $1"."$2}')"
+            TAGS+=("-t" "${IMAGE}:${SEMVER}" "-t" "${IMAGE}:${TAG_NAME}")
+            if [[ "$SEMVER" != *-* ]]; then
+              TAGS+=("-t" "${IMAGE}:${MAJOR_MINOR}" "-t" "${IMAGE}:latest")
+            fi
+          else
+            MANUAL_TAG="${{ github.event.inputs.docker_tag || 'edge' }}"
+            TAGS+=("-t" "${IMAGE}:${MANUAL_TAG}")
+          fi
+
+          DIGEST_REFS=()
+          for f in digests/*; do
+            DIGEST_REFS+=("${IMAGE}@sha256:$(basename "$f")")
+          done
+
+          docker buildx imagetools create "${TAGS[@]}" "${DIGEST_REFS[@]}"
+          docker buildx imagetools inspect "${TAGS[1]}"
+
+  github-release:
+    name: Publish GitHub Release
+    needs: [build-linux, docker-manifest]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download all Linux packages
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          pattern: packages-*
+          merge-multiple: true
+
+      - name: Generate consolidated SHA256SUMS.txt
+        working-directory: release-assets
+        run: |
+          cat *.sha256 | sort > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          files: |
+            release-assets/*.tar.gz
+            release-assets/*.tar.gz.sha256
+            release-assets/*.whl
+            release-assets/*.whl.sha256
+            release-assets/SHA256SUMS.txt
+          body: |
+            ## Spark-Rust ${{ github.ref_name }} (Linux `x86_64` / `aarch64`)
+
+            ### 1. Quick install (`SPARK_HOME` + `sbin/` daemons)
+            ```bash
+            curl -fsSL https://raw.githubusercontent.com/ailake-io/spark-rust/${{ github.ref_name }}/deploy/install.sh | bash
+            ```
+
+            ### 2. Python Wheel (`pip install`)
+            Download the Linux wheel matching your architecture from the assets below, or install directly:
+            ```bash
+            pip install "pyspark>=4.0.0" pyarrow pandas cloudpickle
+            pip install spark_rust-*.whl
+            ```
+
+            ### 3. Docker Image (Multi-Arch `linux/amd64` + `linux/arm64`)
+            ```bash
+            docker pull ghcr.io/ailake-io/spark-rust:${{ github.ref_name }}
+            # Single-node Connect:
+            docker run --rm -p 15002:15002 -e SPARK_RUST_CONNECT_ADDR=0.0.0.0:15002 \
+              ghcr.io/ailake-io/spark-rust:${{ github.ref_name }} connect
+            ```
+
+  publish-pypi:
+    name: Publish Linux Wheels to PyPI (Optional)
+    needs: [build-linux, github-release]
+    if: startsWith(github.ref, 'refs/tags/v') && vars.ENABLE_PYPI == 'true'
+    runs-on: ubuntu-24.04
+    environment:
+      name: pypi
+      url: https://pypi.org/p/spark-rust
+    steps:
+      - name: Download Python wheels
+        uses: actions/download-artifact@v4
+        with:
+          path: wheels
+          pattern: packages-*
+          merge-multiple: true
+
+      - name: Keep only wheel files
+        run: find wheels -type f ! -name '*.whl' -delete
+
+      - name: Publish to PyPI via Trusted Publishing
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: wheels

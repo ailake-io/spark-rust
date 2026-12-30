@@ -66,10 +66,18 @@ arquivos compartilhado (NFS) no mesmo caminho, ou object storage (`s3://`,
 
 ## Docker
 
+Imagens Linux multi-arch publicadas (`linux/amd64` e `linux/arm64`) ficam no
+GitHub Container Registry em `ghcr.io/ailake-io/spark-rust`:
+
 ```bash
+# Subir com a imagem publicada no GHCR (padrão em deploy/docker/compose.yaml)
+SPARK_RUST_TOKEN=$(openssl rand -hex 24) docker compose -f deploy/docker/compose.yaml up
+
+# Ou compilar localmente (com Java + bridge JVM opcional)
 deploy/docker/build.sh                  # binários release + imagem spark-rust:local
 WITH_JVM=1 deploy/docker/build.sh       # idem, com Java e o bridge JVM (UDFs Java/Scala)
-SPARK_RUST_TOKEN=$(openssl rand -hex 24) docker compose -f deploy/docker/compose.yaml up
+SPARK_RUST_IMAGE=spark-rust:local SPARK_RUST_TOKEN=$(openssl rand -hex 24) \
+  docker compose -f deploy/docker/compose.yaml up
 ```
 
 Master, dois workers, Connect e SeaweedFS (S3 em `http://s3:8333` dentro da

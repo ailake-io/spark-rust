@@ -29,7 +29,7 @@ esac
 SKIP_BUILD=0
 BIN_DIR=""
 OUT_DIR="$REPO/dist"
-PLAT_TAG="manylinux_2_17_${ARCH}"
+PLAT_TAG=""
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -59,6 +59,26 @@ if [ -z "$BIN_DIR" ]; then
     cargo build --release -j "${JOBS:-4}" -p spark-rust --bin master --bin worker --bin connect
   fi
   BIN_DIR="$REPO/target/release"
+fi
+
+if [ -z "$PLAT_TAG" ]; then
+  MAX_GLIBC=""
+  if command -v objdump >/dev/null 2>&1; then
+    for b in connect master worker; do
+      cand="$BIN_DIR/spark-rust-$b"
+      [ -f "$cand" ] || cand="$BIN_DIR/$b"
+      [ -f "$cand" ] || continue
+      ver="$(objdump -T "$cand" 2>/dev/null | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sed 's/GLIBC_//' | sort -Vu | tail -n 1 || true)"
+      if [ -n "$ver" ]; then
+        MAX_GLIBC="$(printf '%s\n%s\n' "$MAX_GLIBC" "$ver" | grep -v '^$' | sort -Vu | tail -n 1)"
+      fi
+    done
+  fi
+  if [ -n "$MAX_GLIBC" ]; then
+    PLAT_TAG="manylinux_${MAX_GLIBC/./_}_${ARCH}"
+  else
+    PLAT_TAG="manylinux_2_17_${ARCH}"
+  fi
 fi
 
 mkdir -p "$OUT_DIR"

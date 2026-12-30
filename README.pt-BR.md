@@ -155,8 +155,20 @@ código-fonte com `deploy/install.sh --from-source`.
 
 ```bash
 deploy/build-wheel.sh
-pip install dist/spark_rust-1.0.0-py3-none-manylinux_2_17_x86_64.whl
+pip install dist/spark_rust-1.0.0-py3-none-manylinux_*_x86_64.whl
 ```
+
+**Opção 3 — Imagem Docker multi-arch publicada (`linux/amd64` + `linux/arm64`, GHCR):**
+
+```bash
+docker pull ghcr.io/ailake-io/spark-rust:1.0.0
+docker run --rm -p 15002:15002 -e SPARK_RUST_CONNECT_ADDR=0.0.0.0:15002 \
+  ghcr.io/ailake-io/spark-rust:1.0.0 connect
+```
+
+Os três artefatos de distribuição (tarballs Linux, wheels Python e imagem
+multi-arch `ghcr.io/ailake-io/spark-rust`) são gerados e publicados
+automaticamente pelo workflow `.github/workflows/release.yml` em tags `v*`.
 
 ### Rodar nos 3 modos de implantação do Spark
 

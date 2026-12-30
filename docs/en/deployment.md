@@ -65,10 +65,18 @@ the same path, or object storage (`s3://`, `gs://`, `abfss://`).
 
 ## Docker
 
+Published multi-arch Linux images (`linux/amd64` and `linux/arm64`) are hosted
+on GitHub Container Registry at `ghcr.io/ailake-io/spark-rust`:
+
 ```bash
+# Run with the published GHCR image (default in deploy/docker/compose.yaml)
+SPARK_RUST_TOKEN=$(openssl rand -hex 24) docker compose -f deploy/docker/compose.yaml up
+
+# Or build locally (with optional Java + JVM bridge)
 deploy/docker/build.sh                  # release binaries + image spark-rust:local
 WITH_JVM=1 deploy/docker/build.sh       # same, with Java and the JVM bridge (Java/Scala UDFs)
-SPARK_RUST_TOKEN=$(openssl rand -hex 24) docker compose -f deploy/docker/compose.yaml up
+SPARK_RUST_IMAGE=spark-rust:local SPARK_RUST_TOKEN=$(openssl rand -hex 24) \
+  docker compose -f deploy/docker/compose.yaml up
 ```
 
 Master, two workers, Connect and SeaweedFS (S3 at `http://s3:8333` inside the

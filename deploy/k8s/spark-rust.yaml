@@ -1,4 +1,6 @@
 # Minimal Kubernetes deployment: master + worker StatefulSet + Connect.
+# Uses the published Linux multi-arch image (ghcr.io/ailake-io/spark-rust:1.0.0).
+# For local Kind/minikube builds pass: spark-rust k8s deploy --image spark-rust:local
 # kubectl create secret generic spark-rust --from-literal=token=$(openssl rand -hex 24)
 # Workers share the spark-rust-data volume below: it needs a ReadWriteMany
 # storage class (NFS, CephFS, EFS, ...) on multi-node clusters. On a single
@@ -33,7 +35,7 @@ spec:
       enableServiceLinks: false
       containers:
         - name: master
-          image: spark-rust:local
+          image: ghcr.io/ailake-io/spark-rust:1.0.0
           args: ["master", "--host", "0.0.0.0", "--data-dir", "/data/master"]
           env:
             - {name: SPARK_RUST_TOKEN, valueFrom: {secretKeyRef: {name: spark-rust, key: token}}}
@@ -69,7 +71,7 @@ spec:
       # Wait for the scheduler before starting executor registration.
       initContainers:
         - name: wait-for-scheduler
-          image: spark-rust:local
+          image: ghcr.io/ailake-io/spark-rust:1.0.0
           command: ["python3", "-u", "-c"]
           args:
             - |
@@ -84,7 +86,7 @@ spec:
                       time.sleep(1)
       containers:
         - name: worker
-          image: spark-rust:local
+          image: ghcr.io/ailake-io/spark-rust:1.0.0
           command: ["/bin/sh", "-c"]
           args: ["exec worker spark-rust-master:7077 --bind 0.0.0.0 --host $(POD_IP) --work-dir /data/$(POD_NAME)"]
           env:
@@ -107,7 +109,7 @@ spec:
       enableServiceLinks: false
       containers:
         - name: connect
-          image: spark-rust:local
+          image: ghcr.io/ailake-io/spark-rust:1.0.0
           args: ["connect"]
           env:
             - {name: SPARK_RUST_CONNECT_ADDR, value: "0.0.0.0:15002"}

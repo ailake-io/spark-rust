@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import secrets
 import shutil
 import subprocess
@@ -98,7 +99,7 @@ def _run_k8s(args: list[str]) -> None:
             )
         content = manifest.read_text(encoding="utf-8")
         if image:
-            content = content.replace("image: spark-rust:local", f"image: {image}")
+            content = re.sub(r"image:\s+(?:ghcr\.io/ailake-io/)?spark-rust:\S+", f"image: {image}", content)
         subprocess.run(["kubectl", "-n", ns, "apply", "-f", "-"], input=content, text=True, check=True)
         if workers:
             subprocess.run(

@@ -93,7 +93,7 @@ run_k8s() {
         echo "Created Kubernetes secret 'spark-rust' in namespace '$ns'"
       fi
       if [ -n "$image" ]; then
-        sed "s|image: spark-rust:local|image: ${image}|g" "$manifest" | kubectl -n "$ns" apply -f -
+        sed -E "s|image: (ghcr\.io/ailake-io/)?spark-rust:[^[:space:]]+|image: ${image}|g" "$manifest" | kubectl -n "$ns" apply -f -
       else
         kubectl -n "$ns" apply -f "$manifest"
       fi

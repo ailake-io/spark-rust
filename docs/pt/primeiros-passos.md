@@ -21,7 +21,7 @@ Para empacotar localmente: `deploy/package.sh` gera
 
 ```bash
 deploy/build-wheel.sh
-pip install dist/spark_rust-1.0.0-py3-none-manylinux_2_17_<arch>.whl
+pip install dist/spark_rust-1.0.0-py3-none-manylinux_*_<arch>.whl
 ```
 
 ```python
@@ -29,6 +29,14 @@ import spark_rust
 spark = spark_rust.connect(mode="local", rdd=True)            # Modo 1: single-node
 # spark = spark_rust.connect(mode="standalone", workers=2)    # Modo 2: standalone distribuído
 # spark = spark_rust.connect(mode="k8s", namespace="default") # Modo 3: Kubernetes
+```
+
+### Imagem Docker publicada (GHCR — `linux/amd64` e `linux/arm64`)
+
+```bash
+docker pull ghcr.io/ailake-io/spark-rust:1.0.0
+docker run --rm -p 15002:15002 -e SPARK_RUST_CONNECT_ADDR=0.0.0.0:15002 \
+  ghcr.io/ailake-io/spark-rust:1.0.0 connect
 ```
 
 ## Compilar do código-fonte

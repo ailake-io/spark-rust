@@ -1,9 +1,12 @@
 # Local cluster: master (scheduler + web UI), two workers, a Spark Connect
 # endpoint and SeaweedFS (S3-compatible object storage). Set SPARK_RUST_TOKEN in .env or the shell.
-#   deploy/docker/build.sh && docker compose -f deploy/docker/compose.yaml up
+#   # Using published GHCR image (Linux amd64 / arm64):
+#   SPARK_RUST_TOKEN=$(openssl rand -hex 24) docker compose -f deploy/docker/compose.yaml up
+#   # Or using a locally built image:
+#   deploy/docker/build.sh && SPARK_RUST_IMAGE=spark-rust:local SPARK_RUST_TOKEN=... docker compose -f deploy/docker/compose.yaml up
 # Web UI: http://localhost:8080   Spark Connect: sc://localhost:15002/;token=...
 x-common: &common
-  image: spark-rust:local
+  image: ${SPARK_RUST_IMAGE:-ghcr.io/ailake-io/spark-rust:1.0.0}
   # Cap each node so a laptop stays responsive; raise on real servers.
   mem_limit: ${NODE_MEMORY:-3g}
   environment: &env

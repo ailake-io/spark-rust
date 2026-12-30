@@ -1,0 +1,166 @@
+name: E2E Installers, Modes & Docker (Linux)
+
+on:
+  schedule:
+    - cron: "0 4 * * *"
+  pull_request:
+    branches: [develop, main]
+    paths:
+      - "deploy/**"
+      - "python/**"
+      - "apps/**"
+      - ".github/workflows/e2e-integration.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: e2e-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_MIN_STACK: "16777216"
+
+jobs:
+  e2e-linux:
+    name: E2E Tarball, Wheel, 3-Modes & Docker (x86_64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install PySpark client dependencies
+        run: |
+          python3 -m pip install --upgrade pip
+          python3 -m pip install "pyspark>=4.0.0,<4.4.0" "pyarrow>=15.0.0" "pandas>=2.0.0" "cloudpickle>=2.2.0"
+
+      - name: Build release binaries
+        run: cargo build --release -j 4 -p spark-rust --bin master --bin worker --bin connect
+
+      - name: E2E Test 1 — SPARK_HOME tarball + sbin daemons + PySpark Connect
+        run: |
+          deploy/package.sh --skip-build --out-dir dist
+          TARBALL="$(ls dist/spark-rust-*-bin-linux-x86_64.tar.gz)"
+          TMP_HOME="$(mktemp -d)"
+          TMP_PREFIX="$(mktemp -d)"
+          trap 'rm -rf "$TMP_HOME" "$TMP_PREFIX"' EXIT
+
+          deploy/install.sh --tarball "$TARBALL" --home "$TMP_HOME" --prefix "$TMP_PREFIX"
+          export PATH="$TMP_PREFIX/bin:$PATH"
+
+          spark-rust --version
+          spark-rust-connect --version
+          spark-rust-master --version
+          spark-rust-worker --version
+
+          export SPARK_RUST_MASTER_PORT=17077
+          export SPARK_RUST_MASTER_WEBUI_PORT=18080
+          export SPARK_RUST_CONNECT_PORT=15102
+          export SPARK_RUST_CLUSTER_SECRET="ci-test-secret"
+          export SPARK_RUST_DATA_DIR="$TMP_HOME/data"
+
+          spark-rust start-all
+          sleep 3
+          spark-rust status
+
+          python3 - <<'PY'
+          import urllib.request
+          from pyspark.sql import SparkSession
+
+          with urllib.request.urlopen("http://127.0.0.1:18080/health", timeout=5) as r:
+              assert r.status == 200, f"Master UI returned {r.status}"
+
+          spark = SparkSession.builder.remote("sc://127.0.0.1:15102").getOrCreate()
+          val = spark.sql("SELECT SUM(id) AS s FROM range(500)").collect()[0]["s"]
+          assert val == 124750, f"unexpected sum: {val}"
+          spark.stop()
+          print("E2E Test 1 OK")
+          PY
+
+          spark-rust stop-all
+          deploy/install.sh --uninstall --home "$TMP_HOME" --prefix "$TMP_PREFIX"
+
+      - name: E2E Test 2 — Python wheel + Local & Standalone Distributed modes
+        run: |
+          deploy/build-wheel.sh --skip-build --out-dir dist
+          WHEEL="$(ls dist/spark_rust-*-py3-none-*.whl)"
+          python3 -m pip install --force-reinstall --no-deps "$WHEEL"
+
+          spark-rust --version
+          spark-rust k8s --help >/dev/null
+
+          python3 - <<'PY'
+          import spark_rust
+
+          # Mode 1: Single-node local + RDD
+          spark = spark_rust.connect(mode="local", port=15112, rdd=True)
+          try:
+              s = spark.sql("SELECT SUM(id) AS s FROM range(100)").collect()[0]["s"]
+              assert s == 4950, s
+              rdd_res = spark.sparkContext.parallelize([1, 2, 3, 4], 2).map(lambda x: x * 10).collect()
+              assert rdd_res == [10, 20, 30, 40], rdd_res
+          finally:
+              spark.stop()
+
+          # Mode 2: Standalone distributed cluster (master + 2 workers + mapInPandas)
+          spark = spark_rust.connect(
+              mode="standalone",
+              workers=2,
+              port=15122,
+              master_port=17177,
+              ui_port=18180,
+          )
+          try:
+              def double_batch(iterator):
+                  for pdf in iterator:
+                      pdf["v"] = pdf["id"] * 3
+                      yield pdf[["v"]]
+
+              df = spark.range(0, 20, numPartitions=4).mapInPandas(double_batch, schema="v long")
+              total = df.agg({"v": "sum"}).collect()[0][0]
+              assert total == 570, total
+          finally:
+              spark.stop()
+
+          print("E2E Test 2 OK (local + standalone)")
+          PY
+
+      - name: E2E Test 3 — Docker image build & runtime smoke test
+        run: |
+          SKIP_CARGO=1 IMAGE_TAG=spark-rust:ci-test deploy/docker/build.sh
+          docker run --rm spark-rust:ci-test connect --version
+          docker run --rm spark-rust:ci-test master --version
+          docker run --rm spark-rust:ci-test worker --version
+
+          CID="$(docker run -d -p 15132:15002 -e SPARK_RUST_CONNECT_ADDR=0.0.0.0:15002 spark-rust:ci-test connect)"
+          trap 'docker rm -f "$CID" >/dev/null 2>&1 || true' EXIT
+
+          python3 - <<'PY'
+          import socket, time
+          from pyspark.sql import SparkSession
+
+          for _ in range(30):
+              try:
+                  with socket.create_connection(("127.0.0.1", 15132), timeout=1):
+                      break
+              except OSError:
+                  time.sleep(0.5)
+          else:
+              raise RuntimeError("Docker connect container did not open port 15132")
+
+          spark = SparkSession.builder.remote("sc://127.0.0.1:15132").getOrCreate()
+          row = spark.sql("SELECT 40 + 2 AS answer").collect()[0]
+          assert row["answer"] == 42, row
+          spark.stop()
+          print("E2E Test 3 OK (Docker)")
+          PY
