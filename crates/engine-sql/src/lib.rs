@@ -25907,6 +25907,13 @@ enum PromotedIdentity {
     Remote(spark_object_store::RemoteObjectIdentity),
 }
 
+#[derive(Debug)]
+enum CommittedFilesState {
+    NotCommitted,
+    CommittedWithoutFileList,
+    Committed(std::collections::HashSet<String>),
+}
+
 #[derive(Debug, Clone)]
 struct PromotedObject {
     rel: String,
@@ -26781,52 +26788,156 @@ impl WriteCommitLedger {
         }
     }
 
-    /// Remove promoted objects ONLY if (a) `commit_id` has not already been
-    /// committed by another writer and (b) each object's current identity
-    /// (`dev`/`ino`/`len`/`ctime`/`mtime`/head-tail hash locally,
-    /// `e_tag`/`version`/`size`/`last_modified_ms` remotely) still matches what
-    /// THIS attempt published, so a fenced zombie writer never deletes a path
-    /// that a newer winning attempt has already republished.
-    async fn remove_promoted_if_identity_matches(
+    /// Read committed file paths recorded in `<commit_id>.json`, distinguishing
+    /// "not committed yet" from "committed with explicit file list" vs. legacy
+    /// marker without `files`.
+    async fn read_committed_files(
+        &self,
+        runtime: &Arc<datafusion::execution::runtime_env::RuntimeEnv>,
+        commit_id: &str,
+    ) -> CommittedFilesState {
+        if commit_id.trim().is_empty() {
+            return CommittedFilesState::NotCommitted;
+        }
+        let marker = self.marker_path(commit_id);
+        let bytes = if self.remote {
+            match spark_object_store::get_bytes(runtime, &marker, 4 * 1024 * 1024).await {
+                Ok(b) => b.to_vec(),
+                Err(_) => {
+                    return if self.is_committed(runtime, commit_id).await {
+                        CommittedFilesState::CommittedWithoutFileList
+                    } else {
+                        CommittedFilesState::NotCommitted
+                    };
+                }
+            }
+        } else {
+            match std::fs::read(&marker) {
+                Ok(b) => b,
+                Err(_) => {
+                    return if self.is_committed(runtime, commit_id).await {
+                        CommittedFilesState::CommittedWithoutFileList
+                    } else {
+                        CommittedFilesState::NotCommitted
+                    };
+                }
+            }
+        };
+        let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+            return CommittedFilesState::CommittedWithoutFileList;
+        };
+        let Some(arr) = v.get("files").and_then(|f| f.as_array()) else {
+            return CommittedFilesState::CommittedWithoutFileList;
+        };
+        let set = arr
+            .iter()
+            .filter_map(|item| item.as_str().map(str::to_owned))
+            .collect();
+        CommittedFilesState::Committed(set)
+    }
+
+    async fn remove_one_promoted_if_identity_matches(
+        &self,
+        runtime: &Arc<datafusion::execution::runtime_env::RuntimeEnv>,
+        obj: &PromotedObject,
+    ) {
+        let Some(expected) = &obj.identity else {
+            return;
+        };
+        match expected {
+            PromotedIdentity::Remote(remote_id) => {
+                let full = format!("{}/{}", self.root, obj.rel);
+                let _ = spark_object_store::delete_one_if_identity_matches(
+                    runtime, &full, remote_id,
+                )
+                .await;
+            }
+            #[cfg(unix)]
+            PromotedIdentity::LocalUnix { .. } => {
+                let full = std::path::Path::new(&self.root).join(&obj.rel);
+                if capture_local_identity(&full).as_ref() == Some(expected) {
+                    let _ = std::fs::remove_file(&full);
+                }
+            }
+            #[cfg(not(unix))]
+            PromotedIdentity::LocalFallback { .. } => {
+                let full = std::path::Path::new(&self.root).join(&obj.rel);
+                if capture_local_identity(&full).as_ref() == Some(expected) {
+                    let _ = std::fs::remove_file(&full);
+                }
+            }
+        }
+    }
+
+    /// Fenced-writer cleanup that eliminates the check-then-delete TOCTOU race
+    /// on object stores without atomic `If-Match` `DELETE` (e.g. MinIO/S3):
+    ///
+    /// - If `<commit_id>.json` does NOT exist yet (another active lease holder
+    ///   is in flight and may be replacing target paths right now), a fenced
+    ///   writer issues **zero** `DELETE`s against `self.root/*`. Any earlier
+    ///   promotions were already recorded in `.pending.json` and cleaned up
+    ///   under exclusive lease ownership by the new holder's
+    ///   `recover_pending_crash`.
+    /// - Once `<commit_id>.json` exists (immutable winner committed), ONLY
+    ///   stray paths strictly disjoint from the winner's committed `files` set
+    ///   may be removed (still verifying object identity for defense-in-depth).
+    async fn cleanup_fenced_promoted_after_commit(
         &self,
         runtime: &Arc<datafusion::execution::runtime_env::RuntimeEnv>,
         commit_id: &str,
         promoted: &[PromotedObject],
     ) {
-        if !commit_id.trim().is_empty() && self.is_committed(runtime, commit_id).await {
+        let CommittedFilesState::Committed(committed_files) =
+            self.read_committed_files(runtime, commit_id).await
+        else {
             return;
+        };
+        for obj in promoted {
+            if committed_files.contains(&obj.rel) {
+                continue;
+            }
+            self.remove_one_promoted_if_identity_matches(runtime, obj)
+                .await;
+        }
+    }
+
+    /// Active-lease rollback after a genuine I/O error mid-promotion:
+    /// refreshes/verifies our exclusive lease first so we never delete target
+    /// objects if a peer has taken over, returning `true` iff we still own the
+    /// lease throughout cleanup.
+    async fn cleanup_owned_promoted_rollback(
+        &self,
+        runtime: &Arc<datafusion::execution::runtime_env::RuntimeEnv>,
+        guard: &mut WriteCommitGuard,
+        heartbeat: Option<&WriteCommitLeaseHeartbeat>,
+        promoted: &[PromotedObject],
+    ) -> bool {
+        if heartbeat.is_none() {
+            if self.renew_lease(runtime, guard).await.is_err() {
+                self.cleanup_fenced_promoted_after_commit(runtime, &guard.commit_id, promoted)
+                    .await;
+                return false;
+            }
+        } else if let Ok(latest) = self.verify_active_lease_live(runtime, guard, heartbeat).await {
+            *guard = latest;
+        } else {
+            self.cleanup_fenced_promoted_after_commit(runtime, &guard.commit_id, promoted)
+                .await;
+            return false;
         }
         for obj in promoted {
-            if !commit_id.trim().is_empty() && self.is_committed(runtime, commit_id).await {
-                return;
-            }
-            let Some(expected) = &obj.identity else {
-                continue;
-            };
-            match expected {
-                PromotedIdentity::Remote(remote_id) => {
-                    let full = format!("{}/{}", self.root, obj.rel);
-                    let _ = spark_object_store::delete_one_if_identity_matches(
-                        runtime, &full, remote_id,
-                    )
-                    .await;
-                }
-                #[cfg(unix)]
-                PromotedIdentity::LocalUnix { .. } => {
-                    let full = std::path::Path::new(&self.root).join(&obj.rel);
-                    if capture_local_identity(&full).as_ref() == Some(expected) {
-                        let _ = std::fs::remove_file(&full);
-                    }
-                }
-                #[cfg(not(unix))]
-                PromotedIdentity::LocalFallback { .. } => {
-                    let full = std::path::Path::new(&self.root).join(&obj.rel);
-                    if capture_local_identity(&full).as_ref() == Some(expected) {
-                        let _ = std::fs::remove_file(&full);
-                    }
+            match self.verify_active_lease_live(runtime, guard, heartbeat).await {
+                Ok(latest) => *guard = latest,
+                Err(_) => {
+                    self.cleanup_fenced_promoted_after_commit(runtime, &guard.commit_id, promoted)
+                        .await;
+                    return false;
                 }
             }
+            self.remove_one_promoted_if_identity_matches(runtime, obj)
+                .await;
         }
+        true
     }
 
     /// Ensure any `_SUCCESS` marker recorded in `<commit_id>.json` exists in `<target>`.
@@ -27415,28 +27526,40 @@ impl WriteCommitLedger {
 
         if let Err(err) = promote_res {
             self.cleanup_staging_dir(runtime, staged_dir).await;
-            // If we got fenced mid-promotion, remove ONLY objects whose current
-            // identity still matches what THIS attempt published, leaving any
-            // peer's republished path completely untouched.
+            // If we got fenced mid-promotion, NEVER issue DELETEs against an
+            // in-flight peer's target paths; only remove strictly disjoint stray
+            // files once the winning `<commit_id>.json` is durably recorded.
             if self
                 .verify_active_lease_live(runtime, &guard, heartbeat)
                 .await
                 .is_err()
             {
-                self.remove_promoted_if_identity_matches(runtime, &guard.commit_id, &promoted_files)
-                    .await;
+                self.cleanup_fenced_promoted_after_commit(
+                    runtime,
+                    &guard.commit_id,
+                    &promoted_files,
+                )
+                .await;
                 if !has_backup {
                     self.remove_pending(runtime, &guard.commit_id, Some(&guard.owner))
                         .await;
                 }
                 return Err(err);
             }
-            // Still own the lock (genuine IO error mid-promotion): roll back our
-            // partial promotions AND restore any backed-up overwrite data so the
-            // target is never left empty or half-written. If restore fails, keep
-            // `.pending.json` and `backup_dir` intact!
-            self.remove_promoted_if_identity_matches(runtime, &guard.commit_id, &promoted_files)
+            // Still own the lock (genuine IO error mid-promotion): refresh/verify
+            // lease, roll back our partial promotions AND restore any backed-up
+            // overwrite data so the target is never left empty or half-written.
+            // If restore fails, keep `.pending.json` and `backup_dir` intact!
+            let still_owned = self
+                .cleanup_owned_promoted_rollback(runtime, &mut guard, heartbeat, &promoted_files)
                 .await;
+            if !still_owned {
+                if !has_backup {
+                    self.remove_pending(runtime, &guard.commit_id, Some(&guard.owner))
+                        .await;
+                }
+                return Err(err);
+            }
             let mut restore_ok = true;
             if has_backup {
                 if let Some(backup) = backup_dir.as_deref() {
@@ -27464,8 +27587,12 @@ impl WriteCommitLedger {
             Ok(g) => g,
             Err(err) => {
                 self.cleanup_staging_dir(runtime, staged_dir).await;
-                self.remove_promoted_if_identity_matches(runtime, &guard.commit_id, &promoted_files)
-                    .await;
+                self.cleanup_fenced_promoted_after_commit(
+                    runtime,
+                    &guard.commit_id,
+                    &promoted_files,
+                )
+                .await;
                 if !has_backup {
                     self.remove_pending(runtime, &guard.commit_id, Some(&guard.owner))
                         .await;
@@ -27480,6 +27607,7 @@ impl WriteCommitLedger {
                 &guard.commit_id,
                 &guard.owner,
                 format,
+                &data_files,
                 &success_files,
             )
             .await
@@ -27492,12 +27620,21 @@ impl WriteCommitLedger {
                     .await
                     .is_ok()
                 {
-                    self.remove_promoted_if_identity_matches(
-                        runtime,
-                        &guard.commit_id,
-                        &promoted_files,
-                    )
-                    .await;
+                    let still_owned = self
+                        .cleanup_owned_promoted_rollback(
+                            runtime,
+                            &mut guard,
+                            heartbeat,
+                            &promoted_files,
+                        )
+                        .await;
+                    if !still_owned {
+                        if !has_backup {
+                            self.remove_pending(runtime, &guard.commit_id, Some(&guard.owner))
+                                .await;
+                        }
+                        return Err(err);
+                    }
                     let mut restore_ok = true;
                     if has_backup {
                         if let Some(backup) = backup_dir.as_deref() {
@@ -27522,9 +27659,9 @@ impl WriteCommitLedger {
         };
         if !created {
             // Another writer won the exclusive commit marker creation; purge
-            // only objects whose identity still matches what WE created.
+            // only strictly disjoint stray paths not in the winner's committed set.
             self.cleanup_staging_dir(runtime, staged_dir).await;
-            self.remove_promoted_if_identity_matches(runtime, &guard.commit_id, &promoted_files)
+            self.cleanup_fenced_promoted_after_commit(runtime, &guard.commit_id, &promoted_files)
                 .await;
             self.remove_pending(runtime, &guard.commit_id, Some(&guard.owner))
                 .await;
@@ -27588,6 +27725,7 @@ impl WriteCommitLedger {
         commit_id: &str,
         owner: &str,
         format: &str,
+        data_files: &[String],
         success_files: &[String],
     ) -> Result<bool> {
         if commit_id.trim().is_empty() {
@@ -27599,6 +27737,7 @@ impl WriteCommitLedger {
             "owner": owner,
             "format": format,
             "committed_at_ms": now_ms,
+            "files": data_files,
             "success_files": success_files,
         })
         .to_string()
@@ -27650,7 +27789,7 @@ impl WriteCommitLedger {
         format: &str,
     ) -> Result<()> {
         let _ = self
-            .try_record_commit_exclusive(runtime, commit_id, "", format, &[])
+            .try_record_commit_exclusive(runtime, commit_id, "", format, &[], &[])
             .await?;
         Ok(())
     }
@@ -29048,6 +29187,284 @@ mod write_commit_ledger_tests {
                 .unwrap()
                 .is_empty(),
             "abruptly cancelled remote saveAsTextFile must clean up staging and leave zero files"
+        );
+    }
+
+    #[tokio::test]
+    async fn fenced_writer_never_deletes_peer_object_replaced_before_commit_local_and_s3() {
+        // Simulates the exact TOCTOU window where Writer B replaces `part-00000.parquet`
+        // BEFORE `<commit_id>.json` is written while fenced Writer A wakes up and runs
+        // its fenced cleanup path. Because fenced Writer A issues ZERO target deletes
+        // while `NotCommitted` (and skips winner `files` once `Committed`), Writer B's
+        // object cannot be deleted even without atomic S3 `If-Match` `DELETE`.
+        use object_store::memory::InMemory;
+        let store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+        let session = NativeSession::new();
+        session
+            .session_state()
+            .runtime_env()
+            .register_object_store(
+                &url::Url::parse("s3://race-bucket").unwrap(),
+                Arc::clone(&store),
+            );
+        let rt = session.session_state().runtime_env().clone();
+        let root = "s3://race-bucket/out";
+        let ledger = WriteCommitLedger::for_path(root).with_timeouts(60, 5_000);
+        let cid = "op-race-mid-cleanup";
+
+        // 1. Writer A promotes `part-00000.parquet` and pauses AFTER promotion I/O.
+        let ga = match ledger.begin_commit(&rt, cid).await.unwrap() {
+            CommitAttempt::Acquired(g) => g,
+            CommitAttempt::AlreadyCommitted => panic!("expected lease for A"),
+        };
+        let sa = ledger.staging_dir_for(&ga);
+        spark_object_store::put(&rt, &format!("{sa}/part-00000.parquet"), b"STALE-A".to_vec())
+            .await
+            .unwrap();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let resume = Arc::new(tokio::sync::Notify::new());
+        let eh = Arc::clone(&entered);
+        let rh = Arc::clone(&resume);
+        let la = ledger.clone();
+        let rta = Arc::clone(&rt);
+        let sat = sa.clone();
+        let task_a = tokio::spawn(async move {
+            let after_hook = move |_rel: &str| {
+                let eh = Arc::clone(&eh);
+                let rh = Arc::clone(&rh);
+                Box::pin(async move {
+                    eh.notify_one();
+                    rh.notified().await;
+                }) as std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+            };
+            la.promote_and_commit_inner(&rta, ga, None, "parquet", &sat, false, None, Some(&after_hook))
+                .await
+        });
+
+        entered.notified().await;
+        // Let A's lease expire; Writer B acquires lease gen=2, runs recover_pending_crash,
+        // promotes its own `part-00000.parquet` AND pauses BEFORE committing `<commit_id>.json`.
+        tokio::time::sleep(std::time::Duration::from_millis(90)).await;
+        let gb = match ledger.begin_commit(&rt, cid).await.unwrap() {
+            CommitAttempt::Acquired(g) => g,
+            CommitAttempt::AlreadyCommitted => panic!("expected lease for B"),
+        };
+        let sb = ledger.staging_dir_for(&gb);
+        spark_object_store::put(&rt, &format!("{sb}/part-00000.parquet"), b"WINNR-B-UNCOMMITTED".to_vec())
+            .await
+            .unwrap();
+        spark_object_store::put(&rt, &format!("{sb}/_SUCCESS"), Vec::new())
+            .await
+            .unwrap();
+
+        let b_entered = Arc::new(tokio::sync::Notify::new());
+        let b_resume = Arc::new(tokio::sync::Notify::new());
+        let beh = Arc::clone(&b_entered);
+        let brh = Arc::clone(&b_resume);
+        let lb = WriteCommitLedger::for_path(&root).with_timeouts(2_000, 5_000);
+        let rtb = Arc::clone(&rt);
+        let sbt = sb.clone();
+        let hb_b = lb.start_lease_heartbeat(Arc::clone(&rt), gb);
+        let task_b = tokio::spawn(async move {
+            let after_hook = move |_rel: &str| {
+                let beh = Arc::clone(&beh);
+                let brh = Arc::clone(&brh);
+                Box::pin(async move {
+                    beh.notify_one();
+                    brh.notified().await;
+                }) as std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+            };
+            let g_cur = hb_b.current_guard().await;
+            let res = lb
+                .promote_and_commit_inner(
+                    &rtb,
+                    g_cur,
+                    Some(&hb_b),
+                    "parquet",
+                    &sbt,
+                    false,
+                    None,
+                    Some(&after_hook),
+                )
+                .await;
+            let _ = hb_b.stop().await;
+            res
+        });
+
+        // Writer B has replaced `part-00000.parquet`, and `<commit_id>.json` does NOT exist yet!
+        b_entered.notified().await;
+        assert!(!ledger.is_committed(&rt, cid).await);
+
+        // Wake fenced Writer A right in the middle of Writer B's uncommitted promotion!
+        resume.notify_waiters();
+        assert!(task_a.await.unwrap().is_err(), "fenced writer A must fail");
+
+        // Writer B's uncommitted object MUST still be intact; now let Writer B finish committing.
+        let mid_body = spark_object_store::get_bytes(&rt, &format!("{root}/part-00000.parquet"), 1024)
+            .await
+            .expect("fenced writer A must NOT delete uncommitted peer object");
+        assert_eq!(mid_body.as_ref(), b"WINNR-B-UNCOMMITTED");
+
+        b_resume.notify_waiters();
+        task_b.await.unwrap().expect("writer B must commit cleanly");
+        let final_body = spark_object_store::get_bytes(&rt, &format!("{root}/part-00000.parquet"), 1024)
+            .await
+            .unwrap();
+        assert_eq!(final_body.as_ref(), b"WINNR-B-UNCOMMITTED");
+
+        // 2. Post-commit stray cleanup: if a fenced writer had BOTH a colliding path
+        //    and a strictly disjoint stray path, colliding is preserved and stray is removed.
+        let stray_path = format!("{root}/part-00001-stray-a.parquet");
+        spark_object_store::put(&rt, &stray_path, b"STRAY-A".to_vec())
+            .await
+            .unwrap();
+        let stray_id = spark_object_store::head_identity(&rt, &stray_path)
+            .await
+            .unwrap()
+            .map(PromotedIdentity::Remote);
+        let winner_id = spark_object_store::head_identity(&rt, &format!("{root}/part-00000.parquet"))
+            .await
+            .unwrap()
+            .map(PromotedIdentity::Remote);
+        ledger
+            .cleanup_fenced_promoted_after_commit(
+                &rt,
+                cid,
+                &[
+                    PromotedObject {
+                        rel: "part-00000.parquet".to_owned(),
+                        identity: winner_id,
+                    },
+                    PromotedObject {
+                        rel: "part-00001-stray-a.parquet".to_owned(),
+                        identity: stray_id,
+                    },
+                ],
+            )
+            .await;
+        assert_eq!(
+            spark_object_store::get_bytes(&rt, &format!("{root}/part-00000.parquet"), 1024)
+                .await
+                .unwrap()
+                .as_ref(),
+            b"WINNR-B-UNCOMMITTED",
+            "committed winner path must NEVER be deleted even if identity matches"
+        );
+        assert!(
+            !spark_object_store::exists(&rt, &stray_path).await.unwrap(),
+            "disjoint stray path from fenced attempt must be cleaned up after commit"
+        );
+    }
+
+    #[tokio::test]
+    async fn real_minio_fenced_concurrent_replacement_preserves_winner_object() {
+        // Executed live against real MinIO when `SPARK_RUST_MINIO_TEST_URL` is set
+        // (e.g. `s3://test-bucket/ledger-race-test`), proving end-to-end over real
+        // S3 HTTP/SigV4 that fenced cleanup never deletes a concurrently replaced object.
+        let Ok(root) = std::env::var("SPARK_RUST_MINIO_TEST_URL") else {
+            return;
+        };
+        let session = NativeSession::new();
+        let rt = session.session_state().runtime_env().clone();
+        let ledger = WriteCommitLedger::for_path(&root).with_timeouts(120, 5_000);
+        let cid = format!("minio-race-{}", uuid_v4_string());
+
+        let ga = match ledger.begin_commit(&rt, &cid).await.unwrap() {
+            CommitAttempt::Acquired(g) => g,
+            CommitAttempt::AlreadyCommitted => panic!("expected lease for A"),
+        };
+        let sa = ledger.staging_dir_for(&ga);
+        spark_object_store::put(&rt, &format!("{sa}/part-00000.parquet"), b"MINIO-STALE-A".to_vec())
+            .await
+            .unwrap();
+
+        let a_entered = Arc::new(tokio::sync::Notify::new());
+        let a_resume = Arc::new(tokio::sync::Notify::new());
+        let aeh = Arc::clone(&a_entered);
+        let arh = Arc::clone(&a_resume);
+        let la = ledger.clone();
+        let rta = Arc::clone(&rt);
+        let sat = sa.clone();
+        let task_a = tokio::spawn(async move {
+            let after_hook = move |_rel: &str| {
+                let aeh = Arc::clone(&aeh);
+                let arh = Arc::clone(&arh);
+                Box::pin(async move {
+                    aeh.notify_one();
+                    arh.notified().await;
+                }) as std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+            };
+            la.promote_and_commit_inner(&rta, ga, None, "parquet", &sat, false, None, Some(&after_hook))
+                .await
+        });
+
+        a_entered.notified().await;
+        tokio::time::sleep(std::time::Duration::from_millis(160)).await;
+
+        let lb = WriteCommitLedger::for_path(&root).with_timeouts(2_000, 5_000);
+        let gb = match lb.begin_commit(&rt, &cid).await.unwrap() {
+            CommitAttempt::Acquired(g) => g,
+            CommitAttempt::AlreadyCommitted => panic!("expected lease for B on real MinIO"),
+        };
+        let sb = lb.staging_dir_for(&gb);
+        spark_object_store::put(&rt, &format!("{sb}/part-00000.parquet"), b"MINIO-WINNER-B".to_vec())
+            .await
+            .unwrap();
+        spark_object_store::put(&rt, &format!("{sb}/_SUCCESS"), Vec::new())
+            .await
+            .unwrap();
+
+        let b_entered = Arc::new(tokio::sync::Notify::new());
+        let b_resume = Arc::new(tokio::sync::Notify::new());
+        let beh = Arc::clone(&b_entered);
+        let brh = Arc::clone(&b_resume);
+        let rtb = Arc::clone(&rt);
+        let sbt = sb.clone();
+        let hb_b = lb.start_lease_heartbeat(Arc::clone(&rt), gb);
+        let task_b = tokio::spawn(async move {
+            let after_hook = move |_rel: &str| {
+                let beh = Arc::clone(&beh);
+                let brh = Arc::clone(&brh);
+                Box::pin(async move {
+                    beh.notify_one();
+                    brh.notified().await;
+                }) as std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+            };
+            let g_cur = hb_b.current_guard().await;
+            let res = lb
+                .promote_and_commit_inner(
+                    &rtb,
+                    g_cur,
+                    Some(&hb_b),
+                    "parquet",
+                    &sbt,
+                    false,
+                    None,
+                    Some(&after_hook),
+                )
+                .await;
+            let _ = hb_b.stop().await;
+            res
+        });
+
+        b_entered.notified().await;
+        assert!(!ledger.is_committed(&rt, &cid).await);
+
+        // Wake fenced Writer A while Writer B's replacement object on real MinIO is uncommitted.
+        a_resume.notify_waiters();
+        assert!(task_a.await.unwrap().is_err());
+
+        // Let Writer B commit on real MinIO and verify exact winner data + _SUCCESS.
+        b_resume.notify_waiters();
+        task_b.await.unwrap().expect("real MinIO writer B must commit cleanly");
+        let body = spark_object_store::get_bytes(&rt, &format!("{root}/part-00000.parquet"), 1024)
+            .await
+            .expect("winner object on real MinIO must survive fenced writer A");
+        assert_eq!(body.as_ref(), b"MINIO-WINNER-B");
+        assert!(
+            spark_object_store::exists(&rt, &format!("{root}/_SUCCESS"))
+                .await
+                .unwrap()
         );
     }
 }

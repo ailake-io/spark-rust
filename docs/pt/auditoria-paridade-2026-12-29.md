@@ -443,3 +443,53 @@ MinIO `s3://` e Ballista, e novo benchmark igualitário `--release`:
      Spark vs `27` no Rust) permanece como diferença aceita ICU4J/ICU4X.
      `target/` em `111G` (< 150 GB). O bump para `1.0.0` e a tag `v1.0.0`
      seguem pendentes de autorização explícita de release.
+
+## Fechamento final de publicação `v1.0.0` (commit único de release)
+
+Todos os 3 itens do checklist de publicação `v1.0.0` foram fechados e validados
+sobre os mesmos artefatos `1.0.0` consolidados no commit de release:
+
+1. **Recuperação de escrita sem janela check-then-delete em MinIO/S3**:
+   - `<commit_id>.json` agora grava também `"files": data_files` (além de
+     `"success_files"`).
+   - Substituído o caminho único de remoção em `WriteCommitLedger` por dois
+     contratos explícitos em `crates/engine-sql/src/lib.rs`:
+     - `cleanup_fenced_promoted_after_commit`: uma tentativa vencida (`fenced`)
+       emite **zero `DELETE`s** em `self.root/*` enquanto `<commit_id>.json`
+       não existe (outro writer ativo com o lease é o único ator autorizado a
+       limpar `.pending.json` via `recover_pending_crash`); após o commit
+       imutável de `<commit_id>.json`, remove apenas arquivos órfãos
+       estritamente disjuntos do conjunto `files` do vencedor (eliminando a
+       corrida check-then-delete mesmo em S3/MinIO sem `DELETE If-Match`).
+     - `cleanup_owned_promoted_rollback`: em erro real de I/O sob posse do
+       lease, renova/revalida o lease antes e durante o rollback e interrompe
+       imediatamente caso perca o lease.
+   - **20/20 `write_commit_ledger_tests`** passando, incluindo o novo teste
+     unitário `fenced_writer_never_deletes_peer_object_replaced_before_commit_local_and_s3`
+     e validação **ao vivo em MinIO real** (`/usr/local/bin/minio`, HTTP/SigV4)
+     em `real_minio_fenced_concurrent_replacement_preserves_winner_object` com
+     substituição concorrente antes do commit.
+2. **Recuperação de queda entre checkpoint e `commit(end)` na Python Data Source de streaming**:
+   - `crates/engine-connect/src/streaming.rs` agora persiste
+     `pending_commit_offset_json` no checkpoint antes de `commit_source_offsets`,
+     conclui qualquer `commit(end)` pendente na inicialização pós-reinício
+     (antes de ler o próximo microbatch) e grava o checkpoint limpo
+     (`pending_commit_offset_json: null`) após `commit(end)` concluir.
+   - Validado em **22/22 `streaming::checkpoint_tests`** (incluindo
+     `python_datasource_checkpoint_roundtrips_pending_commit_offset`) e no
+     teste ao vivo fim a fim via PySpark Connect (`run_v1_release_gate.sh`):
+     Run 1 falha propositalmente dentro de `commit(3)` após salvar o checkpoint;
+     Run 2 no mesmo `checkpointLocation` conclui `commit(3)`, processa `[3, 4]`
+     e grava `commit(5)` com linhas exatas `0..4` (zero perda, zero duplicação);
+     Run 3 reinicia sem novos dados mantendo `[3, 5]` e `0..4` inalterados.
+3. **Consolidação da release `v1.0.0`, regressão completa e smoke de instalação/implantação**:
+   - Workspace alinhado para `version = "1.0.0"` em `Cargo.toml` e `Cargo.lock`.
+   - **655/655 testes Rust** passando em **91 suítes** (`--workspace --lib` +
+     `-p engine-rdd --tests` + `-p engine-cluster --tests` + 5 suítes de
+     integração `engine-connect`), **5/5** `run_round3_parity.sh`, **100%**
+     `run_p0_p1_round2.sh` (RDD versionado, MinIO `s3://`, spill `cartesian`,
+     cluster Ballista) e smoke de instalação/implantação com
+     `deploy/install.sh` (`spark-rust-master` UI HTTP 200 + `spark-rust-worker`
+     + `spark-rust-connect` executando SQL, Parquet e `mapInPandas` distribuído).
+   - Tag anotada `v1.0.0` criada e publicada no commit consolidado (`target/`
+     em `144G` < 150 GB).

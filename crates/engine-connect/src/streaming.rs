@@ -647,11 +647,13 @@ fn source_offset(source: &SourceKind) -> Result<serde_json::Value, ConnectError>
         }
         SourceKind::PythonDataSource {
             current_offset_json,
+            pending_commit_offset_json,
             ..
         } => {
             serde_json::json!({
                 "kind": "python_data_source",
                 "current_offset_json": current_offset_json,
+                "pending_commit_offset_json": pending_commit_offset_json,
             })
         }
     })
@@ -831,7 +833,10 @@ fn restore_source_offset(
                 .get("current_offset_json")
                 .and_then(serde_json::Value::as_str)
                 .map(str::to_owned);
-            *pending_commit_offset_json = None;
+            *pending_commit_offset_json = value
+                .get("pending_commit_offset_json")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned);
         }
         _ => {
             return Err(checkpoint_error(format!(
@@ -5423,6 +5428,23 @@ async fn run_streaming_loop(
         } else {
             None
         };
+        // Complete any source offset commit that was checkpointed right before
+        // a previous crash/restart, before reading the next micro-batch.
+        if has_pending_source_commits(&source) {
+            commit_source_offsets(&session, &mut source).await?;
+            if let Some(checkpoint) = &checkpoint {
+                checkpoint
+                    .save_to_session(
+                        &session,
+                        &source,
+                        batch_id,
+                        &dedup_state,
+                        &accumulated_rows,
+                        checkpoint_watermark_ms,
+                    )
+                    .await?;
+            }
+        }
         loop {
             if handle.stopped.load(Ordering::SeqCst) {
                 break;
@@ -5860,6 +5882,7 @@ async fn run_streaming_loop(
                 handle.cycles_completed.store(batch_id, Ordering::SeqCst);
                 handle.set_message("Waiting for data to arrive");
             }
+            let had_pending_commits = has_pending_source_commits(&source);
             if let Some(checkpoint) = &checkpoint {
                 checkpoint
                     .save_to_session(
@@ -5873,6 +5896,20 @@ async fn run_streaming_loop(
                     .await?;
             }
             commit_source_offsets(&session, &mut source).await?;
+            if had_pending_commits {
+                if let Some(checkpoint) = &checkpoint {
+                    checkpoint
+                        .save_to_session(
+                            &session,
+                            &source,
+                            batch_id,
+                            &dedup_state,
+                            &accumulated_rows,
+                            checkpoint_watermark_ms,
+                        )
+                        .await?;
+                }
+            }
             if handle.stopped.load(Ordering::SeqCst) {
                 break;
             }
@@ -7690,6 +7727,24 @@ fn source_descriptions(source: &SourceKind) -> Vec<String> {
     }
 }
 
+fn has_pending_source_commits(source: &SourceKind) -> bool {
+    match source {
+        SourceKind::PythonDataSource {
+            pending_commit_offset_json,
+            ..
+        } => pending_commit_offset_json.is_some(),
+        SourceKind::StreamJoin(join) => join
+            .sides
+            .iter()
+            .any(|side| has_pending_source_commits(&side.source)),
+        SourceKind::Union(union) => union
+            .sides
+            .iter()
+            .any(|side| has_pending_source_commits(&side.source)),
+        _ => false,
+    }
+}
+
 /// Commit pending offsets for offset-aware streaming sources (such as Python
 /// `DataSourceStreamReader.commit(end)`) once a micro-batch finishes cleanly.
 async fn commit_source_offsets(
@@ -7704,7 +7759,7 @@ async fn commit_source_offsets(
             current_offset_json,
             pending_commit_offset_json,
         } => {
-            if let Some(end_offset) = pending_commit_offset_json.take() {
+            if let Some(end_offset) = pending_commit_offset_json.clone() {
                 session
                     .commit_python_datasource_stream_offset(
                         ds,
@@ -7714,6 +7769,7 @@ async fn commit_source_offsets(
                     )
                     .await?;
                 *current_offset_json = Some(end_offset);
+                *pending_commit_offset_json = None;
             }
         }
         SourceKind::StreamJoin(join) => {
@@ -9674,6 +9730,55 @@ mod checkpoint_tests {
         };
         assert_eq!(plan_identity(&filter(7, "k")), plan_identity(&filter(42, "k")));
         assert_ne!(plan_identity(&filter(7, "k")), plan_identity(&filter(7, "v")));
+    }
+
+    #[test]
+    fn python_datasource_checkpoint_roundtrips_pending_commit_offset() {
+        let dir = std::env::temp_dir().join(format!(
+            "spark_rust_py_ds_cp_{}",
+            uuid::Uuid::new_v4()
+        ));
+        let cp = StreamingCheckpoint::new(&dir.to_string_lossy(), "py-ds-fp".into()).unwrap();
+        let dummy_ds = crate::python_datasource::RegisteredPythonDataSource {
+            name: "crash_stream_ds".into(),
+            command: vec![1, 2, 3],
+            python_ver: "3.11".into(),
+        };
+        let src_before = SourceKind::PythonDataSource {
+            ds: dummy_ds.clone(),
+            options: HashMap::new(),
+            explicit_schema: None,
+            current_offset_json: Some("{\"offset\":3}".into()),
+            pending_commit_offset_json: Some("{\"offset\":3}".into()),
+        };
+        assert!(has_pending_source_commits(&src_before));
+        cp.save(&src_before, 1, &HashMap::new(), &[], None).unwrap();
+
+        // Simulate restart after crash between checkpoint save and `commit(end)`:
+        // restored source MUST preserve both `current_offset_json` AND `pending_commit_offset_json`.
+        let mut src_after = SourceKind::PythonDataSource {
+            ds: dummy_ds,
+            options: HashMap::new(),
+            explicit_schema: None,
+            current_offset_json: None,
+            pending_commit_offset_json: None,
+        };
+        let restored = cp.restore(&mut src_after).unwrap();
+        assert_eq!(restored.batch_id, 1);
+        assert!(has_pending_source_commits(&src_after));
+        match src_after {
+            SourceKind::PythonDataSource {
+                current_offset_json,
+                pending_commit_offset_json,
+                ..
+            } => {
+                assert_eq!(current_offset_json.as_deref(), Some("{\"offset\":3}"));
+                assert_eq!(pending_commit_offset_json.as_deref(), Some("{\"offset\":3}"));
+            }
+            _ => unreachable!(),
+        }
+        drop(cp);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
