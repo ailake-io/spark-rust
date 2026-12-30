@@ -58,8 +58,27 @@ jobs:
         with:
           key: release-${{ matrix.arch }}
 
+      - name: Free runner disk space and configure swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/.ghcup || true
+          MNT_GB="$(df -BG --output=avail /mnt 2>/dev/null | tail -n 1 | tr -dc '0-9' || echo 0)"
+          if [ "${MNT_GB:-0}" -ge 10 ]; then
+            SWAP_PATH="/mnt/swapfile"
+          else
+            SWAP_PATH="/swapfile"
+          fi
+          if [ ! -f "$SWAP_PATH" ]; then
+            sudo fallocate -l 8G "$SWAP_PATH" && sudo chmod 600 "$SWAP_PATH" && sudo mkswap "$SWAP_PATH" && sudo swapon "$SWAP_PATH" || true
+          fi
+          df -h / /mnt || true
+          free -h || true
+
       - name: Build release binaries
-        run: cargo build --release -p spark-rust --bin master --bin worker --bin connect
+        run: |
+          # Link each binary sequentially so ThinLTO stays within runner RAM.
+          cargo build --release -j 2 -p spark-rust --bin master
+          cargo build --release -j 2 -p spark-rust --bin worker
+          cargo build --release -j 2 -p spark-rust --bin connect
 
       - name: Package SPARK_HOME tarball (Linux ${{ matrix.arch }})
         run: deploy/package.sh --skip-build --out-dir dist
