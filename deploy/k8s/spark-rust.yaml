@@ -90,6 +90,7 @@ spec:
           env:
             - {name: POD_NAME, valueFrom: {fieldRef: {fieldPath: metadata.name}}}
             - {name: POD_IP, valueFrom: {fieldRef: {fieldPath: status.podIP}}}
+            - {name: SPARK_RUST_TOKEN, valueFrom: {secretKeyRef: {name: spark-rust, key: token}}}
           volumeMounts: [{name: data, mountPath: /data}]
       volumes: [{name: data, persistentVolumeClaim: {claimName: spark-rust-data}}]
 ---

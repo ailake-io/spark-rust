@@ -1,0 +1,201 @@
+#!/usr/bin/env bash
+# Unified CLI entrypoint for a SPARK_RUST_HOME installation.
+set -euo pipefail
+
+resolve_home() {
+  local src="${BASH_SOURCE[0]}"
+  while [ -L "$src" ]; do
+    local dir
+    dir="$(cd -P "$(dirname "$src")" && pwd)"
+    src="$(readlink "$src")"
+    [[ "$src" != /* ]] && src="$dir/$src"
+  done
+  cd -P "$(dirname "$src")/.." && pwd
+}
+
+export SPARK_RUST_INSTALL_DIR="${SPARK_RUST_INSTALL_DIR:-$(resolve_home)}"
+BIN_DIR="$SPARK_RUST_INSTALL_DIR/bin"
+SBIN_DIR="$SPARK_RUST_INSTALL_DIR/sbin"
+
+usage() {
+  cat <<'EOF'
+Usage: spark-rust <command> [args...]
+
+Foreground commands:
+  connect [args...]                Run Spark Connect server in foreground
+  master [args...]                 Run cluster master + UI in foreground
+  worker [args...]                 Run cluster worker in foreground
+  version                          Print spark-rust version
+
+Daemon commands (Apache Spark sbin/ style — Single-node & Standalone Distributed):
+  start-connect-server [args...]   Mode 1 (Single-node): start local Connect server
+  stop-connect-server              Stop Spark Connect daemon
+  start-master [args...]           Mode 2 (Standalone): start master daemon
+  stop-master                      Stop master daemon
+  start-worker [master] [args...]  Mode 2 (Standalone): start worker daemon
+  stop-worker                      Stop worker daemon
+  start-all                        Mode 2 (Standalone): start master + worker + Connect
+  stop-all                         Stop Connect, worker and master
+  status                           Show status of running daemons
+
+Kubernetes commands (Mode 3 — Kubernetes cluster):
+  k8s deploy [--namespace NS] [--workers N] [--image IMG]
+                                   Create secret (if absent), apply manifest and scale workers
+  k8s scale <N> [--namespace NS]   Scale spark-rust-worker StatefulSet to N replicas
+  k8s status [--namespace NS]      Show pods and services in namespace
+  k8s port-forward [--namespace NS] [--port 15002] [--ui-port 8080]
+                                   Forward Spark Connect and Web UI to localhost
+  k8s delete [--namespace NS]      Delete spark-rust Kubernetes resources
+
+Info:
+  home                             Print installation directory (SPARK_RUST_INSTALL_DIR)
+EOF
+}
+
+run_k8s() {
+  local sub="${1:-help}"
+  shift || true
+  local ns="${SPARK_RUST_K8S_NAMESPACE:-default}"
+  local workers=""
+  local image=""
+  local connect_port="15002"
+  local ui_port="8080"
+  local manifest="$SPARK_RUST_INSTALL_DIR/kubernetes/spark-rust.yaml"
+
+  if [ "$sub" = "scale" ] && [ $# -gt 0 ] && [[ "$1" != -* ]]; then
+    workers="$1"
+    shift
+  fi
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -n|--namespace) ns="${2:?--namespace requires a value}"; shift 2 ;;
+      --workers) workers="${2:?--workers requires a count}"; shift 2 ;;
+      --image) image="${2:?--image requires an image}"; shift 2 ;;
+      --port) connect_port="${2:?--port requires a port}"; shift 2 ;;
+      --ui-port) ui_port="${2:?--ui-port requires a port}"; shift 2 ;;
+      --manifest) manifest="${2:?--manifest requires a file}"; shift 2 ;;
+      -h|--help) usage; exit 0 ;;
+      *) echo "spark-rust k8s: unknown option '$1'" >&2; exit 2 ;;
+    esac
+  done
+
+  command -v kubectl >/dev/null || { echo "kubectl is required for Kubernetes mode" >&2; exit 1; }
+
+  case "$sub" in
+    deploy)
+      if [ ! -f "$manifest" ]; then
+        echo "Kubernetes manifest not found: $manifest" >&2
+        exit 1
+      fi
+      if ! kubectl -n "$ns" get secret spark-rust >/dev/null 2>&1; then
+        local token="${SPARK_RUST_TOKEN:-$(python3 -c 'import secrets; print(secrets.token_hex(24))')}"
+        kubectl -n "$ns" create secret generic spark-rust --from-literal=token="$token"
+        echo "Created Kubernetes secret 'spark-rust' in namespace '$ns'"
+      fi
+      if [ -n "$image" ]; then
+        sed "s|image: spark-rust:local|image: ${image}|g" "$manifest" | kubectl -n "$ns" apply -f -
+      else
+        kubectl -n "$ns" apply -f "$manifest"
+      fi
+      if [ -n "$workers" ]; then
+        kubectl -n "$ns" scale statefulset spark-rust-worker --replicas="$workers"
+      fi
+      echo "Deployed spark-rust to Kubernetes namespace '$ns'."
+      echo "Connect with: spark-rust k8s port-forward --namespace $ns"
+      ;;
+    scale)
+      if [ -z "$workers" ]; then
+        echo "usage: spark-rust k8s scale <replicas> [--namespace NS]" >&2
+        exit 2
+      fi
+      kubectl -n "$ns" scale statefulset spark-rust-worker --replicas="$workers"
+      ;;
+    status)
+      kubectl -n "$ns" get pods,svc,statefulset,deployment -l 'app in (spark-rust-master,spark-rust-worker,spark-rust-connect)' 2>/dev/null \
+        || kubectl -n "$ns" get pods,svc | grep -E 'NAME|spark-rust' || true
+      ;;
+    port-forward)
+      echo "Forwarding Connect -> localhost:${connect_port} and UI -> localhost:${ui_port} (namespace=${ns})"
+      kubectl -n "$ns" port-forward svc/spark-rust-master "${ui_port}:8080" >/dev/null 2>&1 &
+      local ui_pid=$!
+      trap 'kill "$ui_pid" 2>/dev/null || true' EXIT INT TERM
+      kubectl -n "$ns" port-forward svc/spark-rust-connect "${connect_port}:15002"
+      ;;
+    delete)
+      if [ -f "$manifest" ]; then
+        kubectl -n "$ns" delete -f "$manifest" --ignore-not-found
+      else
+        kubectl -n "$ns" delete deployment/spark-rust-master deployment/spark-rust-connect statefulset/spark-rust-worker svc/spark-rust-master svc/spark-rust-worker svc/spark-rust-connect --ignore-not-found
+      fi
+      ;;
+    help|-h|--help)
+      usage
+      ;;
+    *)
+      echo "spark-rust k8s: unknown subcommand '$sub'" >&2
+      usage >&2
+      exit 2
+      ;;
+  esac
+}
+
+cmd="${1:-help}"
+shift || true
+
+case "$cmd" in
+  connect)
+    exec "$BIN_DIR/spark-rust-connect" "$@"
+    ;;
+  master)
+    exec "$BIN_DIR/spark-rust-master" "$@"
+    ;;
+  worker)
+    exec "$BIN_DIR/spark-rust-worker" "$@"
+    ;;
+  version|--version|-V)
+    exec "$BIN_DIR/spark-rust-connect" --version
+    ;;
+  home)
+    echo "$SPARK_RUST_INSTALL_DIR"
+    ;;
+  start-master)
+    exec "$SBIN_DIR/start-master.sh" "$@"
+    ;;
+  stop-master)
+    exec "$SBIN_DIR/stop-master.sh" "$@"
+    ;;
+  start-worker)
+    exec "$SBIN_DIR/start-worker.sh" "$@"
+    ;;
+  stop-worker)
+    exec "$SBIN_DIR/stop-worker.sh" "$@"
+    ;;
+  start-connect-server)
+    exec "$SBIN_DIR/start-connect-server.sh" "$@"
+    ;;
+  stop-connect-server)
+    exec "$SBIN_DIR/stop-connect-server.sh" "$@"
+    ;;
+  start-all)
+    exec "$SBIN_DIR/start-all.sh" "$@"
+    ;;
+  stop-all)
+    exec "$SBIN_DIR/stop-all.sh" "$@"
+    ;;
+  status)
+    "$SBIN_DIR/spark-rust-daemon.sh" status master || true
+    "$SBIN_DIR/spark-rust-daemon.sh" status worker || true
+    "$SBIN_DIR/spark-rust-daemon.sh" status connect || true
+    ;;
+  k8s)
+    run_k8s "$@"
+    ;;
+  help|-h|--help)
+    usage
+    ;;
+  *)
+    echo "spark-rust: unknown command '$cmd'" >&2
+    usage >&2
+    exit 2
+    ;;
+esac

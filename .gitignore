@@ -10,3 +10,4 @@
 .env.*.local
 deploy/docker/bin/
 deploy/docker/jvm/
+/dist/

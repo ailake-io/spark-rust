@@ -2,7 +2,36 @@
 
 # Primeiros passos
 
-## Compilar
+## Instalar (Linux `x86_64` / `aarch64`)
+
+### Distribuição no estilo `SPARK_HOME` do Apache Spark
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/ailake-io/spark-rust/develop/deploy/install.sh | bash
+spark-rust start-connect-server         # Modo 1 — Single-node (127.0.0.1:15002)
+spark-rust start-all                    # Modo 2 — Cluster Standalone (master :7077, UI :8080, worker, connect)
+spark-rust k8s deploy --workers 4       # Modo 3 — Cluster Kubernetes
+```
+
+Para empacotar localmente: `deploy/package.sh` gera
+`dist/spark-rust-1.0.0-bin-linux-<arch>.tar.gz` (instale offline com
+`deploy/install.sh --tarball ...`, remova com `deploy/install.sh --uninstall`).
+
+### Pacote Python (`pip install spark-rust`)
+
+```bash
+deploy/build-wheel.sh
+pip install dist/spark_rust-1.0.0-py3-none-manylinux_2_17_<arch>.whl
+```
+
+```python
+import spark_rust
+spark = spark_rust.connect(mode="local", rdd=True)            # Modo 1: single-node
+# spark = spark_rust.connect(mode="standalone", workers=2)    # Modo 2: standalone distribuído
+# spark = spark_rust.connect(mode="k8s", namespace="default") # Modo 3: Kubernetes
+```
+
+## Compilar do código-fonte
 
 Requisitos: Rust (stable) e um compilador C. Sem JDK.
 

@@ -135,29 +135,64 @@ Spark e DuckDB rodaram no próprio processo:
   suítes + MinIO, Ballista e diferenciais ao vivo contra Spark 4.3.0) e
   ressalvas: [compatibilidade e benchmarks](docs/pt/compatibilidade.md).
 
-## Início rápido
+## Início rápido (Linux `x86_64` / `aarch64`)
 
-### Nó único
+### Instalar
 
-```bash
-cargo build --release -p spark-rust
-target/release/connect                         # Spark Connect em 127.0.0.1:15002
-```
-
-### Cluster local
+**Opção 1 — Distribuição no estilo Apache Spark (`curl | bash` ou tarball):**
 
 ```bash
-target/release/master &                        # UI web em http://127.0.0.1:8080
-target/release/worker 127.0.0.1:7077 &
-SPARK_RUST_MASTER=sr://127.0.0.1:7077 target/release/connect
+curl -fsSL https://raw.githubusercontent.com/ailake-io/spark-rust/develop/deploy/install.sh | bash
 ```
 
-### Docker Compose
+Instala em `~/.local/share/spark-rust` (`bin/`, `sbin/`, `conf/`,
+`kubernetes/`, `docker/`, `python/spark_rust_rdd.py`) e cria links em
+`~/.local/bin` para `spark-rust`, `spark-rust-master`, `spark-rust-worker` e
+`spark-rust-connect`. Empacote localmente com `deploy/package.sh` ou compile do
+código-fonte com `deploy/install.sh --from-source`.
+
+**Opção 2 — Pacote Python (`pip install spark-rust`, no estilo `pip install pyspark`):**
 
 ```bash
-deploy/docker/build.sh
-SPARK_RUST_TOKEN=... docker compose -f deploy/docker/compose.yaml up
+deploy/build-wheel.sh
+pip install dist/spark_rust-1.0.0-py3-none-manylinux_2_17_x86_64.whl
 ```
+
+### Rodar nos 3 modos de implantação do Spark
+
+1. **Single-node (`local`)** — processo único, sem cluster:
+   ```bash
+   spark-rust start-connect-server               # Spark Connect em 127.0.0.1:15002
+   ```
+   ```python
+   import spark_rust
+   spark = spark_rust.connect(mode="local", rdd=True)
+   ```
+
+2. **Cluster Standalone distribuído (`master` + `worker`s)** — 1 ou várias máquinas:
+   ```bash
+   spark-rust start-all                          # master local (:7077, UI :8080) + worker + Connect
+   spark-rust status
+   spark-rust stop-all
+   ```
+   ```python
+   import spark_rust
+   spark = spark_rust.connect(mode="standalone", workers=2)   # cluster local gerenciado
+   # ou conectar a um cluster multi-máquina:
+   # spark = spark_rust.connect("sc://10.0.0.3:15002/;use_ssl=true;token=...")
+   ```
+
+3. **Kubernetes (`k8s`)** — Deployment + StatefulSet de workers (ou Docker Compose):
+   ```bash
+   spark-rust k8s deploy --workers 4 --image ghcr.io/ailake-io/spark-rust:v1.0.0
+   spark-rust k8s status
+   spark-rust k8s port-forward                   # Connect :15002 + UI web :8080
+   ```
+   ```python
+   import spark_rust
+   spark = spark_rust.connect(mode="k8s", namespace="default")
+   ```
+   *(Alternativa Docker Compose: `deploy/docker/build.sh && SPARK_RUST_TOKEN=... docker compose -f deploy/docker/compose.yaml up`.)*
 
 ## Documentação
 

@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# Copy this file to spark-rust-env.sh and uncomment variables as needed.
+# Sourced automatically by sbin/spark-rust-daemon.sh (like Spark's spark-env.sh).
+
+# Master & Connect bind addresses
+# export SPARK_RUST_MASTER_HOST="127.0.0.1"
+# export SPARK_RUST_MASTER_PORT="7077"
+# export SPARK_RUST_UI_PORT="8080"
+# export SPARK_RUST_CONNECT_ADDR="127.0.0.1:15002"
+# export SPARK_RUST_MASTER="sr://127.0.0.1:7077"
+
+# Authentication & cluster HMAC signing (required for remote bind and distributed mapInPandas/JVM UDFs)
+# export SPARK_RUST_TOKEN=""
+# export SPARK_RUST_CLUSTER_SECRET=""
+
+# Storage directories
+# export SPARK_RUST_HOME="$HOME/.local/share/spark-rust/data"
+# export SPARK_RUST_WAREHOUSE_DIR="$HOME/.local/share/spark-rust/warehouse"
+# export SPARK_RUST_LOG_DIR="$HOME/.local/share/spark-rust/logs"
+# export SPARK_RUST_PID_DIR="$HOME/.local/share/spark-rust/run"
+
+# Python worker environment (for Python UDFs, mapInPandas, Python DataSource, RDD adapter)
+# export SPARK_HOME="/path/to/spark-4.3.0-bin-hadoop3"
+# export SPARK_RUST_PYTHON_EXECUTABLE="$(which python3)"
+
+# Optional JVM bridge plugin
+# export SPARK_RUST_PLUGIN_HOME="/path/to/spark-rust/plugins/jvm-bridge"

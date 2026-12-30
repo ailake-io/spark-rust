@@ -40,11 +40,16 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// `--help` prints `usage` and returns false; an unknown flag, a flag
-/// without a value or an extra positional argument exits with status 2.
+/// `--help` prints `usage` and returns false; `--version` prints the binary
+/// version and returns false; an unknown flag, a flag without a value or an
+/// extra positional argument exits with status 2.
 fn check_args(args: &[String], usage: &str, flags: &[&str], positionals: usize) -> bool {
     if args.iter().any(|a| a == "-h" || a == "--help") {
         println!("{usage}");
+        return false;
+    }
+    if args.iter().any(|a| a == "-V" || a == "--version") {
+        println!("spark-rust-connect {}", env!("CARGO_PKG_VERSION"));
         return false;
     }
     let mut seen = 0;
