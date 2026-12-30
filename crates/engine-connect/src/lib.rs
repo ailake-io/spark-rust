@@ -496,6 +496,16 @@ fn spark_storage_level(name: &str) -> Result<proto::StorageLevel, ConnectError> 
     Ok(proto::StorageLevel { use_disk, use_memory, use_off_heap, deserialized, replication })
 }
 
+fn parse_ailake_bool_option(key: &str, value: &str) -> Result<bool, ConnectError> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" => Ok(true),
+        "false" | "0" | "no" => Ok(false),
+        _ => Err(ConnectError::UnsupportedPlan(format!(
+            "invalid AiLake boolean option {key}={value:?}; expected true or false"
+        ))),
+    }
+}
+
 /// Short names of the data sources Spark or this engine knows; any other
 /// short name is Spark's DATA_SOURCE_NOT_FOUND (class names are left to
 /// the reader).
@@ -932,9 +942,12 @@ fn restricted_sql_ok(sql: &str) -> bool {
     // `` format.`path` `` tables read files directly (some formats into
     // memory, past the analyzer rule's scan check).
     const FILE_SOURCES: &[&str] = &[
-        "parquet", "csv", "json", "text", "orc", "avro", "xml", "binaryfile", "image", "libsvm", "delta", "iceberg",
-        "file", "hive",
+        "parquet", "csv", "json", "text", "orc", "avro", "xml", "binaryfile", "image", "libsvm",
+        "delta", "iceberg", "ailake", "file", "hive",
     ];
+    if sql.to_ascii_lowercase().contains("ailake_search") {
+        return false;
+    }
     let path_table = std::cell::Cell::new(false);
     let walked = engine_sql::spark_input_file::rewrite_tables(sql, |parts| {
         if let [format, _] = parts {
@@ -10707,12 +10720,12 @@ impl ConnectSession {
         if let Some(error) = data_source_not_found(write.source.as_deref().unwrap_or("parquet")) {
             return Err(error);
         }
-        if !["parquet", "csv", "json", "text", "orc", "avro", "delta", "iceberg", "xml"]
+        if !["parquet", "csv", "json", "text", "orc", "avro", "delta", "iceberg", "xml", "ailake"]
             .iter()
             .any(|supported| format == *supported)
         {
             return Err(ConnectError::UnsupportedPlan(format!(
-                "native file writer supports parquet, csv, json, text, orc, avro, xml, delta, and iceberg; got {format:?}"
+                "native file writer supports parquet, csv, json, text, orc, avro, xml, delta, iceberg, and ailake; got {format:?}"
             )));
         }
 
@@ -10888,6 +10901,86 @@ impl ConnectSession {
                     &write.clustering_columns,
                     mode == SaveMode::Overwrite,
                 )
+                .await
+                .map_err(ConnectError::Sql)?;
+            return Ok(());
+        }
+        if format == "ailake" {
+            if !write.partitioning_columns.is_empty() || !write.sort_column_names.is_empty() {
+                return Err(ConnectError::UnsupportedPlan(
+                    "native AiLake writer does not yet support partitionBy or sortBy".into(),
+                ));
+            }
+            let mut ailake_opts = engine_sql::AilakeWriteOptions {
+                overwrite: mode == SaveMode::Overwrite,
+                ..Default::default()
+            };
+            for (key, value) in &write_options {
+                match key.to_ascii_lowercase().as_str() {
+                    "embeddingcolumn" | "embedding_column" | "vectorcolumn" | "vector_column" => {
+                        ailake_opts.embedding_column = Some(value.clone());
+                    }
+                    "metric" | "distancemetric" | "distance_metric" => {
+                        ailake_opts.metric = value.clone();
+                    }
+                    "precision" => {
+                        ailake_opts.precision = Some(value.clone());
+                    }
+                    "prenormalize" | "pre_normalize" => {
+                        ailake_opts.pre_normalize = parse_ailake_bool_option(key, value)?;
+                    }
+                    "hnswm" | "hnsw_m" | "m" => {
+                        let parsed = value.trim().parse::<u32>().map_err(|_| {
+                            ConnectError::UnsupportedPlan(format!(
+                                "invalid AiLake option {key}={value:?}: expected positive integer"
+                            ))
+                        })?;
+                        ailake_opts.hnsw_m = Some(parsed);
+                    }
+                    "hnswefconstruction" | "hnsw_ef_construction" | "efconstruction"
+                    | "ef_construction" => {
+                        let parsed = value.trim().parse::<u32>().map_err(|_| {
+                            ConnectError::UnsupportedPlan(format!(
+                                "invalid AiLake option {key}={value:?}: expected positive integer"
+                            ))
+                        })?;
+                        ailake_opts.hnsw_ef_construction = Some(parsed);
+                    }
+                    "keeprawforreranking" | "keep_raw_for_reranking" => {
+                        ailake_opts.keep_raw_for_reranking = parse_ailake_bool_option(key, value)?;
+                    }
+                    "indextype" | "index_type" => {
+                        ailake_opts.index_type = Some(value.clone());
+                    }
+                    _ => {
+                        return Err(ConnectError::UnsupportedPlan(format!(
+                            "native AiLake writer does not support option {key:?}"
+                        )));
+                    }
+                }
+            }
+            let exists = if remote {
+                self.sql
+                    .object_store_exists(local_path)
+                    .await
+                    .map_err(ConnectError::Sql)?
+            } else {
+                std::path::Path::new(local_path).exists()
+            };
+            match mode {
+                SaveMode::ErrorIfExists if exists => {
+                    return Err(path_already_exists(local_path));
+                }
+                SaveMode::Ignore if exists => return Ok(()),
+                _ => {}
+            }
+            let input = write.input.as_ref().ok_or_else(|| {
+                ConnectError::UnsupportedPlan("WriteOperation has no input relation".into())
+            })?;
+            let query = self.plan_relation(input).await?;
+            let batches = query.collect().await.map_err(ConnectError::Sql)?;
+            self.sql
+                .write_ailake_batches_with_options(local_path, &batches, &ailake_opts)
                 .await
                 .map_err(ConnectError::Sql)?;
             return Ok(());
@@ -13033,12 +13126,48 @@ impl ConnectSession {
                 }
             }
             "ailake" => {
-                if !options.is_empty() {
-                    return Err(ConnectError::UnsupportedPlan(
-                        "native AiLake reader options are not implemented yet".into(),
-                    ));
+                let mut ailake_opts = engine_sql::AilakeReadOptions::default();
+                for (key, value) in options {
+                    match key.to_ascii_lowercase().as_str() {
+                        "embeddingcolumn"
+                        | "embedding_column"
+                        | "vectorcolumn"
+                        | "vector_column" => {
+                            ailake_opts.embedding_column = Some(value.clone());
+                        }
+                        "includeembeddings" | "include_embeddings" => {
+                            ailake_opts.include_embeddings = parse_ailake_bool_option(key, value)?;
+                        }
+                        "queryvector" | "query_vector" => {
+                            ailake_opts.query_vector = Some(
+                                engine_sql::parse_ailake_query_vector(value)
+                                    .map_err(ConnectError::Sql)?,
+                            );
+                        }
+                        "k" | "topk" | "top_k" => {
+                            let parsed = value.trim().parse::<usize>().map_err(|_| {
+                                ConnectError::UnsupportedPlan(format!(
+                                    "invalid AiLake option {key}={value:?}: expected non-negative integer"
+                                ))
+                            })?;
+                            ailake_opts.k = Some(parsed);
+                        }
+                        "ef" | "efsearch" | "ef_search" => {
+                            let parsed = value.trim().parse::<usize>().map_err(|_| {
+                                ConnectError::UnsupportedPlan(format!(
+                                    "invalid AiLake option {key}={value:?}: expected non-negative integer"
+                                ))
+                            })?;
+                            ailake_opts.ef = Some(parsed);
+                        }
+                        _ => {
+                            return Err(ConnectError::UnsupportedPlan(format!(
+                                "native AiLake reader does not support option {key:?}"
+                            )));
+                        }
+                    }
                 }
-                let query = self.sql.read_ailake(path).await?;
+                let query = self.sql.read_ailake_with_options(path, &ailake_opts).await?;
                 match schema {
                     Some(schema) => {
                         let schema = parse_spark_schema(schema)?;

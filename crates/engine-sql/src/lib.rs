@@ -105,7 +105,9 @@ mod spark_error_sql;
 pub use spark_error_sql::{spark_runtime_fragment, spark_sql_error, sql_context as spark_sql_context};
 mod spark_protobuf;
 
-pub use spark_ailake::ailake_vector_search;
+pub use spark_ailake::{
+    AilakeReadOptions, AilakeWriteOptions, ailake_vector_search, parse_ailake_query_vector,
+};
 mod spark_arg_types;
 mod spark_array;
 mod spark_avg;
@@ -11760,7 +11762,15 @@ pub fn user_error_message(error: &DataFusionError) -> String {
         );
     }
     if let Some(name) = between(&text, "Invalid function '", "'") {
-        if ["range", "collations", "sql_keywords", "python_worker_logs"].contains(&name.to_ascii_lowercase().as_str()) {
+        if [
+            "range",
+            "collations",
+            "sql_keywords",
+            "python_worker_logs",
+            "ailake_search",
+        ]
+        .contains(&name.to_ascii_lowercase().as_str())
+        {
             return format!(
                 "[NOT_A_SCALAR_FUNCTION] `{name}` appears as a scalar expression here, but the function was defined as a table function. Please update the query to move the function call into the FROM clause, or redefine `{name}` as a scalar function instead. SQLSTATE: 42887"
             );
@@ -19065,6 +19075,12 @@ impl NativeSession {
                 &python_worker_logging,
             ))),
         );
+        context.register_udtf(
+            "ailake_search",
+            Arc::new(spark_ailake::AilakeSearchTableFunction::new(
+                context.runtime_env(),
+            )),
+        );
         context.register_udaf(AggregateUDF::new_from_impl(
             spark_variant::SchemaOfVariantAggFunction::new(),
         ));
@@ -20996,11 +21012,43 @@ impl NativeSession {
         .await
     }
 
-    /// Read an AI-Lake file (Parquet data + embedded HNSW index section).
+    /// Read an AI-Lake file or directory (local or object storage).
     pub async fn read_ailake(&self, path: &str) -> Result<NativeQuery> {
-        let (schema, batches) =
-            spark_ailake::read_ailake_batches(std::path::Path::new(path)).await?;
+        self.read_ailake_with_options(path, &spark_ailake::AilakeReadOptions::default())
+            .await
+    }
+
+    /// Read an AI-Lake file or directory with configurable options (embedding
+    /// column, decoded embeddings, and optional kNN vector search).
+    pub async fn read_ailake_with_options(
+        &self,
+        path: &str,
+        options: &spark_ailake::AilakeReadOptions,
+    ) -> Result<NativeQuery> {
+        let (schema, batches) = spark_ailake::read_ailake_batches_with_options(
+            &self.context.runtime_env(),
+            path,
+            options,
+        )
+        .await?;
         self.read_batches(schema, vec![batches])
+    }
+
+    /// Write pre-collected Arrow batches as an AI-Lake file or directory on
+    /// local disk or object storage with configurable storage/HNSW options.
+    pub async fn write_ailake_batches_with_options(
+        &self,
+        path: &str,
+        batches: &[RecordBatch],
+        options: &spark_ailake::AilakeWriteOptions,
+    ) -> Result<()> {
+        spark_ailake::write_ailake_batches_with_options(
+            &self.context.runtime_env(),
+            path,
+            batches,
+            options,
+        )
+        .await
     }
 
     /// Read an Iceberg table directory (Hadoop-style layout).
@@ -23660,21 +23708,38 @@ impl NativeQuery {
             .await
     }
 
-    /// Write an AI-Lake file: standard Parquet tabular data plus an embedded
-    /// HNSW index over `embedding_column` (List<Float32> or FixedSizeBinary).
+    /// Write an AI-Lake file or directory: standard Parquet tabular data plus an
+    /// embedded HNSW/IVF-PQ index over `embedding_column` (`List<Float32|Float64>`
+    /// or `FixedSizeBinary`), supporting both local paths and object storage.
     pub async fn write_ailake(
         &self,
         path: &str,
         embedding_column: &str,
         metric: &str,
     ) -> Result<Vec<RecordBatch>> {
+        let options = spark_ailake::AilakeWriteOptions {
+            embedding_column: Some(embedding_column.to_owned()),
+            metric: metric.to_owned(),
+            ..Default::default()
+        };
+        self.write_ailake_with_options(path, &options).await
+    }
+
+    /// Write an AI-Lake file or directory with full storage/HNSW options.
+    pub async fn write_ailake_with_options(
+        &self,
+        path: &str,
+        options: &spark_ailake::AilakeWriteOptions,
+    ) -> Result<Vec<RecordBatch>> {
         let batches = self.collect().await?;
-        spark_ailake::write_ailake_batches(
-            std::path::Path::new(path),
+        let runtime = self.0.task_ctx().runtime_env();
+        spark_ailake::write_ailake_batches_with_options(
+            &runtime,
+            path,
             &batches,
-            embedding_column,
-            metric,
-        )?;
+            options,
+        )
+        .await?;
         Ok(batches)
     }
 

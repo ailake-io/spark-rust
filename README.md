@@ -40,10 +40,14 @@ spark = SparkSession.builder.remote("sc://localhost:15002").getOrCreate()
   (batch & streaming), and Spark Declarative Pipelines (all 9 subcommands,
   including AUTO CDC SCD1/SCD2). [Compatibility and known differences](docs/en/compatibility.md#known-differences).
 - **Files, lakehouse formats & object storage**: Parquet, CSV, JSON, ORC, Avro,
-  XML, text, Arrow, **Delta Lake**, **Apache Iceberg** and JDBC on local disk,
-  `s3://`, `gs://`, `abfss://` and `oci://`—with zero Hadoop dependencies.
-  Delta and Iceberg commits on object storage are atomic, and `k=v/` partition
-  directories are auto-discovered on read.
+  XML, text, Arrow, **Delta Lake**, **Apache Iceberg**, **AI-Lake** (vector
+  Parquet + embedded HNSW/IVF-PQ index via `format("ailake")` read/write with
+  `embeddingColumn`/`metric`/`precision`/`hnswM`/`hnswEfConstruction`/
+  `includeEmbeddings`/`queryVector` options and the `ailake_search(...)` SQL
+  kNN table function across local and object-storage multi-file directories)
+  and JDBC on local disk, `s3://`, `gs://`, `abfss://` and `oci://`—with zero
+  Hadoop dependencies. Delta and Iceberg commits on object storage are atomic,
+  and `k=v/` partition directories are auto-discovered on read.
 - **Structured Streaming**: watermarks, tumbling/sliding/session windows,
   stream-stream joins (inner/outer/semi, including compositions with
   `dropDuplicates` and watermarked windowed `append` aggregations), Python
