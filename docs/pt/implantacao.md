@@ -121,7 +121,7 @@ Todos os formatos, Delta e Iceberg são lidos e gravados ali. Commits Delta e
 Iceberg usam as gravações condicionais do storage (S3 `If-None-Match`, GCS
 `ifGenerationMatch=0`, Azure `If-None-Match`), então gravadores concorrentes na
 mesma tabela nunca perdem um commit. Validado contra S3 (moto, floci,
-SeaweedFS), Azure (Azurite, floci-az, inclusive namespace hierárquico) e GCS
+SeaweedFS, MinIO), Azure (Azurite, floci-az, inclusive namespace hierárquico) e GCS
 (floci-gcp); os emuladores de GCS ignoram a pré-condição, então commits
 concorrentes no GCS foram conferidos só pelo código do cliente.
 
@@ -172,9 +172,9 @@ local, NFSv4).
   Sem eles as portas não têm autenticação: escutam em 127.0.0.1 por padrão, o
   Docker Compose as mantém na rede interna e o manifesto Kubernetes as
   restringe com NetworkPolicy.
-- UDFs Java/Scala enviadas aos workers são assinadas (HMAC) com
-  `SPARK_RUST_CLUSTER_SECRET` (ou `SPARK_RUST_TOKEN`); sem segredo o cluster
-  as recusa.
+- UDFs Java/Scala e `mapInPandas` Python distribuído (`PythonMapPartitionsExec`)
+  enviados aos workers são assinados (HMAC) com `SPARK_RUST_CLUSTER_SECRET` (ou
+  `SPARK_RUST_TOKEN`); sem segredo o cluster os recusa.
 - Usuários: dê a cada pessoa um token próprio (aba Users) com um perfil, em
   vez de compartilhar o `SPARK_RUST_TOKEN`. Quem não é administrador recebe
   sessões Spark Connect restritas (sem UDFs, paths ou artefatos), então só
@@ -213,7 +213,7 @@ local, NFSv4).
 | `SPARK_RUST_CONNECT_ADDR` | connect | endereço de escuta (padrão `127.0.0.1:15002`) |
 | `SPARK_RUST_MASTER` | connect | `sr://host:7077` para rodar no cluster |
 | `SPARK_RUST_TOKEN` | todos | token bearer (UI, APIs, Connect) e segredo padrão do cluster |
-| `SPARK_RUST_CLUSTER_SECRET` | todos | chave que assina UDFs JVM enviadas aos workers |
+| `SPARK_RUST_CLUSTER_SECRET` | todos | chave que assina UDFs JVM e `mapInPandas` distribuído enviados aos workers |
 | `SPARK_RUST_CLUSTER_TLS_CERT`, `_KEY`, `_CA` | todos | TLS mútuo do cluster (arquivos PEM) |
 | `SPARK_RUST_TLS_CERT`, `SPARK_RUST_TLS_KEY` | connect | certificado e chave TLS (PEM) |
 | `SPARK_RUST_HOME` / `--data-dir` | master | estado de catálogo, jobs e pipelines |
@@ -236,6 +236,7 @@ local, NFSv4).
 | `SPARK_RUST_PYTHON_EXECUTABLE` | connect, worker | Python usado nas UDFs Python |
 | `SPARK_RUST_AVRO_SCHEMA_CA_CERT` | connect | certificado CA PEM adicional para `avroSchemaUrl` HTTPS (também lê `SSL_CERT_FILE`) |
 | `SPARK_RUST_PYSPARK_HASH_PROFILE` | connect, worker | perfil de hash CPython do `engine-rdd` (`auto`, `siphash13`, `siphash24`) |
+| `SPARK_RUST_CARTESIAN_SPILL_BYTES` | connect, worker | limiar de spill em disco por tarefa do `cartesian` RDD Python em bytes (padrão `4194304`) |
 | `SPARK_RUST_EXECUTOR_TIMEOUT_SECS` | master | tempo limite de heartbeat para declarar um worker morto e reescalonar tarefas (padrão 180) |
 | `SPARK_RUST_EXPIRE_DEAD_EXECUTOR_SECS` | master | intervalo de varredura de workers mortos (padrão 15) |
 | `SPARK_RUST_EXECUTOR_HEARTBEAT_SECS` | worker | intervalo de heartbeat do worker para o master (padrão 60) |
@@ -253,11 +254,13 @@ local, NFSv4).
   de líder ativo, e informar `commitId` (ou `spark.rust.write.commitId`)
   habilita o protocolo em duas fases com fencing de lease do
   `WriteCommitLedger`: lock exclusivo com lease e geração (`O_CREAT|O_EXCL`
-  local / `PutMode::Create` em object store), renovação condicional de lease
-  (`renew_lease`), manifesto `.pending.json` gravado antes da publicação,
-  revalidação de lease antes de cada arquivo promovido e criação exclusiva de
-  `<commit_id>.json`, impedindo que um escritor lento cujo lease expirou
-  publique sobre a nova tentativa e limpando arquivos órfãos após queda.
+  local / `PutMode::Create` em object store), heartbeat automático de lease
+  durante staging/backup/promoção/commit, manifesto `.pending.json` em fases
+  (`BackingUp`/`Promoting`) com preservação segura de backup em falha de
+  restauração de overwrite, promoção não-destrutiva (`If-None-Match: *` /
+  `hard_link`), criação exclusiva de `<commit_id>.json` (registrando `files` e
+  `success_files`), limpeza cercada sem corrida validada ao vivo em MinIO
+  `s3://` e recuperação idempotente de `_SUCCESS`.
   Consultas que já devolviam linhas falham e o cliente repete. Um
   master parado com SIGTERM antes termina as consultas em execução.
 - Código com `SparkContext`/RDD não tem forma Spark Connect; veja

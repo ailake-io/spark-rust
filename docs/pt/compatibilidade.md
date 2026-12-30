@@ -72,7 +72,7 @@ Arquivos Parquet pré-gerados em disco (4 arquivos `fact` de 1,25M linhas + `dim
 
 Como ler:
 
-- O spark-rust (`--release` com Thin LTO, commit `4be1e08`) foi o mais rápido em **14 de 14 consultas** frente tanto ao Apache Spark 4.3.0 (**1,28×** até **20,57×** em Top-N sobre Parquet e **16,08×** em join 5M × 1,7M) quanto ao DuckDB 2.0.1 (**10 de 10** em `range()` e **4 de 4** em Parquet — **1,08×** a **4,20×**, incluindo escrita Parquet 5M Snappy em **115,1 ms**, **2,95× mais rápido** que o DuckDB 2.0.1), consumindo **8,7× menos RAM** que o Spark (`276 MB` vs. `2.398 MB`) e **1,7× menos** que o DuckDB 2.0.1 (`462 MB`).
+- O spark-rust (`--release` com Thin LTO, release `v1.0.0`) foi o mais rápido em **14 de 14 consultas** frente tanto ao Apache Spark 4.3.0 (**1,28×** até **20,57×** em Top-N sobre Parquet e **16,08×** em join 5M × 1,7M) quanto ao DuckDB 2.0.1 (**10 de 10** em `range()` e **4 de 4** em Parquet — **1,08×** a **4,20×**, incluindo escrita Parquet 5M Snappy em **115,1 ms**, **2,95× mais rápido** que o DuckDB 2.0.1), consumindo **8,7× menos RAM** que o Spark (`276 MB` vs. `2.398 MB`) e **1,7× menos** que o DuckDB 2.0.1 (`462 MB`).
 - Os números do spark-rust incluem a ida e volta do Spark Connect e a
   transferência Arrow; Spark e DuckDB rodaram no próprio processo.
 - É um notebook com dados gerados: use para ordem de grandeza, não como

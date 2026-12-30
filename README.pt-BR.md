@@ -26,9 +26,10 @@ spark = SparkSession.builder.remote("sc://localhost:15002").getOrCreate()
 
 - **Spark SQL e DataFrames (compatibilidade com o Spark 4.3.0)** sobre Apache
   DataFusion e Apache Arrow: aritmética e overflow ANSI, decimais, datas/
-  timestamps e fusos, janelas, geradores e `LATERAL` (decorrelacionado + cache
-  limitado de fallback), JSON/XML, arrays/maps/structs, collations Unicode
-  (ICU4X), Avro (todos os 6 codecs, `avroSchema`/`avroSchemaUrl` via
+  timestamps e fusos, janelas, subconsultas `IN`/`NOT IN` multi-valor (SQL
+  3VL), geradores e `LATERAL` (decorrelacionado + subconsultas aninhadas +
+  cache limitado de fallback), JSON/XML, arrays/maps/structs, collations
+  Unicode (ICU4X), Avro (todos os 6 codecs, `avroSchema`/`avroSchemaUrl` via
   HTTP/HTTPS/`file:`, leitura particionada em `s3://`, bytes exatos de
   `to_avro`), Protobuf (incluindo `Any` e Google Well-Known Types), sketches
   (HLL, Theta, Tuple, KLL) e nomes de coluna e classes de erro iguais aos do
@@ -37,8 +38,8 @@ spark = SparkSession.builder.remote("sc://localhost:15002").getOrCreate()
   (`ReattachExecute`/`ReleaseExecute`), `sameSemantics` canônico e
   `semanticHash` determinístico entre processos,
   `addArtifacts`, análise de schema, comandos de catálogo, Python Data Source
-  API (leitura e escrita) e Spark Declarative Pipelines (todos os 9 subcomandos,
-  incluindo AUTO CDC SCD1/SCD2). [Compatibilidade e pendências](docs/pt/compatibilidade.md#diferenças-conhecidas).
+  API (batch e streaming) e Spark Declarative Pipelines (todos os 9
+  subcomandos, incluindo AUTO CDC SCD1/SCD2). [Compatibilidade e diferenças conhecidas](docs/pt/compatibilidade.md#diferenças-conhecidas).
 - **Arquivos, formatos lakehouse e object storage**: Parquet, CSV, JSON, ORC,
   Avro, XML, texto, Arrow, **Delta Lake**, **Apache Iceberg** e JDBC em disco
   local, `s3://`, `gs://`, `abfss://` e `oci://` — sem dependências Hadoop.
@@ -47,9 +48,9 @@ spark = SparkSession.builder.remote("sc://localhost:15002").getOrCreate()
 - **Structured Streaming**: watermarks, janelas tumbling/sliding/session,
   stream-stream joins (inner/outer/semi, inclusive compostos com
   `dropDuplicates` e agregações com janela e watermark em modo `append`),
-  Python `DataSource.streamReader` com offsets em checkpoint e checkpoints
-  resilientes a queda em disco local e object storage (`s3://`, `gs://`,
-  `abfss://`).
+  Python `DataSource.streamReader` com offsets em checkpoint e retomada
+  resiliente de `commit(end)` pendente após queda, e checkpoints resilientes a
+  queda em disco local e object storage (`s3://`, `gs://`, `abfss://`).
 - **MLlib, GraphX e workers Python**:
   - **MLlib**: treinamento em streaming e paralelo por partição
     (`LinearRegression` via TSQR ponderado com `weightCol`, `KMeans`,
@@ -66,16 +67,18 @@ spark = SparkSession.builder.remote("sc://localhost:15002").getOrCreate()
     `PythonMapPartitionsExec` (com codecs Ballista assinados por HMAC-SHA256 e
     fatiamento de partições globais, validado com `SIGKILL` de worker em
     cluster multi-host), `applyInPandas`, UDTFs e `python/spark_rust_rdd.py`
-    (com `cartesian` distribuído, `saveAsTextFile` com 1 arquivo por partição
-    em local/object storage e todos os 7 codecs, e perfil de hash configurável
-    via `SPARK_RUST_PYSPARK_HASH_PROFILE`).
+    (com `cartesian` distribuído com spill em disco, `saveAsTextFile` em
+    streaming com 1 arquivo por partição em local/object storage nos 7 codecs
+    e limpeza sob cancelamento abrupto, além de perfil de hash configurável via
+    `SPARK_RUST_PYSPARK_HASH_PROFILE`).
 - **Cluster e alta disponibilidade**: master + workers (Apache Ballista),
   shuffle via Arrow Flight, failover de líder, retentativa de escrita em staging
   com `WriteCommitLedger` em duas fases com fencing de lease (locks exclusivos
-  com renovação condicional, bloqueio de escritor expirado, recuperação de
-  órfãos na janela de queda e coordenação de retentativas concorrentes) e
-  manifestos Docker Compose e Kubernetes prontos — sem YARN, Hadoop ou
-  ZooKeeper.
+  com heartbeat automático durante staging/backup/promoção/commit, recuperação
+  de overwrite em fases `BackingUp`/`Promoting`, preservação segura de backup,
+  limpeza cercada sem corrida validada ao vivo em MinIO `s3://` e recuperação
+  idempotente de `_SUCCESS`) e manifestos Docker Compose e Kubernetes prontos —
+  sem YARN, Hadoop ou ZooKeeper.
 - **Plataforma lakehouse**: Unity Catalog (grants, grupos, owners, row filters,
   column masks, linhagem, tokens pessoais e perfis `admin`/`writer`/`reader`),
   pipelines declarativos no estilo Lakeflow com expectations e CDC, jobs em DAG
@@ -101,26 +104,31 @@ Spark e DuckDB rodaram no próprio processo:
 
 | Consulta | Spark 4.3.0 | spark-rust `v1.0.0` | DuckDB 2.0.1 | vs. Spark | vs. DuckDB |
 |---|---:|---:|---:|---:|---:|
-| agregação, 10M linhas | 158 ms | **28 ms** | 32 ms | **5,7×** | **1,2×** |
-| `GROUP BY` 1.000 chaves, 10M linhas | 220 ms | **42 ms** | 121 ms | **5,3×** | **2,9×** |
-| `GROUP BY` 1M chaves, 10M linhas | 1.290 ms | **209 ms** | 587 ms | **6,2×** | **2,8×** |
-| join 5M × 1,7M | 1.078 ms | **67 ms** | 232 ms | **16,1×** | **3,5×** |
-| ordenação 10M, `LIMIT 5` | 284 ms | **35 ms** | 146 ms | **8,2×** | **4,2×** |
-| `concat` + `LIKE` em strings, 5M linhas | 308 ms | **86 ms** | 304 ms | **3,6×** | **3,6×** |
-| Parquet filtro + `GROUP BY` 1k chaves, 5M linhas | 298 ms | **36 ms** | 40 ms | **8,2×** | **1,1×** |
-| Parquet join 5M × 100k + agregação | 253 ms | **49 ms** | 65 ms | **5,2×** | **1,3×** |
-| Parquet ordenação 5M, `LIMIT 10` | 242 ms | **12 ms** | 33 ms | **20,6×** | **2,8×** |
-| escrita Parquet 5M linhas (Snappy) | 544 ms | **115 ms** | 340 ms | **4,7×** | **3,0×** |
-| **Pico RSS (`VmHWM`, suíte completa)** | 2.398 MB | **276 MB** | 462 MB | **8,7× menos** | **1,7× menos** |
+| agregação, 10M linhas | 158,3 ms | **27,8 ms** | 32,4 ms | **5,7×** | **1,2×** |
+| `GROUP BY` 1.000 chaves, 10M linhas | 219,7 ms | **41,9 ms** | 121,2 ms | **5,3×** | **2,9×** |
+| `GROUP BY` 1M chaves, 10M linhas | 1.290,1 ms | **208,7 ms** | 586,9 ms | **6,2×** | **2,8×** |
+| join 5M × 1,7M | 1.078,3 ms | **67,0 ms** | 231,7 ms | **16,1×** | **3,5×** |
+| `count(DISTINCT)`, 10M linhas | 249,5 ms | **67,2 ms** | 231,0 ms | **3,7×** | **3,4×** |
+| ordenação 10M, `LIMIT 5` | 284,1 ms | **34,8 ms** | 146,2 ms | **8,2×** | **4,2×** |
+| janela `row_number()`, 2M linhas | 302,6 ms | **147,3 ms** | 179,2 ms | **2,1×** | **1,2×** |
+| `concat` + `LIKE` em strings, 5M linhas | 307,5 ms | **85,5 ms** | 304,1 ms | **3,6×** | **3,6×** |
+| CTE + filtro, 20M linhas | 72,3 ms | **45,5 ms** | 130,2 ms | **1,6×** | **2,9×** |
+| agregação, 50M linhas | 114,7 ms | **89,8 ms** | 132,7 ms | **1,3×** | **1,5×** |
+| Parquet filtro + `GROUP BY` 1k chaves, 5M linhas | 297,9 ms | **36,4 ms** | 39,5 ms | **8,2×** | **1,1×** |
+| Parquet join 5M × 100k + agregação | 252,7 ms | **49,0 ms** | 64,9 ms | **5,2×** | **1,3×** |
+| Parquet ordenação 5M, `LIMIT 10` | 242,4 ms | **11,8 ms** | 33,2 ms | **20,6×** | **2,8×** |
+| escrita Parquet 5M linhas (Snappy) | 543,8 ms | **115,1 ms** | 339,7 ms | **4,7×** | **3,0×** |
+| **Pico RSS (`VmHWM`, suíte completa)** | 2.397,8 MB | **276,0 MB** | 462,3 MB | **8,7× menos** | **1,7× menos** |
 
 - Mais rápido em **14 das 14 consultas** frente a **ambos** Apache Spark 4.3.0
-  (de 1,3× até 20,6×) e DuckDB 2.0.1 (**10 de 10** sobre `range()` e **4 de 4**
-  sobre Parquet, de 1,1× até 4,2×), mesmo incluindo toda a ida e volta
+  (de 1,28× até 20,57×) e DuckDB 2.0.1 (**10 de 10** sobre `range()` e **4 de 4**
+  sobre Parquet, de 1,08× até 4,20×), mesmo incluindo toda a ida e volta
   cliente-servidor do Spark Connect gRPC+Arrow.
 - Consome **8,7× menos memória** que o Apache Spark 4.3.0 e **1,7× menos** que
   o DuckDB 2.0.1.
-- Tabelas completas das 14 consultas, metodologia e ressalvas:
-  [compatibilidade e benchmarks](docs/pt/compatibilidade.md).
+- Metodologia completa, matriz de validação (**655/655** testes Rust em 91
+  suítes + MinIO, Ballista e diferenciais ao vivo contra Spark 4.3.0) e
+  ressalvas: [compatibilidade e benchmarks](docs/pt/compatibilidade.md).
 
 ## Início rápido
 
@@ -163,7 +171,7 @@ Registros de auditoria por função e inventários ficam em
 [`compat/spark-4.3.0/`](compat/spark-4.3.0/SOURCES.md) e
 [`docs/roadmap.md`](docs/roadmap.md).
 
-## Diferenças arquiteturais aceitas
+## Diferenças arquiteturais aceitas e escopo documentado
 
 - **RDD / `SparkContext`**: o protocolo Spark Connect não inclui APIs RDD;
   `python/spark_rust_rdd.py` cobre a superfície comum sobre DataFrames e os
@@ -177,4 +185,17 @@ Registros de auditoria por função e inventários ficam em
   4.3.0, com um caso-limite conhecido entre ICU4J e ICU4X
   (`UNICODE_AI COUNT(DISTINCT)` 28 no Spark vs. 27 no ICU4X pela inconsistência
   interna do ICU4J em `"ss"` vs. `"ß"`) e possíveis nuances de tabela ICU fora
-  da matriz auditada ([detalhes](docs/pt/compatibilidade.md)).
+  da matriz auditada.
+- **Triggers de Structured Streaming**: os triggers `Continuous` e `RealTime`
+  executam sobre o loop de microbatch (o próprio Real-Time Mode do Spark 4.3.0
+  restringe-se a Kafka).
+- **Estimadores secundários de MLlib**: `LinearRegression` (com `weightCol`),
+  `KMeans` e `NaiveBayes` treinam em streaming paralelo por partição; demais
+  estimadores secundários ainda coletam partições no driver.
+- **`Overwrite` local sem ledger e texto remoto em cluster**: sem `commitId`, o
+  `Overwrite` local usa dois `rename`s POSIX (com rollback em erro no segundo
+  rename) sob `unsafe_code = "forbid"` — use `commitId` (`WriteCommitLedger`)
+  para atomicidade tolerante a queda. Em cluster, texto remoto em modo linha
+  ainda passa pelo driver. Veja
+  [compatibilidade e diferenças conhecidas](docs/pt/compatibilidade.md#diferenças-conhecidas)
+  para os detalhes completos.

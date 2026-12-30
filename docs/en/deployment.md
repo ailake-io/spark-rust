@@ -120,8 +120,8 @@ Credentials and endpoints come from the standard variables on every node:
 All formats, Delta and Iceberg are read and written there. Delta and Iceberg
 commits use the store's conditional writes (S3 `If-None-Match`, GCS
 `ifGenerationMatch=0`, Azure `If-None-Match`), so concurrent writers to one
-table never lose a commit. Validated against S3 (moto, floci, SeaweedFS), Azure
-(Azurite, floci-az, including hierarchical namespaces) and GCS (floci-gcp); the
+table never lose a commit. Validated against S3 (moto, floci, SeaweedFS,
+MinIO), Azure (Azurite, floci-az, including hierarchical namespaces) and GCS (floci-gcp); the
 GCS emulators ignore the precondition, so concurrent GCS commits were checked
 only by reading the client code.
 
@@ -170,9 +170,9 @@ The lock needs a filesystem with working `flock` (local disks, NFSv4).
   Without them the ports have no authentication: they listen on 127.0.0.1 by
   default, Docker Compose keeps them on its internal network and the
   Kubernetes manifest restricts them with a NetworkPolicy.
-- Java/Scala UDFs sent to workers are HMAC-signed with
-  `SPARK_RUST_CLUSTER_SECRET` (or `SPARK_RUST_TOKEN`); without a secret the
-  cluster refuses them.
+- Java/Scala UDFs and distributed Python `mapInPandas` (`PythonMapPartitionsExec`)
+  sent to workers are HMAC-signed with `SPARK_RUST_CLUSTER_SECRET` (or
+  `SPARK_RUST_TOKEN`); without a secret the cluster refuses them.
 - Users: give people their own token (Users tab) with a profile instead of
   sharing `SPARK_RUST_TOKEN`. Non-administrators get restricted Spark
   Connect sessions (no UDFs, file paths or artifacts), so only
@@ -210,7 +210,7 @@ The lock needs a filesystem with working `flock` (local disks, NFSv4).
 | `SPARK_RUST_CONNECT_ADDR` | connect | listen address (default `127.0.0.1:15002`) |
 | `SPARK_RUST_MASTER` | connect | `sr://host:7077` to run on a cluster |
 | `SPARK_RUST_TOKEN` | all | bearer token (UI, APIs, Connect) and default cluster secret |
-| `SPARK_RUST_CLUSTER_SECRET` | all | key that signs JVM UDFs sent to workers |
+| `SPARK_RUST_CLUSTER_SECRET` | all | key that signs JVM UDFs and distributed `mapInPandas` sent to workers |
 | `SPARK_RUST_CLUSTER_TLS_CERT`, `_KEY`, `_CA` | all | cluster mutual TLS (PEM files) |
 | `SPARK_RUST_TLS_CERT`, `SPARK_RUST_TLS_KEY` | connect | TLS certificate and key (PEM) |
 | `SPARK_RUST_HOME` / `--data-dir` | master | catalog, jobs and pipelines state |
@@ -233,6 +233,7 @@ The lock needs a filesystem with working `flock` (local disks, NFSv4).
 | `SPARK_RUST_PYTHON_EXECUTABLE` | connect, worker | Python used for Python UDFs |
 | `SPARK_RUST_AVRO_SCHEMA_CA_CERT` | connect | additional PEM root CA certificate for HTTPS `avroSchemaUrl` (also honors `SSL_CERT_FILE`) |
 | `SPARK_RUST_PYSPARK_HASH_PROFILE` | connect, worker | CPython hash profile for `engine-rdd` (`auto`, `siphash13`, `siphash24`) |
+| `SPARK_RUST_CARTESIAN_SPILL_BYTES` | connect, worker | per-task spill threshold in bytes for Python RDD `cartesian` (default `4194304`) |
 | `SPARK_RUST_EXECUTOR_TIMEOUT_SECS` | master | heartbeat timeout before marking a worker dead and rescheduling tasks (default 180) |
 | `SPARK_RUST_EXPIRE_DEAD_EXECUTOR_SECS` | master | dead-worker sweep interval in seconds (default 15) |
 | `SPARK_RUST_EXECUTOR_HEARTBEAT_SECS` | worker | worker-to-master heartbeat interval in seconds (default 60) |
@@ -250,11 +251,14 @@ The lock needs a filesystem with working `flock` (local disks, NFSv4).
   active-leader cache, and supplying `commitId` (or
   `spark.rust.write.commitId`) enables the two-phase lease-fenced
   `WriteCommitLedger`: generation-stamped exclusive lease locks
-  (`O_CREAT|O_EXCL` locally / `PutMode::Create` on object storage),
-  conditional lease renewal (`renew_lease`), `.pending.json` intent manifests
-  recorded before publishing, active lease verification before every promoted
-  file, and atomic exclusive creation of `<commit_id>.json`, fencing slow
-  writers whose lease expired and cleaning up orphaned files after crashes.
+  (`O_CREAT|O_EXCL` locally / `PutMode::Create` on object storage), automatic
+  lease heartbeat across staging/backup/promotion/commit, phased
+  `BackingUp`/`Promoting` `.pending.json` manifests with safe backup
+  preservation on overwrite restore failures, non-overwriting file promotion
+  (`If-None-Match: *` / `hard_link`), atomic exclusive creation of
+  `<commit_id>.json` (recording both committed `files` and `success_files`),
+  race-free fenced cleanup verified live on MinIO `s3://`, and idempotent
+  `_SUCCESS` recovery.
   Queries that were already streaming rows fail and must be retried by the
   client. A master stopped with SIGTERM first finishes its running queries.
 - `SparkContext`/RDD code has no Spark Connect form; see

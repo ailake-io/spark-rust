@@ -72,7 +72,7 @@ Pre-generated Parquet files on disk (four 1.25M-row `fact` files + one 100k-row 
 
 How to read it:
 
-- spark-rust (`--release` with Thin LTO, commit `4be1e08`) was fastest on **14 of 14 queries** against both Apache Spark 4.3.0 (**1.28×** up to **20.57×** on Parquet Top-N and **16.08×** on join 5M × 1.7M) and DuckDB 2.0.1 (**10 of 10** over `range()` and **4 of 4** over Parquet — **1.08×** to **4.20×**, including 5M-row Snappy Parquet write in **115.1 ms**, **2.95× faster** than DuckDB 2.0.1), while using **8.7× less RAM** than Spark (`276 MB` vs. `2,398 MB`) and **1.7× less** than DuckDB 2.0.1 (`462 MB`).
+- spark-rust (`--release` with Thin LTO, release `v1.0.0`) was fastest on **14 of 14 queries** against both Apache Spark 4.3.0 (**1.28×** up to **20.57×** on Parquet Top-N and **16.08×** on join 5M × 1.7M) and DuckDB 2.0.1 (**10 of 10** over `range()` and **4 of 4** over Parquet — **1.08×** to **4.20×**, including 5M-row Snappy Parquet write in **115.1 ms**, **2.95× faster** than DuckDB 2.0.1), while using **8.7× less RAM** than Spark (`276 MB` vs. `2,398 MB`) and **1.7× less** than DuckDB 2.0.1 (`462 MB`).
 - Spark Connect adds a round trip and Arrow transfer to spark-rust's numbers;
   Spark and DuckDB ran in-process.
 - This is one laptop and generated data: use it for orders of magnitude, not
