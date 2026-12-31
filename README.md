@@ -2,6 +2,11 @@
 
 # spark-rust `v1.0.0`
 
+[![Release](https://img.shields.io/github/v/release/ailake-io/spark-rust)](https://github.com/ailake-io/spark-rust/releases/tag/v1.0.0)
+[![CI (Linux)](https://github.com/ailake-io/spark-rust/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/ailake-io/spark-rust/actions/workflows/ci.yml)
+[![Platform](https://img.shields.io/badge/platform-Linux%20x86__64%20%7C%20aarch64-blue)](#quick-start-linux-x86_64--aarch64)
+[![License](https://img.shields.io/badge/license-Apache--2.0-green)](#license)
+
 A high-performance, **Apache Spark 4.3.0–compatible** data engine written in
 Rust, with **no JVM required**. Existing Spark clients connect to it over
 **Spark Connect** and get the same results, types, errors and column names as
@@ -132,7 +137,7 @@ gRPC + Arrow** client-server round trip, while Spark and DuckDB ran in-process:
 
 ## Quick start (Linux `x86_64` / `aarch64`)
 
-### Install
+### 1. Install the server
 
 **Option 1 — Apache Spark–style distribution (`curl | bash` or tarball):**
 
@@ -140,20 +145,23 @@ gRPC + Arrow** client-server round trip, while Spark and DuckDB ran in-process:
 curl -fsSL https://raw.githubusercontent.com/ailake-io/spark-rust/main/deploy/install.sh | bash
 ```
 
-Installs into `~/.local/share/spark-rust` (`bin/`, `sbin/`, `conf/`,
-`kubernetes/`, `docker/`, `python/spark_rust_rdd.py`) and links `spark-rust`,
-`spark-rust-master`, `spark-rust-worker` and `spark-rust-connect` into
-`~/.local/bin`. Package offline via `deploy/package.sh` or build from source
-via `deploy/install.sh --from-source`.
+Downloads the verified [v1.0.0 release](https://github.com/ailake-io/spark-rust/releases/tag/v1.0.0)
+(SHA-256 checked), installs into `~/.local/share/spark-rust` (`bin/`, `sbin/`,
+`conf/`, `kubernetes/`, `docker/`, `python/spark_rust_rdd.py`) and symlinks
+`spark-rust`, `spark-rust-master`, `spark-rust-worker` and `spark-rust-connect`
+into `~/.local/bin` (make sure `~/.local/bin` is on your `PATH`). To uninstall,
+run `deploy/install.sh --uninstall`.
 
-**Option 2 — Python package (`pip install spark-rust`, like `pip install pyspark`):**
+**Option 2 — Python package (`pip install`, like `pip install pyspark`):**
 
 ```bash
-deploy/build-wheel.sh
-pip install dist/spark_rust-1.0.0-py3-none-manylinux_*_x86_64.whl
+pip install "pyspark[connect]>=4.0.0,<4.4.0" pyarrow pandas cloudpickle
+pip install "https://github.com/ailake-io/spark-rust/releases/download/v1.0.0/spark_rust-1.0.0-py3-none-manylinux_2_39_$(uname -m).whl"
 ```
 
-**Option 3 — Published multi-arch Docker image (`linux/amd64` + `linux/arm64`, GHCR):**
+*(From a local checkout, you can also build the wheel via `deploy/build-wheel.sh`.)*
+
+**Option 3 — Multi-arch Docker image (`linux/amd64` + `linux/arm64`, GHCR):**
 
 ```bash
 docker pull ghcr.io/ailake-io/spark-rust:1.0.0
@@ -161,48 +169,113 @@ docker run --rm -p 15002:15002 -e SPARK_RUST_CONNECT_ADDR=0.0.0.0:15002 \
   ghcr.io/ailake-io/spark-rust:1.0.0 connect
 ```
 
-All three distribution artifacts (Linux tarballs, Python wheels and the multi-arch
-`ghcr.io/ailake-io/spark-rust` container image) are built and published automatically
-by `.github/workflows/release.yml` on `v*` tags. Prebuilt Linux tarballs and
-PEP 600 wheels (`manylinux_2_39_<arch>`) target Linux distributions with
-`glibc >= 2.39` (e.g., Ubuntu 24.04+, Debian 13+, Fedora 40+); on older Linux
-distributions, use the Docker image or `deploy/install.sh --from-source`.
+**Option 4 — Build from source** (Rust stable + C toolchain, no JDK):
 
-### Run in all 3 Spark deployment modes
+```bash
+git clone https://github.com/ailake-io/spark-rust.git
+cd spark-rust
+cargo build --release -p spark-rust     # or: deploy/install.sh --from-source
+```
+
+> **Linux compatibility note:** Prebuilt tarballs and PEP 600 wheels
+> (`manylinux_2_39_<arch>`) target Linux distributions with `glibc >= 2.39`
+> (Ubuntu 24.04+, Debian 13+, Fedora 40+). On older Linux distributions, use
+> the Docker image or `deploy/install.sh --from-source`.
+
+### 2. Install a Spark Connect 4.x client
+
+Any Spark Connect 4.x client works (PySpark, `pyspark-client`, Scala/Java):
+
+```bash
+pip install "pyspark[connect]>=4.0.0,<4.4.0" pyarrow pandas cloudpickle
+```
+
+Always finish Python scripts with `spark.stop()` to avoid gRPC shutdown hangs
+on newer Python/grpcio versions.
+
+### 3. Run in all 3 Spark deployment modes
 
 1. **Single-node (`local`)** — single process, zero cluster setup:
    ```bash
    spark-rust start-connect-server               # Spark Connect on 127.0.0.1:15002
+   spark-rust stop-connect-server
    ```
    ```python
+   # With the spark-rust Python package (auto-starts local Connect + RDD support):
    import spark_rust
    spark = spark_rust.connect(mode="local", rdd=True)
+   spark.sql("SELECT 40 + 2 AS answer").show()
+   spark.stop()
    ```
 
-2. **Standalone distributed cluster (`master` + `worker`s)** — one or many machines:
+2. **Standalone distributed cluster (`master` + `worker`s)** — 1 or many machines:
    ```bash
-   spark-rust start-all                          # local master (:7077, UI :8080) + worker + Connect
+   # All-in-one local cluster (master :7077, Web UI :8080, worker, Connect :15002):
+   spark-rust start-all
    spark-rust status
    spark-rust stop-all
+
+   # Multi-machine cluster:
+   # Node 1 (master):
+   SPARK_RUST_MASTER_ADVERTISE_HOST=10.0.0.1 spark-rust start-master --host 0.0.0.0
+   # Nodes 2..N (workers):
+   spark-rust start-worker 10.0.0.1:7077 --bind 0.0.0.0
+   # Connect gateway:
+   SPARK_RUST_MASTER=sr://10.0.0.1:7077 SPARK_RUST_CONNECT_ADDR=0.0.0.0:15002 \
+     spark-rust start-connect-server
    ```
    ```python
    import spark_rust
    spark = spark_rust.connect(mode="standalone", workers=2)   # managed local cluster
-   # or connect to a multi-machine cluster:
+   # or connect to a remote cluster:
    # spark = spark_rust.connect("sc://10.0.0.3:15002/;use_ssl=true;token=...")
    ```
 
 3. **Kubernetes (`k8s`)** — native Deployment + worker StatefulSet (or Docker Compose):
    ```bash
-   spark-rust k8s deploy --workers 4 --image ghcr.io/ailake-io/spark-rust:v1.0.0
+   spark-rust k8s deploy --workers 4 --image ghcr.io/ailake-io/spark-rust:1.0.0
+   spark-rust k8s scale 6
    spark-rust k8s status
    spark-rust k8s port-forward                   # Connect :15002 + Web UI :8080
+   spark-rust k8s delete
    ```
    ```python
    import spark_rust
    spark = spark_rust.connect(mode="k8s", namespace="default")
    ```
-   *(Docker Compose alternative: `deploy/docker/build.sh && SPARK_RUST_TOKEN=... docker compose -f deploy/docker/compose.yaml up`.)*
+   *(Docker Compose alternative with master + 2 workers + Connect + S3 SeaweedFS — no local build required:
+   `SPARK_RUST_TOKEN=$(openssl rand -hex 24) docker compose -f deploy/docker/compose.yaml up`.)*
+
+### 4. Common tasks (Storage, Lakehouse, AI-Lake, UDFs & Security)
+
+- **Object storage (`s3://`, `gs://`, `abfss://`, `oci://`)**: set standard
+  environment variables on every node — no Hadoop JARs needed:
+  ```bash
+  export AWS_ACCESS_KEY_ID=... AWS_SECRET_ACCESS_KEY=... AWS_REGION=us-east-1
+  # Optional for MinIO / SeaweedFS / S3-compatible endpoints:
+  export AWS_ENDPOINT=http://127.0.0.1:9000 AWS_ALLOW_HTTP=true
+  # GCS / Azure: GOOGLE_SERVICE_ACCOUNT=/path/key.json or AZURE_STORAGE_ACCOUNT_NAME + AZURE_STORAGE_ACCOUNT_KEY
+  ```
+- **Delta Lake, Iceberg & AI-Lake vector search**:
+  ```python
+  df.write.format("delta").mode("overwrite").save("s3://bucket/orders_delta")
+  spark.read.format("iceberg").load("s3://bucket/orders_iceberg").show()
+
+  # AI-Lake vector Parquet + HNSW/IVF-PQ index:
+  docs_df.write.format("ailake").option("embeddingColumn", "vec").option("metric", "cosine").save("/data/docs.ailake")
+  spark.sql("SELECT id, _score FROM ailake_search('/data/docs.ailake', array(0.1, 0.2, 0.3), 5)").show()
+  ```
+- **Python UDFs, `mapInPandas` & RDD**: point the server (and workers) to a
+  Python environment containing `pyarrow`, `pandas`, `cloudpickle` and `py4j`:
+  ```bash
+  export SPARK_RUST_PYTHON_EXECUTABLE=/path/to/venv/bin/python
+  export SPARK_HOME=/path/to/spark-4.3.0        # optional when pyspark is installed in the venv
+  ```
+- **Authentication & TLS**:
+  - `SPARK_RUST_TOKEN` — bearer token protecting Connect (`:15002`) and Web UI/API (`:8080`).
+  - `SPARK_RUST_TLS_CERT` / `SPARK_RUST_TLS_KEY` — enable TLS on Connect (`sc://host:15002/;use_ssl=true;token=...`).
+  - `SPARK_RUST_CLUSTER_SECRET` — HMAC signing key for distributed `mapInPandas` on multi-node clusters.
+  - Full list of environment variables and HA/TLS setup: [deployment guide](docs/en/deployment.md).
 
 ## Documentation
 
@@ -254,3 +327,7 @@ Per-function audit logs and inventories live in
   per-partition tasks with asynchronous epoch-barrier checkpointing (and native
   Kafka support) for `Continuous` and `RealTime` Structured Streaming triggers
   beyond the current micro-batch execution loop.
+
+## License
+
+Licensed under the **Apache License, Version 2.0**.
