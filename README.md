@@ -110,7 +110,7 @@ gRPC + Arrow** client-server round trip, while Spark and DuckDB ran in-process:
 | Query | Spark 4.3.0 | spark-rust `v1.0.0` | DuckDB 2.0.1 | vs. Spark | vs. DuckDB |
 |---|---:|---:|---:|---:|---:|
 | aggregate, 10M rows | 158.3 ms | **27.8 ms** | 32.4 ms | **5.7×** | **1.2×** |
-| `GROUP BY` 1,000 keys, 10M rows | 219.7 ms | **41.9 ms** | 121.2 ms | **5.3×** | **2.9×** |
+| `GROUP BY` 1,000 keys, 10M rows | 219.7 ms | **41.9 ms** | 121.2 ms | **5.2×** | **2.9×** |
 | `GROUP BY` 1M keys, 10M rows | 1,290.1 ms | **208.7 ms** | 586.9 ms | **6.2×** | **2.8×** |
 | join 5M × 1.7M | 1,078.3 ms | **67.0 ms** | 231.7 ms | **16.1×** | **3.5×** |
 | `count(DISTINCT)`, 10M rows | 249.5 ms | **67.2 ms** | 231.0 ms | **3.7×** | **3.4×** |
@@ -131,7 +131,7 @@ gRPC + Arrow** client-server round trip, while Spark and DuckDB ran in-process:
   gRPC+Arrow client-server round trip.
 - **8.7× lower peak memory** than Apache Spark 4.3.0 and **1.7× lower** than
   DuckDB 2.0.1.
-- Full methodology, validation matrix (**655/655** Rust tests across 91 suites
+- Full methodology, reproducible script ([`tools/bench/run_benchmark.py`](tools/bench/run_benchmark.py) / [`tools/bench/run.sh`](tools/bench/run.sh)), validation matrix (**655/655** Rust tests across 91 suites
   + live MinIO, Ballista and Spark 4.3.0 differential suites) and caveats:
   [compatibility and benchmarks](docs/en/compatibility.md).
 
@@ -304,11 +304,9 @@ Per-function audit logs and inventories live in
   logical plans rather than Catalyst/JVM codegen, and queries without
   `ORDER BY` use spark-rust's own deterministic row ordering.
 - **Unicode collations**: backed by ICU4X (Spark uses ICU4J); all 20 audited
-  locales/collations and 14 expressions match Spark 4.3.0, with one known
-  ICU4J vs. ICU4X edge case (`UNICODE_AI COUNT(DISTINCT)` 28 in Spark vs. 27
-  in ICU4X due to ICU4J's internal key/compare mismatch on `"ss"` vs. `"ß"`)
-  and possible minor ICU table differences outside the audited matrix
-  ([details](docs/en/compatibility.md)).
+  locales/collations, `UNICODE_AI COUNT(DISTINCT)` (`28/28`), and all 14
+  expressions match Spark 4.3.0, with possible minor ICU data version nuances
+  outside the audited matrix ([details](docs/en/compatibility.md)).
 
 ## Next steps (`v1.1+`)
 

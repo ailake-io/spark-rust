@@ -345,7 +345,115 @@ fn java_double_text(value: f64) -> String {
 
 fn parse_json_node(text: &str) -> std::result::Result<Node, String> {
     let value = serde_json::from_str::<Value>(text).map_err(|error| error.to_string())?;
+    check_no_duplicate_json_keys(text)?;
     json_node(value)
+}
+
+/// Validates that no JSON object in `text` (already known to be valid JSON)
+/// contains duplicate keys, matching Spark 4.3.0's `parse_json` behavior.
+fn check_no_duplicate_json_keys(text: &str) -> std::result::Result<(), String> {
+    use std::collections::HashSet;
+
+    let bytes = text.as_bytes();
+    let mut i = 0;
+
+    fn skip_ws(bytes: &[u8], i: &mut usize) {
+        while *i < bytes.len() && matches!(bytes[*i], b' ' | b'\t' | b'\r' | b'\n') {
+            *i += 1;
+        }
+    }
+
+    fn read_string(text: &str, bytes: &[u8], i: &mut usize) -> std::result::Result<String, String> {
+        let start = *i;
+        *i += 1; // opening '"'
+        while *i < bytes.len() {
+            match bytes[*i] {
+                b'\\' => *i += 2,
+                b'"' => {
+                    *i += 1;
+                    return serde_json::from_str::<String>(&text[start..*i])
+                        .map_err(|e| e.to_string());
+                }
+                _ => *i += 1,
+            }
+        }
+        Err("unterminated JSON string".to_owned())
+    }
+
+    fn walk(text: &str, bytes: &[u8], i: &mut usize) -> std::result::Result<(), String> {
+        skip_ws(bytes, i);
+        if *i >= bytes.len() {
+            return Ok(());
+        }
+        match bytes[*i] {
+            b'{' => {
+                *i += 1;
+                let mut seen: HashSet<String> = HashSet::new();
+                skip_ws(bytes, i);
+                if *i < bytes.len() && bytes[*i] == b'}' {
+                    *i += 1;
+                    return Ok(());
+                }
+                while *i < bytes.len() {
+                    skip_ws(bytes, i);
+                    let key = read_string(text, bytes, i)?;
+                    if !seen.insert(key.clone()) {
+                        return Err(format!("Duplicate key '{key}' in JSON object"));
+                    }
+                    skip_ws(bytes, i);
+                    if *i < bytes.len() && bytes[*i] == b':' {
+                        *i += 1;
+                    }
+                    walk(text, bytes, i)?;
+                    skip_ws(bytes, i);
+                    if *i < bytes.len() && bytes[*i] == b',' {
+                        *i += 1;
+                        continue;
+                    }
+                    if *i < bytes.len() && bytes[*i] == b'}' {
+                        *i += 1;
+                    }
+                    break;
+                }
+                Ok(())
+            }
+            b'[' => {
+                *i += 1;
+                skip_ws(bytes, i);
+                if *i < bytes.len() && bytes[*i] == b']' {
+                    *i += 1;
+                    return Ok(());
+                }
+                while *i < bytes.len() {
+                    walk(text, bytes, i)?;
+                    skip_ws(bytes, i);
+                    if *i < bytes.len() && bytes[*i] == b',' {
+                        *i += 1;
+                        continue;
+                    }
+                    if *i < bytes.len() && bytes[*i] == b']' {
+                        *i += 1;
+                    }
+                    break;
+                }
+                Ok(())
+            }
+            b'"' => {
+                let _ = read_string(text, bytes, i)?;
+                Ok(())
+            }
+            _ => {
+                while *i < bytes.len()
+                    && !matches!(bytes[*i], b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n')
+                {
+                    *i += 1;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    walk(text, bytes, &mut i)
 }
 
 fn json_node(value: Value) -> std::result::Result<Node, String> {
@@ -361,7 +469,6 @@ fn json_node(value: Value) -> std::result::Result<Node, String> {
                 .collect::<std::result::Result<_, _>>()?,
         ),
         Value::Object(map) => {
-            // ponytail: serde_json keeps the last duplicate key; Spark rejects duplicates.
             let mut fields = map
                 .into_iter()
                 .map(|(key, value)| Ok((key, json_node(value)?)))
@@ -1049,10 +1156,11 @@ pub(crate) enum VariantOp {
     TryArrayAppend,
     Get,
     TryGet,
+    Raw,
 }
 
 impl VariantOp {
-    pub(crate) const ALL: [Self; 17] = [
+    pub(crate) const ALL: [Self; 18] = [
         Self::ParseJson,
         Self::TryParseJson,
         Self::IsVariantNull,
@@ -1070,6 +1178,7 @@ impl VariantOp {
         Self::TryArrayAppend,
         Self::Get,
         Self::TryGet,
+        Self::Raw,
     ];
 
     fn name(self) -> &'static str {
@@ -1092,6 +1201,8 @@ impl VariantOp {
             Self::TryArrayAppend => "try_variant_array_append",
             Self::Get => "variant_get",
             Self::TryGet => "try_variant_get",
+            // Internal constructor used when binding VARIANT values in LATERAL table functions.
+            Self::Raw => "spark_variant_raw",
         }
     }
 
@@ -1161,6 +1272,7 @@ impl ScalarUDFImpl for VariantFunction {
             Set | TrySet => (3, 4),
             Insert | TryInsert | ArrayAppend | TryArrayAppend => (3, 3),
             Get | TryGet => (2, 3),
+            Raw => (2, 2),
         };
         if arity < min || arity > max {
             return plan_err!("{} does not accept {arity} arguments", self.name());
@@ -1297,6 +1409,31 @@ impl VariantFunction {
                     })
                     .collect::<Result<_>>()?;
                 Ok(variant_array(encoded))
+            }
+            Raw => {
+                let meta_arr = datafusion::arrow::compute::cast(&arrays[0], &DataType::Binary)?;
+                let val_arr = datafusion::arrow::compute::cast(&arrays[1], &DataType::Binary)?;
+                let meta = meta_arr.as_binary::<i32>();
+                let val = val_arr.as_binary::<i32>();
+                let mut metadata = BinaryBuilder::with_capacity(rows, rows * 8);
+                let mut value = BinaryBuilder::with_capacity(rows, rows * 16);
+                let mut nulls = datafusion::arrow::array::NullBufferBuilder::new(rows);
+                for row in 0..rows {
+                    if meta.is_null(row) || val.is_null(row) {
+                        metadata.append_value([]);
+                        value.append_value([]);
+                        nulls.append_null();
+                    } else {
+                        metadata.append_value(meta.value(row));
+                        value.append_value(val.value(row));
+                        nulls.append_non_null();
+                    }
+                }
+                Ok(Arc::new(StructArray::try_new(
+                    variant_fields(),
+                    vec![Arc::new(metadata.finish()), Arc::new(value.finish())],
+                    nulls.finish(),
+                )?))
             }
             IsVariantNull => Ok(Arc::new(
                 variant_input(&arrays[0])?

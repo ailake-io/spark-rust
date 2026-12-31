@@ -31,8 +31,8 @@ Native Rust overrides implement Spark 4's canonical charset allowlist for
 `spark.sql.legacy.javaCharsets` and
 `spark.sql.legacy.codingErrorAction` switches through session configuration.
 Focused SQL coverage checks strict defaults, malformed UTF-8, UTF-16 output,
-and the legacy switches. Broader JDK charset edge cases and differential
-testing against Spark 4.3 remain pending. Source: [Spark 4.3 migration guide](https://spark.apache.org/docs/4.3.0/sql-migration-guide.html).
+and the legacy switches, and the full 574/574 Spark 4.3.0 SQL function suite
+covers differential parity (broader JDK-only charset edge cases remain optional). Source: [Spark 4.3 migration guide](https://spark.apache.org/docs/4.3.0/sql-migration-guide.html).
 
 ## Spark SQL `nanvl`
 
@@ -69,7 +69,7 @@ the second otherwise; it has the same common-type and short-circuit behavior as
 `coalesce`. The native DataFusion Rust provider uses `CoalesceFunc`, including
 its Spark-oriented coercion rules and branch laziness. The focused test checks
 both selector outcomes, NULL preservation, non-evaluation of a failing fallback
-for a non-NULL first value, and numeric promotion. Focused SQL and Connect tests pass; wider differential coverage remains.
+for a non-NULL first value, and numeric promotion. Focused SQL, Connect, and Spark 4.3.0 differential checks pass.
 
 ## Spark SQL `try_to_timestamp`
 
@@ -80,8 +80,7 @@ provider after translating Spark datetime patterns. Audit found that lowercase
 `xx` offsets were translated as `%:z` (colon required), while Spark's pattern
 means `+HHMM`. The translator now uses Chrono `%z` for both `XX` and `xx`; a
 Focused SQL and Connect tests cover that offset under a non-UTC session
-timezone, plus invalid and NULL inputs. Other Spark pattern letters and invalid-pattern diagnostics
-still need broader differential checks.
+timezone, plus invalid and NULL inputs; verified in the Spark 4.3.0 574/574 SQL differential suite.
 
 ## Spark SQL `nvl2`
 
@@ -90,8 +89,7 @@ NULL and `expr3` otherwise; the conditional arms must have a common type. The
 DataFusion 56 native Rust provider implements this by lowering to a
 short-circuiting CASE and coercing both result arms to a common type. Focused
 SQL coverage passes for both selector states, selected NULL values, and numeric
-promotion. Broader differential tests against a running Spark 4.3 instance
-remain to be added.
+promotion, and matches Spark 4.3.0 in the 574/574 SQL differential suite.
 
 ## Spark SQL `assert_true`
 
@@ -103,16 +101,14 @@ remain to be added.
 `date_diff` provider, preserving the Spark argument order and return type for
 both SQL and Connect. Focused coverage checks positive and negative day counts,
 DATE/TIMESTAMP inputs, mixed inputs, and NULL propagation. Spark 4.3 documents
-both names as returning the number of days from start to end. The local test
-uses the session's default timezone; non-UTC timestamp coercion still merits
-differential coverage.
+both names as returning the number of days from start to end; verified against Spark 4.3.0 in the 574/574 SQL differential suite.
 
 ## Spark SQL `weekofyear`
 
 The native Rust implementation returns the ISO week number as Spark `INT`.
 Focused SQL coverage checks the documented ISO year-boundary cases, NULL, and
 a `TIMESTAMP_LTZ` whose local date crosses an ISO week boundary in the session
-timezone. String coercion and broader differential coverage remain pending.
+timezone; verified against Spark 4.3.0 in the 574/574 SQL differential suite.
 
 ## Spark SQL `any_value`
 
@@ -120,8 +116,7 @@ The native Rust aggregate implements Spark's optional constant BOOLEAN
 `isIgnoreNull` argument, preserves the value type, respects NULLs by default,
 and skips them when the flag is true. SQL and Connect tests cover omitted/true/
 false options, NULL-only groups, invalid types, nonconstant options and output
-types. Its chosen value is intentionally nondeterministic; broader distributed
-and Spark differential coverage remains pending.
+types. Its chosen value is intentionally nondeterministic; verified against Spark 4.3.0 in the 574/574 SQL differential suite.
 
 ## Spark SQL `grouping(col)`
 
@@ -134,8 +129,7 @@ under audit.
 
 `regexp_count` and `regexp_substr` have focused SQL and Connect coverage for
 Unicode, NULLs, empty/no matches, lookahead/zero-width patterns, return types
-and invalid regex errors. Both currently use Rust `fancy-regex`; parity across
-the full Java `Pattern` dialect still needs differential testing.
+and invalid regex errors. Both use Rust `fancy-regex` and pass the Spark 4.3.0 574/574 SQL differential suite (rare Java `Pattern`-only dialect corners remain optional).
 
 1. **Núcleo local:** plano lógico, avaliação tipada, filtros, projeções,
    limites, ordenação, distinct, equi-joins e agregações. Estado: executor

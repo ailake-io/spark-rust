@@ -4825,7 +4825,7 @@ impl ConnectSession {
                 if !output_mode.eq_ignore_ascii_case("update") {
                     let mode = if output_mode.eq_ignore_ascii_case("complete") { "Complete" } else { "Append" };
                     return Err(ConnectError::UnsupportedPlan(format!(
-                        "[STREAMING_REAL_TIME_MODE.OUTPUT_MODE_NOT_SUPPORTED] Streaming real-time mode has the following limitation: The output mode {mode} is not supported. To work around this limitation, set the output mode to Update. In the future, Append may be supported. SQLSTATE: 0A000"
+                        "[_JVM_EXCEPTION:org.apache.spark.sql.AnalysisException] [STREAMING_REAL_TIME_MODE.OUTPUT_MODE_NOT_SUPPORTED] Streaming real-time mode has the following limitation: The output mode {mode} is not supported. To work around this limitation, set the output mode to Update. In the future, Append may be supported. SQLSTATE: 0A000"
                     )));
                 }
                 // Real-time mode reads only Kafka, which this engine has no

@@ -18589,6 +18589,16 @@ impl NativeSession {
         }
     }
 
+    /// Clear all join-side aliases and USING key redirects after top-level planning.
+    pub fn clear_join_aliases(&self) {
+        if let Ok(mut aliases) = self.join_side_aliases.lock() {
+            aliases.clear();
+        }
+        if let Ok(mut redirects) = self.join_key_redirects.lock() {
+            redirects.clear();
+        }
+    }
+
     /// A snapshot of the session state (functions, catalogs, config).
     pub fn state_snapshot(&self) -> datafusion::execution::SessionState {
         self.context.state()
@@ -19169,6 +19179,9 @@ impl NativeSession {
         context.register_udf(ScalarUDF::new_from_impl(spark_dialect::NegateFunction::new(true)));
         context.register_udf(ScalarUDF::new_from_impl(
             spark_cast_rules::DecimalCastFunction::new(),
+        ));
+        context.register_udf(ScalarUDF::new_from_impl(
+            spark_cast_rules::DecimalToInt64WrapFunction::new(),
         ));
         context.register_udf(ScalarUDF::new_from_impl(spark_not_operand::NotOperandFunction::new()));
         context.register_udf(ScalarUDF::new_from_impl(spark_overflow::IntervalFunction::micros()));
@@ -22139,6 +22152,8 @@ impl NativeSession {
         if !query.to_ascii_lowercase().contains("lateral") {
             return self.sql_normalized(query).await;
         }
+        let variant_rewritten = spark_variant_rewrite::rewrite_lateral_variant_explode(query);
+        let query = variant_rewritten.as_deref().unwrap_or(query);
         // Spark's decorrelation first where DataFusion's own refuses the
         // shape or loses a count's empty groups (aggregates, LIMIT).
         if spark_lateral::split(query).is_some_and(|lateral| lateral.aggregates_or_limits()) {
@@ -22306,7 +22321,51 @@ impl NativeSession {
             // An empty left side still runs the subquery once (on NULLs, the
             // missing row id) for the output schema.
             for row in 0..left_batch.num_rows().max(1) {
-                let Some((bound, used)) = lateral.bind(&left_columns, &left_name, row) else {
+                let literal_for = |col_idx: usize| -> Option<String> {
+                    if left_batch.num_rows() == 0 {
+                        return Some("CAST(NULL AS VARIANT)".to_owned());
+                    }
+                    let col = left_batch.column(col_idx);
+                    if col.is_null(row) {
+                        return Some(if spark_variant::is_variant_type(col.data_type()) {
+                            "CAST(NULL AS VARIANT)".to_owned()
+                        } else {
+                            "NULL".to_owned()
+                        });
+                    }
+                    if spark_variant::is_variant_type(col.data_type()) {
+                        let s = col.as_any().downcast_ref::<datafusion::arrow::array::StructArray>()?;
+                        let meta = s.column(0).as_any().downcast_ref::<datafusion::arrow::array::BinaryArray>()?.value(row);
+                        let val = s.column(1).as_any().downcast_ref::<datafusion::arrow::array::BinaryArray>()?.value(row);
+                        let to_hex = |bytes: &[u8]| -> String {
+                            let mut h = String::with_capacity(bytes.len() * 2);
+                            for b in bytes {
+                                use std::fmt::Write;
+                                let _ = write!(&mut h, "{b:02X}");
+                            }
+                            h
+                        };
+                        return Some(format!(
+                            "spark_variant_raw(X'{}', X'{}')",
+                            to_hex(meta),
+                            to_hex(val)
+                        ));
+                    }
+                    let scalar = ScalarValue::try_from_array(col, row).ok()?;
+                    match scalar {
+                        ScalarValue::Utf8(Some(s)) | ScalarValue::LargeUtf8(Some(s)) => {
+                            Some(format!("'{}'", s.replace('\'', "''")))
+                        }
+                        ScalarValue::Int64(Some(v)) => Some(v.to_string()),
+                        ScalarValue::Int32(Some(v)) => Some(v.to_string()),
+                        ScalarValue::Float64(Some(v)) if v.is_finite() => Some(v.to_string()),
+                        ScalarValue::Boolean(Some(v)) => Some(v.to_string()),
+                        _ => None,
+                    }
+                };
+                let Some((bound, used)) =
+                    lateral.bind_with_table_fn_literals(&left_columns, &left_name, row, &literal_for)
+                else {
                     return Ok(None);
                 };
                 let key = if left_batch.num_rows() == 0 {
@@ -22943,11 +23002,11 @@ impl NativeQuery {
                 }
                 // A Connect join-side qualifier outside that join's output:
                 // the plain column.
-                if column
-                    .relation
-                    .as_ref()
-                    .is_some_and(|relation| relation.table().starts_with("__spark_join_"))
-                {
+                if column.relation.as_ref().is_some_and(|relation| {
+                    let table = relation.table();
+                    table.starts_with("__spark_join_")
+                        || table.starts_with("__spark_connect_join_")
+                }) {
                     let plain = datafusion::common::Column::new_unqualified(column.name.clone());
                     return Ok(Transformed::yes(self.resolve_nested_columns(Expr::Column(plain))?));
                 }
@@ -23261,6 +23320,13 @@ impl NativeQuery {
                 "SortWithinPartitions requires at least one sort expression".into(),
             ));
         }
+        let expressions = expressions
+            .into_iter()
+            .map(|mut sort| {
+                sort.expr = self.resolve_nested_columns(sort.expr)?;
+                Ok(sort)
+            })
+            .collect::<Result<Vec<_>>>()?;
         let (state, input) = self.0.clone().into_parts();
         let plan = sort_within_partitions::Node::into_plan(input, expressions);
         Ok(Self(datafusion::dataframe::DataFrame::new(state, plan)))

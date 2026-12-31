@@ -189,26 +189,30 @@ import os
 import struct
 import sys
 
-_original_stdout = sys.stdout
-_original_dunder_stdout = sys.__stdout__
-_saved_stdout_fd = os.dup(1)
-def restore_worker_stdout():
-    global _saved_stdout_fd
-    if _saved_stdout_fd is None:
-        return
-    saved_fd = _saved_stdout_fd
-    os.dup2(saved_fd, 1)
-    _saved_stdout_fd = None
-    try:
-        os.close(saved_fd)
-    finally:
-        sys.stdout = _original_stdout
-        sys.__stdout__ = _original_dunder_stdout
-
-atexit.register(restore_worker_stdout)
-os.dup2(2, 1)
-sys.stdout = sys.stderr
-sys.__stdout__ = sys.stderr
+_in_server = globals().get("_SPARK_RUST_SERVER", False)
+if not _in_server:
+    _original_stdout = sys.stdout
+    _original_dunder_stdout = sys.__stdout__
+    _saved_stdout_fd = os.dup(1)
+    def restore_worker_stdout():
+        global _saved_stdout_fd
+        if _saved_stdout_fd is None:
+            return
+        saved_fd = _saved_stdout_fd
+        os.dup2(saved_fd, 1)
+        _saved_stdout_fd = None
+        try:
+            os.close(saved_fd)
+        finally:
+            sys.stdout = _original_stdout
+            sys.__stdout__ = _original_dunder_stdout
+    atexit.register(restore_worker_stdout)
+    os.dup2(2, 1)
+    sys.stdout = sys.stderr
+    sys.__stdout__ = sys.stderr
+else:
+    def restore_worker_stdout():
+        pass
 
 expected = sys.argv[1]
 max_bytes = int(sys.argv[2])
@@ -226,15 +230,24 @@ except ImportError as error:
     raise RuntimeError("PyArrow is required for Spark Connect Arrow/Pandas UDFs (eval types 101, 200, and 202); install pyarrow in the configured Python worker environment") from error
 
 command_hex = sys.stdin.buffer.readline().rstrip(b"\n")
-function, _return_type = cloudpickle.loads(bytes.fromhex(command_hex.decode("ascii")))
-
-# Keyword arguments: the last len(names) inputs are passed by name.
-_kwarg_names = [n for n in os.environ.get("SPARK_RUST_UDF_KWARGS", "").split(",") if n]
-if _kwarg_names:
-    _positional_function = function
-    def function(*args, _f=_positional_function, _names=_kwarg_names):
-        split = len(args) - len(_names)
-        return _f(*args[:split], **dict(zip(_names, args[split:])))
+_func_cache = globals().get("_SPARK_RUST_FUNC_CACHE")
+_kwarg_env = os.environ.get("SPARK_RUST_UDF_KWARGS", "")
+_cache_key = (command_hex, _kwarg_env)
+if _func_cache is not None and _cache_key in _func_cache:
+    function = _func_cache[_cache_key]
+else:
+    function, _return_type = cloudpickle.loads(bytes.fromhex(command_hex.decode("ascii")))
+    # Keyword arguments: the last len(names) inputs are passed by name.
+    _kwarg_names = [n for n in _kwarg_env.split(",") if n]
+    if _kwarg_names:
+        _positional_function = function
+        def function(*args, _f=_positional_function, _names=_kwarg_names):
+            split = len(args) - len(_names)
+            return _f(*args[:split], **dict(zip(_names, args[split:])))
+    if _func_cache is not None:
+        if len(_func_cache) >= 32:
+            _func_cache.clear()
+        _func_cache[_cache_key] = function
 
 def read_blob(stream):
     header = stream.read(8)
@@ -407,18 +420,61 @@ try:
             result_array = pa.array(result, type=output_type)
         if result_array is not None and len(result_array) != table.num_rows:
             raise ValueError(f"SQL_SCALAR_ARROW_UDF returned {len(result_array)} rows for {table.num_rows} input rows")
-    elif eval_type == 101:
-        # SQL_ARROW_BATCHED_UDF uses Arrow for transport, but keeps ordinary
-        # Python UDF call semantics: invoke the callable once per input row.
-        results = []
+    elif eval_type in (100, 101):
+        # Row-at-a-time Python UDF (`@udf` / `SQL_ARROW_BATCHED_UDF`) over
+        # Arrow IPC transport. Use fast C-level `to_pylist()` + tight list
+        # comprehension when input/output types are plain primitives.
+        def _is_plain_type(dt):
+            return not (
+                pa.types.is_nested(dt)
+                or pa.types.is_dictionary(dt)
+            )
+
+        all_plain_in = all(_is_plain_type(f.type) for f in table.schema)
+        plain_out = _is_plain_type(output_type)
         with contextlib.redirect_stdout(sys.stderr):
-            for row_index in range(table.num_rows):
-                results.append(_user_call(function, *[
-                    from_arrow_input(column[row_index], table.schema.field(index).type)
-                    for index, column in enumerate(table.columns)
-                ]))
-        normalized = [normalize_output(result, output_type) for result in results]
-        result_array = pa.array(normalized, type=output_type, from_pandas=False)
+            if all_plain_in:
+                cols = [col.to_pylist() for col in table.columns]
+                try:
+                    if len(cols) == 0:
+                        results = [function() for _ in range(table.num_rows)]
+                    elif len(cols) == 1:
+                        results = [function(x) for x in cols[0]]
+                    elif len(cols) == 2:
+                        results = [function(a, b) for a, b in zip(cols[0], cols[1])]
+                    else:
+                        results = [function(*row) for row in zip(*cols)]
+                except Exception as error:
+                    error._spark_rust_user = True
+                    raise
+            else:
+                results = []
+                for row_index in range(table.num_rows):
+                    results.append(_user_call(function, *[
+                        from_arrow_input(column[row_index], table.schema.field(index).type)
+                        for index, column in enumerate(table.columns)
+                    ]))
+        if plain_out:
+            try:
+                result_array = pa.array(results, type=output_type, from_pandas=False)
+            except (pa.ArrowInvalid, pa.ArrowTypeError, TypeError, ValueError):
+                if eval_type == 100 and (pa.types.is_string(output_type) or pa.types.is_large_string(output_type)):
+                    coerced = [None if v is None else (v if isinstance(v, str) else str(v)) for v in results]
+                    result_array = pa.array(coerced, type=output_type, from_pandas=False)
+                elif eval_type == 100 and pa.types.is_integer(output_type):
+                    coerced = [v if (isinstance(v, int) and not isinstance(v, bool)) else None for v in results]
+                    result_array = pa.array(coerced, type=output_type, from_pandas=False)
+                elif eval_type == 100 and pa.types.is_floating(output_type):
+                    coerced = [float(v) if (isinstance(v, (int, float)) and not isinstance(v, bool)) else None for v in results]
+                    result_array = pa.array(coerced, type=output_type, from_pandas=False)
+                elif eval_type == 100 and pa.types.is_boolean(output_type):
+                    coerced = [v if isinstance(v, bool) else None for v in results]
+                    result_array = pa.array(coerced, type=output_type, from_pandas=False)
+                else:
+                    raise
+        else:
+            normalized = [normalize_output(result, output_type) for result in results]
+            result_array = pa.array(normalized, type=output_type, from_pandas=False)
     else:
         raise RuntimeError(f"unsupported Arrow Python UDF eval type {eval_type}")
     result_batch = pa.RecordBatch.from_arrays([result_array], schema=output_schema)
@@ -1312,18 +1368,19 @@ impl ScalarUDFImpl for PythonUdfFunction {
             .map(|value| value.clone().into_array(row_count))
             .collect::<Result<Vec<_>>>()?;
 
-        if self.eval_type == 101 || self.eval_type == 200 || self.eval_type == 250 {
-            if !is_arrow_batch_compatible(&self.output_type)
-                || arrays
-                    .iter()
-                    .any(|array| !is_arrow_batch_compatible(array.data_type()))
-            {
+        let arrow_native = self.eval_type == 101 || self.eval_type == 200 || self.eval_type == 250;
+        let arrow_eligible = is_arrow_batch_compatible(&self.output_type)
+            && arrays
+                .iter()
+                .all(|array| is_arrow_batch_compatible(array.data_type()));
+        if arrow_native || (self.eval_type == 100 && arrow_eligible) {
+            if !arrow_eligible {
                 return Err(DataFusionError::Execution(format!(
                     "Python Arrow/Pandas UDF {} supports primitive Arrow types, nested lists/structs, and maps with simple scalar keys only",
                     self.name
                 )));
             }
-            let output = run_arrow_python_batches(
+            match run_arrow_python_batches(
                 &self.name,
                 &self.command,
                 &self.python_version,
@@ -1332,13 +1389,23 @@ impl ScalarUDFImpl for PythonUdfFunction {
                 &self.output_type,
                 &arrays,
                 row_count,
-            )?;
-            if scalar_result {
-                return Ok(ColumnarValue::Scalar(ScalarValue::try_from_array(
-                    &output, 0,
-                )?));
+            ) {
+                Ok(output) => {
+                    if scalar_result {
+                        return Ok(ColumnarValue::Scalar(ScalarValue::try_from_array(
+                            &output, 0,
+                        )?));
+                    }
+                    return Ok(ColumnarValue::Array(output));
+                }
+                Err(err)
+                    if self.eval_type == 100
+                        && err.to_string().contains("PyArrow is required") =>
+                {
+                    // Fall back to the JSON worker when PyArrow is unavailable.
+                }
+                Err(err) => return Err(err),
             }
-            return Ok(ColumnarValue::Array(output));
         }
 
         let mut rows = Vec::with_capacity(row_count);
@@ -1749,6 +1816,7 @@ code = compile(script, "<spark-rust-arrow-udf>", "exec")
 out = os.fdopen(os.dup(1), "wb")
 inp = sys.stdin.buffer
 argv = list(sys.argv)
+func_cache = {}
 while True:
     header = inp.read(8)
     if len(header) != 8:
@@ -1760,7 +1828,7 @@ while True:
     sys.__stdout__ = sys.stdout
     sys.argv = list(argv)
     try:
-        exec(code, {"__name__": "__main__"})
+        exec(code, {"__name__": "__main__", "_SPARK_RUST_SERVER": True, "_SPARK_RUST_FUNC_CACHE": func_cache})
         sys.stdout.flush()
         status, payload = 1, captured.getvalue()
     except BaseException:

@@ -1460,17 +1460,17 @@ fn legacy_cast(inner: &Expr, source: &DataType, target: &DataType) -> Option<Exp
     }
     let target_bits = bits(target)?;
     if matches!(source, DataType::Decimal128(..) | DataType::Decimal256(..)) {
-        // Spark's `Decimal.toInt` (and SMALLINT, TINYINT): the BIGINT value,
-        // wrapped. ponytail: past BIGINT's range it is NULL (Spark wraps
-        // the BigInteger).
-        let long = try_cast(inner.clone(), DataType::Int64);
+        // Spark's `Decimal.toLong`/`toInt`/`toShort`/`toByte`: Java's
+        // `BigDecimal.toBigInteger().longValue()` wraps modulo 2^64 in non-ANSI
+        // mode, then narrows via two's-complement wrap for smaller ints.
+        let long = datafusion::logical_expr::ScalarUDF::new_from_impl(
+            DecimalToInt64WrapFunction::new(),
+        )
+        .call(vec![inner.clone()]);
         if target_bits == 64 {
             return Some(long);
         }
-        return Some(try_cast(
-            legacy_cast(&long, &DataType::Int64, target)?,
-            target.clone(),
-        ));
+        return Some(legacy_cast(&long, &DataType::Int64, target)?);
     }
     if let Some(source_bits) = bits(source) {
         if source_bits <= target_bits {
@@ -1536,6 +1536,119 @@ fn legacy_cast(inner: &Expr, source: &DataType, target: &DataType) -> Option<Exp
 /// `spark_decimal_cast(x, precision, scale)`: ANSI DECIMAL -> DECIMAL that
 /// rounds HALF_UP like Spark's `Decimal.changePrecision` and, out of range,
 /// names the input value (Arrow's error shows it already rounded).
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub(crate) struct DecimalToInt64WrapFunction {
+    signature: datafusion::logical_expr::Signature,
+}
+
+impl DecimalToInt64WrapFunction {
+    pub(crate) fn new() -> Self {
+        Self {
+            signature: datafusion::logical_expr::Signature::any(
+                1,
+                datafusion::logical_expr::Volatility::Immutable,
+            ),
+        }
+    }
+}
+
+impl datafusion::logical_expr::ScalarUDFImpl for DecimalToInt64WrapFunction {
+    fn name(&self) -> &str {
+        "spark_decimal_to_int64_wrap"
+    }
+
+    fn signature(&self) -> &datafusion::logical_expr::Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, _: &[DataType]) -> Result<DataType> {
+        Ok(DataType::Int64)
+    }
+
+    fn return_field_from_args(
+        &self,
+        args: datafusion::logical_expr::ReturnFieldArgs,
+    ) -> Result<std::sync::Arc<datafusion::arrow::datatypes::Field>> {
+        let nullable = args.arg_fields.first().is_none_or(|f| f.is_nullable());
+        Ok(std::sync::Arc::new(
+            datafusion::arrow::datatypes::Field::new(self.name(), DataType::Int64, nullable),
+        ))
+    }
+
+    fn invoke_with_args(
+        &self,
+        args: datafusion::logical_expr::ScalarFunctionArgs,
+    ) -> Result<datafusion::logical_expr::ColumnarValue> {
+        use datafusion::arrow::array::{Array, Decimal128Array, Decimal256Array, Int64Array};
+        use datafusion::arrow::datatypes::i256;
+        use datafusion::logical_expr::ColumnarValue;
+
+        let input = args.args[0].to_array(args.number_rows)?;
+        let out: Int64Array = match input.data_type() {
+            DataType::Decimal128(_, scale) => {
+                let scale = *scale;
+                let arr = input
+                    .as_any()
+                    .downcast_ref::<Decimal128Array>()
+                    .expect("Decimal128Array");
+                (0..arr.len())
+                    .map(|row| {
+                        if arr.is_null(row) {
+                            return None;
+                        }
+                        let mut v = arr.value(row);
+                        if scale > 0 {
+                            if scale >= 39 {
+                                v = 0;
+                            } else {
+                                v /= 10_i128.pow(scale as u32);
+                            }
+                        } else if scale < 0 {
+                            for _ in 0..(-scale) {
+                                v = v.wrapping_mul(10);
+                            }
+                        }
+                        Some(v as i64)
+                    })
+                    .collect()
+            }
+            DataType::Decimal256(_, scale) => {
+                let scale = *scale;
+                let arr = input
+                    .as_any()
+                    .downcast_ref::<Decimal256Array>()
+                    .expect("Decimal256Array");
+                let ten = i256::from_i128(10);
+                (0..arr.len())
+                    .map(|row| {
+                        if arr.is_null(row) {
+                            return None;
+                        }
+                        let mut v = arr.value(row);
+                        if scale > 0 {
+                            for _ in 0..scale {
+                                v = v.wrapping_div(ten);
+                            }
+                        } else if scale < 0 {
+                            for _ in 0..(-scale) {
+                                v = v.wrapping_mul(ten);
+                            }
+                        }
+                        let le = v.to_le_bytes();
+                        Some(i64::from_le_bytes([
+                            le[0], le[1], le[2], le[3], le[4], le[5], le[6], le[7],
+                        ]))
+                    })
+                    .collect()
+            }
+            other => {
+                return plan_err!("spark_decimal_to_int64_wrap expects DECIMAL, got {other}");
+            }
+        };
+        Ok(ColumnarValue::Array(std::sync::Arc::new(out)))
+    }
+}
+
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub(crate) struct DecimalCastFunction {
     signature: datafusion::logical_expr::Signature,

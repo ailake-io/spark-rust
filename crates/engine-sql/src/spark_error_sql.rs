@@ -2300,6 +2300,9 @@ fn function_input_error(message: &str, sql: &str, nodes: &Nodes) -> Option<Strin
         }
         _ => start(sql, expr)?,
     };
+    if named.contains(" collate ") {
+        return Some(format!("{message}{};", place(sql, at)));
+    }
     Some(format!(
         "{}{};",
         message

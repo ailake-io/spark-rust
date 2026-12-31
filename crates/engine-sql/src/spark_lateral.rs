@@ -28,6 +28,7 @@ use crate::spark_dialect::SparkDialect;
 pub(crate) const ROW_ID: &str = "__spark_lateral_rid";
 
 /// A top-level lateral join split into its sides.
+#[derive(Clone)]
 pub(crate) struct Lateral {
     statement: Statement,
     /// The query's `WITH` clause, which the sides may read.
@@ -118,7 +119,10 @@ fn lateral_of(factor: &TableFactor) -> Option<(&Query, &Option<sqlparser::ast::T
 /// The first lateral join of the top-level SELECT, if every relation on
 /// its left has a name.
 pub(crate) fn split(sql: &str) -> Option<Lateral> {
-    let statement = parse(sql)?;
+    let mut statement = parse(sql)?;
+    if let Some(select) = top_select(&mut statement) {
+        ensure_from_aliases(&mut select.from);
+    }
     let with = match &statement {
         Statement::Query(query) => query.with.as_ref().map(|with| format!("{with} ")).unwrap_or_default(),
         _ => String::new(),
@@ -287,6 +291,10 @@ impl Lateral {
             }
         }
         let mut subquery = self.subquery.clone();
+        // If the subquery calls a table function (e.g. `variant_explode(j)`)
+        // whose arguments reference an outer column, `TableFunctionImpl` cannot
+        // evaluate scalar subqueries; callers can pass `bind_with_literals` for
+        // those cases.
         let mut binder = Binder {
             aliases: &self.left_aliases,
             bare: false,
@@ -308,6 +316,149 @@ impl Lateral {
         }
         let with = if subquery.with.is_some() { "" } else { self.with.as_str() };
         Some((format!("{with}{subquery}"), binder.used))
+    }
+
+    /// Like [`Self::bind`], except outer column references inside table-function
+    /// arguments (e.g. `FROM variant_explode(j)`) are substituted using
+    /// `literal_for(col_index)` (a SQL literal expression for the current row)
+    /// so `TableFunctionImpl` can evaluate constant arguments directly.
+    pub(crate) fn bind_with_table_fn_literals(
+        &self,
+        columns: &[LeftColumn],
+        left_table: &str,
+        row: usize,
+        literal_for: &dyn Fn(usize) -> Option<String>,
+    ) -> Option<(String, Vec<usize>)> {
+        let mut has_table_fn = false;
+        let _ = sqlparser::ast::Visit::visit(&self.subquery, &mut {
+            struct Check<'a>(&'a mut bool);
+            impl sqlparser::ast::Visitor for Check<'_> {
+                type Break = ();
+                fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
+                    if matches!(factor, TableFactor::Table { args: Some(_), .. }) {
+                        *self.0 = true;
+                    }
+                    ControlFlow::Continue(())
+                }
+            }
+            Check(&mut has_table_fn)
+        });
+        if !has_table_fn {
+            return self.bind(columns, left_table, row);
+        }
+        let mut subquery = self.subquery.clone();
+        let mut used: Vec<usize> = Vec::new();
+        let mut failed = false;
+        let aliases = &self.left_aliases;
+        struct TfBinder<'a> {
+            aliases: &'a [String],
+            columns: &'a [LeftColumn],
+            literal_for: &'a dyn Fn(usize) -> Option<String>,
+            used: &'a mut Vec<usize>,
+            failed: &'a mut bool,
+        }
+        impl TfBinder<'_> {
+            fn resolve_literal(&mut self, alias: Option<&str>, col: &Ident) -> Option<Expr> {
+                let mut found = self.columns.iter().enumerate().filter(|(_, (table, name))| {
+                    name.eq_ignore_ascii_case(&col.value)
+                        && alias.is_none_or(|alias| table.eq_ignore_ascii_case(alias))
+                });
+                let (index, _) = found.next()?;
+                if found.next().is_some() {
+                    *self.failed = true;
+                    return None;
+                }
+                if !self.used.contains(&index) {
+                    self.used.push(index);
+                }
+                let sql_text = (self.literal_for)(index)?;
+                Parser::new(&SparkDialect)
+                    .try_with_sql(&sql_text)
+                    .and_then(|mut p| p.parse_expr())
+                    .ok()
+            }
+        }
+        impl VisitorMut for TfBinder<'_> {
+            type Break = ();
+            fn pre_visit_table_factor(&mut self, factor: &mut TableFactor) -> ControlFlow<()> {
+                let TableFactor::Table {
+                    args: Some(args), ..
+                } = factor
+                else {
+                    return ControlFlow::Continue(());
+                };
+                for arg in &mut args.args {
+                    let expr = match arg {
+                        sqlparser::ast::FunctionArg::Unnamed(
+                            sqlparser::ast::FunctionArgExpr::Expr(e),
+                        )
+                        | sqlparser::ast::FunctionArg::Named {
+                            arg: sqlparser::ast::FunctionArgExpr::Expr(e),
+                            ..
+                        } => e,
+                        _ => continue,
+                    };
+                    let mut inner = |e: &mut Expr| {
+                        match e.clone() {
+                            Expr::CompoundIdentifier(parts) => {
+                                if let [table, col] = parts.as_slice() {
+                                    if let Some(alias) = self
+                                        .aliases
+                                        .iter()
+                                        .find(|a| a.eq_ignore_ascii_case(&table.value))
+                                        .cloned()
+                                    {
+                                        if let Some(lit_expr) =
+                                            self.resolve_literal(Some(&alias), col)
+                                        {
+                                            *e = lit_expr;
+                                        } else {
+                                            *self.failed = true;
+                                        }
+                                    }
+                                }
+                            }
+                            Expr::Identifier(ident) => {
+                                if let Some(lit_expr) = self.resolve_literal(None, &ident) {
+                                    *e = lit_expr;
+                                }
+                            }
+                            _ => {}
+                        }
+                    };
+                    struct ExprRewriter<F>(F);
+                    impl<F: FnMut(&mut Expr)> VisitorMut for ExprRewriter<F> {
+                        type Break = ();
+                        fn post_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<()> {
+                            (self.0)(e);
+                            ControlFlow::Continue(())
+                        }
+                    }
+                    let _ = expr.visit(&mut ExprRewriter(&mut inner));
+                }
+                ControlFlow::Continue(())
+            }
+        }
+        let mut tf_binder = TfBinder {
+            aliases,
+            columns,
+            literal_for,
+            used: &mut used,
+            failed: &mut failed,
+        };
+        let _ = subquery.visit(&mut tf_binder);
+        if failed {
+            return None;
+        }
+        let mut tmp = self.clone();
+        tmp.subquery = subquery;
+        let (sql_text, mut rest_used) = tmp.bind(columns, left_table, row)?;
+        for idx in rest_used.drain(..) {
+            if !used.contains(&idx) {
+                used.push(idx);
+            }
+        }
+        Some((sql_text, used))
     }
 
     /// The query reading `left_table` (left columns stored as

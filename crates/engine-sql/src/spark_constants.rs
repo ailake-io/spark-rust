@@ -1,10 +1,13 @@
 //! Zero-argument Spark functions with a session-constant value: `e()`, the
 //! catalog/namespace functions and the user functions.
 
-use datafusion::arrow::datatypes::DataType;
+use std::sync::Arc;
+
+use datafusion::arrow::datatypes::{DataType, Field};
 use datafusion::common::{Result, ScalarValue};
 use datafusion::logical_expr::{
-    ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility,
+    ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
+    Volatility,
 };
 
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -30,6 +33,16 @@ impl ScalarUDFImpl for ConstantFunction {
 
     fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
         Ok(self.value.data_type())
+    }
+
+    fn return_field_from_args(&self, _args: ReturnFieldArgs) -> Result<Arc<Field>> {
+        // `spark_partition_id()` is always non-nullable INT in Spark 4.3.0.
+        let nullable = self.name != "spark_partition_id";
+        Ok(Arc::new(Field::new(
+            self.name,
+            self.value.data_type(),
+            nullable,
+        )))
     }
 
     fn invoke_with_args(&self, _args: ScalarFunctionArgs) -> Result<ColumnarValue> {

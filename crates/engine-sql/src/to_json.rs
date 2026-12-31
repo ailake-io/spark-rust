@@ -66,16 +66,10 @@ impl ToJsonFunction {
                         "to_json map at {path} has no entries struct"
                     )));
                 };
-                // Top-level map keys of any type are stringified before encoding.
-                if fields.len() != 2
-                    || depth > 0
-                        && !matches!(
-                            fields[0].data_type(),
-                            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
-                        )
-                {
+                // Map keys at any nesting depth are stringified before encoding.
+                if fields.len() != 2 {
                     return Err(DataFusionError::Plan(format!(
-                        "to_json map at {path} requires STRING keys in the local implementation"
+                        "to_json map at {path} requires key and value fields"
                     )));
                 }
                 Self::check_json_type(fields[1].data_type(), &format!("{path}[]"), depth + 1)
@@ -713,71 +707,183 @@ impl ScalarUDFImpl for ToJsonFunction {
 }
 
 /// Spark writes a non-string map key with its `toString`: a struct key
-/// `{1, 2}` becomes `"[1,2]"`, other keys their plain text.
-/// ponytail: only top-level maps; nested non-string keys are rejected at planning.
+/// `{1, 2}` becomes `"[1,2]"`, other keys their plain text. Applied
+/// recursively across structs, lists, and nested maps.
 fn stringify_map_keys(input: ArrayRef) -> Result<ArrayRef> {
+    use datafusion::arrow::array::{
+        FixedSizeListArray, LargeListArray, ListArray, StructArray,
+    };
     use datafusion::arrow::util::display::array_value_to_string;
 
-    let Some(map) = input.as_any().downcast_ref::<MapArray>() else {
-        return Ok(input);
-    };
-    let keys = map.keys();
-    if matches!(
-        keys.data_type(),
-        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
-    ) {
-        return Ok(input);
-    }
-    let text = |array: &ArrayRef, index: usize| -> Result<String> {
-        if array.is_null(index) {
-            return Ok("null".to_string());
-        }
-        Ok(array_value_to_string(array, index)?)
-    };
-    let mut strings = StringBuilder::with_capacity(keys.len(), keys.len() * 8);
-    for index in 0..keys.len() {
-        let key = match keys
-            .as_any()
-            .downcast_ref::<datafusion::arrow::array::StructArray>()
-        {
-            Some(row) => {
-                let parts = row
-                    .columns()
-                    .iter()
-                    .map(|column| text(column, index))
-                    .collect::<Result<Vec<_>>>()?;
-                format!("[{}]", parts.join(","))
+    match input.data_type() {
+        DataType::Map(entries, sorted) => {
+            let map = input
+                .as_any()
+                .downcast_ref::<MapArray>()
+                .expect("MapArray");
+            let keys = map.keys();
+            let values = stringify_map_keys(map.values().clone())?;
+            let keys_already_utf8 = matches!(
+                keys.data_type(),
+                DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+            );
+            if keys_already_utf8 && Arc::ptr_eq(&values, map.values()) {
+                return Ok(input);
             }
-            None => text(keys, index)?,
-        };
-        strings.append_value(key);
+            let new_keys: ArrayRef = if keys_already_utf8 {
+                keys.clone()
+            } else {
+                let text = |array: &ArrayRef, index: usize| -> Result<String> {
+                    if array.is_null(index) {
+                        return Ok("null".to_string());
+                    }
+                    Ok(array_value_to_string(array, index)?)
+                };
+                let mut strings = StringBuilder::with_capacity(keys.len(), keys.len() * 8);
+                for index in 0..keys.len() {
+                    let key = match keys.as_any().downcast_ref::<StructArray>() {
+                        Some(row) => {
+                            let parts = row
+                                .columns()
+                                .iter()
+                                .map(|column| text(column, index))
+                                .collect::<Result<Vec<_>>>()?;
+                            format!("[{}]", parts.join(","))
+                        }
+                        None => text(keys, index)?,
+                    };
+                    strings.append_value(key);
+                }
+                Arc::new(strings.finish())
+            };
+            let DataType::Struct(fields) = entries.data_type() else {
+                unreachable!()
+            };
+            let key_field = if keys_already_utf8 {
+                fields[0].clone()
+            } else {
+                Arc::new(Field::new(fields[0].name(), DataType::Utf8, false))
+            };
+            let val_field = Arc::new(
+                fields[1]
+                    .as_ref()
+                    .clone()
+                    .with_data_type(values.data_type().clone()),
+            );
+            let entry_fields = datafusion::arrow::datatypes::Fields::from(vec![key_field, val_field]);
+            let entries_array =
+                StructArray::try_new(entry_fields.clone(), vec![new_keys, values], None)?;
+            let entries_field = Arc::new(Field::new(
+                entries.name(),
+                DataType::Struct(entry_fields),
+                false,
+            ));
+            Ok(Arc::new(MapArray::try_new(
+                entries_field,
+                map.offsets().clone(),
+                entries_array,
+                map.nulls().cloned(),
+                *sorted,
+            )?))
+        }
+        DataType::Struct(fields) => {
+            let s = input
+                .as_any()
+                .downcast_ref::<StructArray>()
+                .expect("StructArray");
+            let mut changed = false;
+            let mut new_fields = Vec::with_capacity(fields.len());
+            let mut new_cols = Vec::with_capacity(fields.len());
+            for (field, col) in fields.iter().zip(s.columns()) {
+                let updated = stringify_map_keys(col.clone())?;
+                if !Arc::ptr_eq(&updated, col) {
+                    changed = true;
+                }
+                new_fields.push(Arc::new(
+                    field
+                        .as_ref()
+                        .clone()
+                        .with_data_type(updated.data_type().clone()),
+                ));
+                new_cols.push(updated);
+            }
+            if !changed {
+                return Ok(input);
+            }
+            Ok(Arc::new(StructArray::try_new(
+                datafusion::arrow::datatypes::Fields::from(new_fields),
+                new_cols,
+                s.nulls().cloned(),
+            )?))
+        }
+        DataType::List(field) => {
+            let list = input
+                .as_any()
+                .downcast_ref::<ListArray>()
+                .expect("ListArray");
+            let values = stringify_map_keys(list.values().clone())?;
+            if Arc::ptr_eq(&values, list.values()) {
+                return Ok(input);
+            }
+            let new_field = Arc::new(
+                field
+                    .as_ref()
+                    .clone()
+                    .with_data_type(values.data_type().clone()),
+            );
+            Ok(Arc::new(ListArray::try_new(
+                new_field,
+                list.offsets().clone(),
+                values,
+                list.nulls().cloned(),
+            )?))
+        }
+        DataType::LargeList(field) => {
+            let list = input
+                .as_any()
+                .downcast_ref::<LargeListArray>()
+                .expect("LargeListArray");
+            let values = stringify_map_keys(list.values().clone())?;
+            if Arc::ptr_eq(&values, list.values()) {
+                return Ok(input);
+            }
+            let new_field = Arc::new(
+                field
+                    .as_ref()
+                    .clone()
+                    .with_data_type(values.data_type().clone()),
+            );
+            Ok(Arc::new(LargeListArray::try_new(
+                new_field,
+                list.offsets().clone(),
+                values,
+                list.nulls().cloned(),
+            )?))
+        }
+        DataType::FixedSizeList(field, size) => {
+            let list = input
+                .as_any()
+                .downcast_ref::<FixedSizeListArray>()
+                .expect("FixedSizeListArray");
+            let values = stringify_map_keys(list.values().clone())?;
+            if Arc::ptr_eq(&values, list.values()) {
+                return Ok(input);
+            }
+            let new_field = Arc::new(
+                field
+                    .as_ref()
+                    .clone()
+                    .with_data_type(values.data_type().clone()),
+            );
+            Ok(Arc::new(FixedSizeListArray::try_new(
+                new_field,
+                *size,
+                values,
+                list.nulls().cloned(),
+            )?))
+        }
+        _ => Ok(input),
     }
-    let DataType::Map(entries, sorted) = map.data_type() else {
-        unreachable!()
-    };
-    let DataType::Struct(fields) = entries.data_type() else {
-        unreachable!()
-    };
-    let key_field = Arc::new(Field::new(fields[0].name(), DataType::Utf8, false));
-    let entry_fields =
-        datafusion::arrow::datatypes::Fields::from(vec![key_field, fields[1].clone()]);
-    let entries_array = datafusion::arrow::array::StructArray::try_new(
-        entry_fields.clone(),
-        vec![Arc::new(strings.finish()), map.values().clone()],
-        None,
-    )?;
-    let entries_field = Arc::new(Field::new(
-        entries.name(),
-        DataType::Struct(entry_fields),
-        false,
-    ));
-    Ok(Arc::new(MapArray::try_new(
-        entries_field,
-        map.offsets().clone(),
-        entries_array,
-        map.nulls().cloned(),
-        *sorted,
-    )?))
 }
 
 /// Spark's default JSON timestamp formats: millisecond precision always

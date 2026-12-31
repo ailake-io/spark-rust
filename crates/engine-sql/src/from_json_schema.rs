@@ -1795,17 +1795,17 @@ fn normalize_value(
         JsonSchema::Decimal { precision, scale } => {
             json_decimal_unscaled(value, *precision, *scale).map(|_| value.clone())
         }
-        JsonSchema::String => value.as_str().map(|text| Value::String(text.to_owned())),
+        JsonSchema::String => Some(match value {
+            Value::String(text) => Value::String(text.clone()),
+            other => Value::String(other.to_string()),
+        }),
         JsonSchema::Array(element_schema) => {
             let elements = value.as_array()?;
-            Some(Value::Array(
-                elements
-                    .iter()
-                    .map(|element| {
-                        normalize_value(element, element_schema, options).unwrap_or(Value::Null)
-                    })
-                    .collect(),
-            ))
+            let mut normalized = Vec::with_capacity(elements.len());
+            for element in elements {
+                normalized.push(normalize_value(element, element_schema, options)?);
+            }
+            Some(Value::Array(normalized))
         }
         JsonSchema::Map(value_schema) => {
             let entries = value.as_object()?;
@@ -1813,7 +1813,7 @@ fn normalize_value(
             for (key, entry_value) in entries {
                 normalized.insert(
                     key.clone(),
-                    normalize_value(entry_value, value_schema, options).unwrap_or(Value::Null),
+                    normalize_value(entry_value, value_schema, options)?,
                 );
             }
             Some(Value::Object(normalized))
@@ -2120,8 +2120,8 @@ mod tests {
             json!({
                 "id": 7,
                 "name": "Ada",
-                "tags": ["x", null],
-                "attrs": {"n": 2, "bad": null}
+                "tags": ["x", "4"],
+                "attrs": null
             })
         );
     }

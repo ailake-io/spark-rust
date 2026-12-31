@@ -1064,23 +1064,27 @@ impl VisitorMut for Rewriter {
                 }
             }
             Expr::Position { expr: needle, r#in } => {
-                let locate_collated_arg = [needle.as_ref(), r#in.as_ref()]
+                let locate_collation = [needle.as_ref(), r#in.as_ref()]
                     .iter()
-                    .enumerate()
-                    .find_map(|(index, arg)| {
+                    .find_map(|arg| {
                         self.check(collation_of(arg))
                             .flatten()
                             .filter(|c| !is_binary(c.name))
-                            .map(|c| (index, *arg, c.name))
+                            .map(|c| c.name)
                     });
-                if let Some((index, arg, collation)) = locate_collated_arg {
-                    let shown =
-                        crate::spark_names::spark_name(arg).unwrap_or_else(|| arg.to_string());
-                    let call =
-                        crate::spark_names::spark_name(expr).unwrap_or_else(|| expr.to_string());
-                    let parameter = if index == 0 { "first" } else { "second" };
+                if let Some(collation) = locate_collation {
+                    let format_arg = |arg: &Expr| {
+                        if matches!(arg, Expr::Collate { .. }) {
+                            crate::spark_names::spark_name(arg).unwrap_or_else(|| arg.to_string())
+                        } else {
+                            format!("{arg} collate {collation}")
+                        }
+                    };
+                    let shown_needle = format_arg(needle);
+                    let shown_in = format_arg(r#in);
+                    let call = format!("locate({shown_needle}, {shown_in}, 1)");
                     self.error = Some(format!(
-                        "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"{call}\" due to data type mismatch: The {parameter} parameter requires the \"STRING\" type, however \"{shown}\" has the type \"STRING COLLATE {collation}\". SQLSTATE: 42K09"
+                        "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"{call}\" due to data type mismatch: The first parameter requires the \"STRING\" type, however \"{shown_needle}\" has the type \"STRING COLLATE {collation}\". SQLSTATE: 42K09"
                     ));
                 } else if let Some(name) = self.shared(&[needle, r#in]).filter(|n| folds(n)) {
                     **needle = fold((**needle).clone(), name);
@@ -1245,24 +1249,33 @@ impl Rewriter {
             }
             "contains" | "startswith" | "endswith" | "instr" | "find_in_set" | "locate"
             | "position" | "strpos" => {
-                let locate_collated_arg = if matches!(name.as_str(), "locate" | "position") {
-                    args.iter().take(2).enumerate().find_map(|(index, arg)| {
+                let locate_collation = if matches!(name.as_str(), "locate" | "position") {
+                    args.iter().take(2).find_map(|arg| {
                         self.check(collation_of(arg))
                             .flatten()
                             .filter(|c| !is_binary(c.name))
-                            .map(|c| (index, arg, c.name))
+                            .map(|c| c.name)
                     })
                 } else {
                     None
                 };
-                if let Some((index, arg, collation)) = locate_collated_arg {
-                    let shown =
-                        crate::spark_names::spark_name(arg).unwrap_or_else(|| arg.to_string());
-                    let call =
-                        crate::spark_names::spark_name(expr).unwrap_or_else(|| expr.to_string());
-                    let parameter = if index == 0 { "first" } else { "second" };
+                if let Some(collation) = locate_collation {
+                    let format_arg = |arg: &Expr| {
+                        if matches!(arg, Expr::Collate { .. }) {
+                            crate::spark_names::spark_name(arg).unwrap_or_else(|| arg.to_string())
+                        } else {
+                            format!("{arg} collate {collation}")
+                        }
+                    };
+                    let shown0 = args.first().map(format_arg).unwrap_or_default();
+                    let shown1 = args.get(1).map(format_arg).unwrap_or_default();
+                    let shown2 = args
+                        .get(2)
+                        .map(|a| crate::spark_names::spark_name(a).unwrap_or_else(|| a.to_string()))
+                        .unwrap_or_else(|| "1".to_owned());
+                    let call = format!("locate({shown0}, {shown1}, {shown2})");
                     self.error = Some(format!(
-                        "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"{call}\" due to data type mismatch: The {parameter} parameter requires the \"STRING\" type, however \"{shown}\" has the type \"STRING COLLATE {collation}\". SQLSTATE: 42K09"
+                        "[DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE] Cannot resolve \"{call}\" due to data type mismatch: The first parameter requires the \"STRING\" type, however \"{shown0}\" has the type \"STRING COLLATE {collation}\". SQLSTATE: 42K09"
                     ));
                     return;
                 }
@@ -1703,7 +1716,15 @@ pub(crate) fn collation_key(text: &str, name: &str) -> String {
     if name.starts_with("UTF8_LCASE") {
         return lower(&text);
     }
-    if let Some(key) = icu_sort_key(&text, name, false) {
+    if let Some(mut key) = icu_sort_key(&text, name, false) {
+        // Spark 4.3.0 (ICU4J) with accent-insensitive, case-sensitive
+        // collations (e.g. `UNICODE_AI`) distinguishes sharp-s (`ß`/`ẞ`) from
+        // `ss`/`SS` in equality and `COUNT(DISTINCT)` while keeping `fi` == `ﬁ`.
+        // Append a post-terminator tiebreaker so primary/case sort order stays
+        // intact while `ß`/`ẞ` do not collide with `ss`/`SS`.
+        if accent_insensitive(name) && !case_insensitive(name) && text.contains(['ß', 'ẞ']) {
+            key.push(1);
+        }
         return key_string(key);
     }
     text
@@ -2089,11 +2110,13 @@ mod tests {
         let error =
             rewrite_collations("SELECT locate('ä' COLLATE UNICODE_AI, 'xxax')").unwrap_err();
         assert!(
-            error.contains("DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE"),
+            error.contains("DATATYPE_MISMATCH.UNEXPECTED_INPUT_TYPE")
+                && error.contains("'xxax' collate UNICODE_AI"),
             "{error}"
         );
         let error = rewrite_collations("SELECT locate('a', 'ä' COLLATE UNICODE_AI)").unwrap_err();
-        assert!(error.contains("second parameter"), "{error}");
+        assert!(error.contains("first parameter"), "{error}");
+        assert!(error.contains("'a' collate UNICODE_AI"), "{error}");
         assert!(error.contains("STRING COLLATE UNICODE_AI"), "{error}");
         let error =
             rewrite_collations("SELECT POSITION('ä' COLLATE UNICODE_AI IN 'xxax')").unwrap_err();

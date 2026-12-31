@@ -612,6 +612,8 @@ pub struct ConnectSession {
     artifact_session: Arc<std::sync::OnceLock<String>>,
     /// The client-side streaming listener bus, while a client listens.
     pub(crate) listener_bus: streaming::ListenerBus,
+    /// Depth of active `plan_relation` calls; clears join-side aliases when returning to 0.
+    plan_depth: Arc<std::sync::atomic::AtomicUsize>,
     /// `DECLARE VARIABLE` values by lowercase name (`system.session`).
     session_variables: Arc<std::sync::Mutex<Vec<(String, datafusion::common::ScalarValue)>>>,
     /// Python UDTFs registered by name through Spark Connect.
@@ -1081,6 +1083,7 @@ impl ConnectSession {
             temp_functions: Arc::default(),
             artifact_session: Arc::default(),
             listener_bus: Arc::default(),
+            plan_depth: Arc::default(),
             session_variables: Arc::default(),
             registered_udtf: Arc::default(),
             registered_data_sources: Arc::default(),
@@ -1116,6 +1119,7 @@ impl ConnectSession {
             temp_functions: Arc::default(),
             artifact_session: Arc::default(),
             listener_bus: Arc::default(),
+            plan_depth: Arc::default(),
             session_variables: Arc::default(),
             registered_udtf: Arc::default(),
             registered_data_sources: Arc::default(),
@@ -14143,6 +14147,27 @@ impl ConnectSession {
         use_cache: bool,
     ) -> Pin<Box<dyn Future<Output = Result<NativeQuery, ConnectError>> + Send + 'a>> {
         Box::pin(async move {
+            struct JoinAliasScope<'s> {
+                depth: &'s std::sync::atomic::AtomicUsize,
+                sql: &'s NativeSession,
+            }
+            impl Drop for JoinAliasScope<'_> {
+                fn drop(&mut self) {
+                    if self
+                        .depth
+                        .fetch_sub(1, std::sync::atomic::Ordering::AcqRel)
+                        == 1
+                    {
+                        self.sql.clear_join_aliases();
+                    }
+                }
+            }
+            self.plan_depth
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            let _join_scope = JoinAliasScope {
+                depth: &self.plan_depth,
+                sql: &self.sql,
+            };
             let query = match self.plan_relation_with_cache_inner(relation, use_cache).await {
                 // Filters and sorts are typed at execution: Spark fails here.
                 Ok(query) => match plan_typing_error(relation, query.logical_plan()) {
@@ -15501,7 +15526,13 @@ impl ConnectSession {
                                     attribute.unparsed_identifier.clone(),
                                     attribute
                                         .plan_id
-                                        .and_then(|plan_id| self.sql.join_side_alias(plan_id)),
+                                        .and_then(|plan_id| self.sql.join_side_alias(plan_id))
+                                        .filter(|alias| {
+                                            query
+                                                .schema()
+                                                .iter()
+                                                .any(|(q, _)| q.is_some_and(|q| q.table() == alias))
+                                        }),
                                 ));
                             }
                             _ => {

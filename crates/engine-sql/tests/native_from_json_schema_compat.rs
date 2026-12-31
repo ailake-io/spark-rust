@@ -79,8 +79,8 @@ fn constant_ddl_schema_parses_nested_json_and_applies_permissive_nulls() {
         json!({
             "id": 4,
             "user name": "Ada",
-            "tags": ["rust", null],
-            "attrs": {"ok": 1, "bad": null}
+            "tags": ["rust", "2"],
+            "attrs": null
         })
     );
 }
@@ -137,22 +137,14 @@ fn materializes_nested_struct_array_and_map_arrow_values() {
         .downcast_ref::<StringArray>()
         .unwrap();
     assert_eq!(tag_values.value(0), "rust");
-    assert!(tag_values.is_null(1));
+    assert_eq!(tag_values.value(1), "2");
 
     let attrs = record
         .column(2)
         .as_any()
         .downcast_ref::<MapArray>()
         .expect("map field should produce MapArray");
-    assert_eq!(attrs.value_length(0), 2);
-    let map_values = attrs
-        .entries()
-        .column(1)
-        .as_any()
-        .downcast_ref::<Int32Array>()
-        .unwrap();
-    assert_eq!(map_values.value(0), 3);
-    assert!(map_values.is_null(1));
+    assert!(attrs.is_null(0));
 
     let null = parse_json_array(None, &schema).unwrap();
     assert!(null.is_null(0));
