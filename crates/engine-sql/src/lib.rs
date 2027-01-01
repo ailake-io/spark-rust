@@ -33,6 +33,7 @@ mod exists_lambda_rewrite;
 mod spark_not_operand;
 mod spark_modulo_opt;
 mod spark_fused_agg;
+mod spark_fused_star_join;
 mod spark_local_parquet;
 mod find_in_set;
 mod first_last;
@@ -18816,6 +18817,9 @@ impl NativeSession {
                 .with_physical_optimizer_rule(Arc::new(spark_ordered_merge::SparkOrderedMergeRule))
                 .with_physical_optimizer_rule(Arc::new(spark_stable_sort::SparkStableSortRule))
                 .with_physical_optimizer_rule(Arc::new(spark_fused_agg::SparkFusedPartialAggRule))
+                .with_physical_optimizer_rule(Arc::new(
+                    spark_fused_star_join::SparkFusedStarJoinAggRule,
+                ))
                 .with_optimizer_rule(Arc::new(ordered_limit::ListingScanFullListingRule))
                 .with_optimizer_rule(Arc::new(spark_stable_sort::KeepSortUnderAggregateRule))
                 .with_optimizer_rule(Arc::new(spark_unnest_nullability::SparkUnnestNullability))

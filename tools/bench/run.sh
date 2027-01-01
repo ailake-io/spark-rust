@@ -21,12 +21,13 @@ RUNS="${RUNS:-5}"
 CPUS="${CPUS:-0-3}"
 MEM_LIMIT="${MEM_LIMIT:-3G}"
 BIGDATA="${BIGDATA:-0}"
+BIGDATA_ROWS="${BIGDATA_ROWS:-50000000}"
 ADDR="${ADDR:-127.0.0.1:15099}"
 DATADIR="$(mktemp -d /tmp/spark_rust_bench_XXXX)"
 
 BD_FLAG=()
 if [ "$BIGDATA" = "1" ]; then
-  BD_FLAG=(--bigdata)
+  BD_FLAG=(--bigdata --bigdata-rows "$BIGDATA_ROWS")
 fi
 
 if [ -n "${SPARK_HOME:-}" ]; then

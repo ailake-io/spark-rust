@@ -126,26 +126,28 @@ PARQUET_QUERIES = [
     ),
 ]
 
-BIGDATA_QUERIES = [
-    (
-        "bd01_scan_gb_50m",
-        "BigData Parquet 50M filter + GROUP BY 5k keys",
-        "SELECT count(*), sum(total_amt), max(max_amt) FROM (SELECT region_id, category_id, count(*) AS cnt, sum(amount) AS total_amt, max(amount) AS max_amt FROM big_fact WHERE ts_day >= 180 GROUP BY region_id, category_id)",
-    ),
-    (
-        "bd02_star_join_50m",
-        "BigData Parquet 50M 3-way star join + agg",
-        "SELECT count(*), sum(rev) FROM (SELECT r.region_name, c.dept_id, sum(f.amount * c.margin) AS rev FROM big_fact f JOIN big_cat c ON f.category_id = c.category_id JOIN big_reg r ON f.region_id = r.region_id GROUP BY r.region_name, c.dept_id)",
-    ),
-    (
-        "bd03_topk_50m",
-        "BigData Parquet 50M filter + Top-20 sort",
-        "SELECT id, region_id, category_id, amount FROM big_fact WHERE region_id IN (1, 3, 5, 7) ORDER BY amount DESC, id ASC LIMIT 20",
-    ),
-]
+def make_bigdata_queries(bd_rows: int):
+    tag = f"{bd_rows // 1_000_000}M"
+    return [
+        (
+            "bd01_scan_gb",
+            f"BigData Parquet {tag} filter + GROUP BY 5k keys",
+            "SELECT count(*), sum(total_amt), max(max_amt) FROM (SELECT region_id, category_id, count(*) AS cnt, sum(amount) AS total_amt, max(amount) AS max_amt FROM big_fact WHERE ts_day >= 180 GROUP BY region_id, category_id)",
+        ),
+        (
+            "bd02_star_join",
+            f"BigData Parquet {tag} 3-way star join + agg",
+            "SELECT count(*), sum(rev) FROM (SELECT r.region_name, c.dept_id, sum(f.amount * c.margin) AS rev FROM big_fact f JOIN big_cat c ON f.category_id = c.category_id JOIN big_reg r ON f.region_id = r.region_id GROUP BY r.region_name, c.dept_id)",
+        ),
+        (
+            "bd03_topk",
+            f"BigData Parquet {tag} filter + Top-20 sort",
+            "SELECT id, region_id, category_id, amount FROM big_fact WHERE region_id IN (1, 3, 5, 7) ORDER BY amount DESC, id ASC LIMIT 20",
+        ),
+    ]
 
 
-def prepare_parquet(datadir: Path, bigdata: bool = False):
+def prepare_parquet(datadir: Path, bigdata: bool = False, bigdata_rows: int = 50_000_000):
     import duckdb
 
     fact_dir = datadir / "fact"
@@ -193,12 +195,13 @@ def prepare_parquet(datadir: Path, bigdata: bool = False):
         for d in (big_fact_dir, big_cat_dir, big_reg_dir):
             shutil.rmtree(d, ignore_errors=True)
             d.mkdir(parents=True, exist_ok=True)
-        # 16 files x 3,125,000 rows = 50,000,000 rows (~1.1 GB Snappy Parquet on disk).
+        # Shards of 3,125,000 rows each (16 files for 50M, 32 files for 100M).
         # Written one shard at a time so fixture creation stays below ~300 MB RAM.
         rows_per_part = 3_125_000
-        for part in range(16):
+        num_parts = max(1, (bigdata_rows + rows_per_part - 1) // rows_per_part)
+        for part in range(num_parts):
             start = part * rows_per_part
-            end = (part + 1) * rows_per_part
+            end = min(bigdata_rows, (part + 1) * rows_per_part)
             out_file = big_fact_dir / f"part-{part:05d}.parquet"
             con.execute(
                 f"""
@@ -236,7 +239,7 @@ def prepare_parquet(datadir: Path, bigdata: bool = False):
             """
         )
         total_mb = sum(f.stat().st_size for f in big_fact_dir.glob("*.parquet")) / (1024 * 1024)
-        print(f"Prepared BigData 50M Parquet fixture ({total_mb:.1f} MB across 16 files)", flush=True)
+        print(f"Prepared BigData {bigdata_rows // 1_000_000}M Parquet fixture ({total_mb:.1f} MB across {num_parts} files)", flush=True)
     print(f"Prepared Parquet fixtures in {datadir}", flush=True)
 
 
@@ -253,7 +256,7 @@ def run_timed(fn, runs=5):
     return med, times_ms, res
 
 
-def run_duckdb(datadir: Path, runs: int, out_path: Path, bigdata: bool = False):
+def run_duckdb(datadir: Path, runs: int, out_path: Path, bigdata: bool = False, bigdata_rows: int = 50_000_000):
     import duckdb
 
     con = duckdb.connect()
@@ -322,7 +325,9 @@ def run_duckdb(datadir: Path, runs: int, out_path: Path, bigdata: bool = False):
 
     if bigdata:
         bd_runs = min(runs, 3)
-        for qid, label, sql in BIGDATA_QUERIES:
+        tag = f"{bigdata_rows // 1_000_000}M"
+        half_tag = f"{(bigdata_rows // 2) // 1_000_000}M"
+        for qid, label, sql in make_bigdata_queries(bigdata_rows):
             med, times, rows = run_timed(lambda sql=sql: con.execute(sql).fetchall(), runs=bd_runs)
             results["queries"][qid] = {
                 "label": label,
@@ -354,20 +359,20 @@ def run_duckdb(datadir: Path, runs: int, out_path: Path, bigdata: bool = False):
         bd_w_med = round(statistics.median(bd_w_times), 2)
         bd_cnt = con.execute(f"SELECT count(*) FROM read_parquet('{bd_write_dir}/*.parquet')").fetchall()
         shutil.rmtree(bd_write_dir, ignore_errors=True)
-        results["queries"]["bd04_etl_write_25m"] = {
-            "label": "BigData ETL 50M scan -> 25M Parquet write",
+        results["queries"]["bd04_etl_write"] = {
+            "label": f"BigData ETL {tag} scan -> {half_tag} Parquet write",
             "median_ms": bd_w_med,
             "runs_ms": bd_w_times,
             "result": norm_rows(bd_cnt),
         }
-        print(f"[duckdb] bd04_etl_write_25m: {bd_w_med:.1f} ms {bd_w_times}", flush=True)
+        print(f"[duckdb] bd04_etl_write: {bd_w_med:.1f} ms {bd_w_times}", flush=True)
 
     results["peak_rss_mb"] = read_vmhwm_mb(os.getpid())
     out_path.write_text(json.dumps(results, indent=2), encoding="utf-8")
     print(f"[duckdb] peak_rss_mb={results['peak_rss_mb']}", flush=True)
 
 
-def run_spark_common(engine: str, spark, datadir: Path, runs: int, out_path: Path, server_pid=None, bigdata: bool = False):
+def run_spark_common(engine: str, spark, datadir: Path, runs: int, out_path: Path, server_pid=None, bigdata: bool = False, bigdata_rows: int = 50_000_000):
     fact_path = str(datadir / "fact")
     dim_path = str(datadir / "dim")
     spark.read.parquet(fact_path).createOrReplaceTempView("fact")
@@ -426,7 +431,9 @@ def run_spark_common(engine: str, spark, datadir: Path, runs: int, out_path: Pat
 
     if bigdata:
         bd_runs = min(runs, 3)
-        for qid, label, sql in BIGDATA_QUERIES:
+        tag = f"{bigdata_rows // 1_000_000}M"
+        half_tag = f"{(bigdata_rows // 2) // 1_000_000}M"
+        for qid, label, sql in make_bigdata_queries(bigdata_rows):
             med, times, rows = run_timed(lambda sql=sql: spark.sql(sql).collect(), runs=bd_runs)
             results["queries"][qid] = {
                 "label": label,
@@ -454,13 +461,13 @@ def run_spark_common(engine: str, spark, datadir: Path, runs: int, out_path: Pat
         bd_w_med = round(statistics.median(bd_w_times), 2)
         bd_cnt = spark.read.parquet(str(bd_write_dir)).selectExpr("count(*)").collect()
         shutil.rmtree(bd_write_dir, ignore_errors=True)
-        results["queries"]["bd04_etl_write_25m"] = {
-            "label": "BigData ETL 50M scan -> 25M Parquet write",
+        results["queries"]["bd04_etl_write"] = {
+            "label": f"BigData ETL {tag} scan -> {half_tag} Parquet write",
             "median_ms": bd_w_med,
             "runs_ms": bd_w_times,
             "result": norm_rows([tuple(r) for r in bd_cnt]),
         }
-        print(f"[{engine}] bd04_etl_write_25m: {bd_w_med:.1f} ms {bd_w_times}", flush=True)
+        print(f"[{engine}] bd04_etl_write: {bd_w_med:.1f} ms {bd_w_times}", flush=True)
 
     if server_pid:
         results["peak_rss_mb"] = read_vmhwm_mb(server_pid)
@@ -476,7 +483,7 @@ def run_spark_common(engine: str, spark, datadir: Path, runs: int, out_path: Pat
     print(f"[{engine}] peak_rss_mb={results['peak_rss_mb']}", flush=True)
 
 
-def run_spark_local(datadir: Path, runs: int, out_path: Path, bigdata: bool = False):
+def run_spark_local(datadir: Path, runs: int, out_path: Path, bigdata: bool = False, bigdata_rows: int = 50_000_000):
     from pyspark.sql import SparkSession
 
     spark = (
@@ -490,7 +497,7 @@ def run_spark_local(datadir: Path, runs: int, out_path: Path, bigdata: bool = Fa
     )
     spark.sparkContext.setLogLevel("ERROR")
     try:
-        run_spark_common("spark", spark, datadir, runs, out_path, bigdata=bigdata)
+        run_spark_common("spark", spark, datadir, runs, out_path, bigdata=bigdata, bigdata_rows=bigdata_rows)
     finally:
         try:
             spark.stop()
@@ -499,12 +506,12 @@ def run_spark_local(datadir: Path, runs: int, out_path: Path, bigdata: bool = Fa
         os._exit(0)
 
 
-def run_spark_rust(addr: str, server_pid: int, datadir: Path, runs: int, out_path: Path, bigdata: bool = False):
+def run_spark_rust(addr: str, server_pid: int, datadir: Path, runs: int, out_path: Path, bigdata: bool = False, bigdata_rows: int = 50_000_000):
     from pyspark.sql import SparkSession
 
     spark = SparkSession.builder.remote(f"sc://{addr}").create()
     try:
-        run_spark_common("spark-rust", spark, datadir, runs, out_path, server_pid=server_pid, bigdata=bigdata)
+        run_spark_common("spark-rust", spark, datadir, runs, out_path, server_pid=server_pid, bigdata=bigdata, bigdata_rows=bigdata_rows)
     finally:
         os._exit(0)
 
@@ -576,19 +583,20 @@ def main():
     p.add_argument("--addr", default="127.0.0.1:15099")
     p.add_argument("--server-pid", type=int, default=0)
     p.add_argument("--runs", type=int, default=5)
-    p.add_argument("--bigdata", action="store_true", help="Also run 50M-row multi-file BigData Parquet queries")
+    p.add_argument("--bigdata", action="store_true", help="Also run multi-file BigData Parquet queries")
+    p.add_argument("--bigdata-rows", type=int, default=50_000_000, help="Row count for BigData fixture (default 50M)")
     args = p.parse_args()
 
     if args.prepare:
-        prepare_parquet(args.datadir, bigdata=args.bigdata)
+        prepare_parquet(args.datadir, bigdata=args.bigdata, bigdata_rows=args.bigdata_rows)
     elif args.compare:
         compare_results(args.outdir)
     elif args.engine == "duckdb":
-        run_duckdb(args.datadir, args.runs, args.out, bigdata=args.bigdata)
+        run_duckdb(args.datadir, args.runs, args.out, bigdata=args.bigdata, bigdata_rows=args.bigdata_rows)
     elif args.engine == "spark":
-        run_spark_local(args.datadir, args.runs, args.out, bigdata=args.bigdata)
+        run_spark_local(args.datadir, args.runs, args.out, bigdata=args.bigdata, bigdata_rows=args.bigdata_rows)
     elif args.engine == "spark-rust":
-        run_spark_rust(args.addr, args.server_pid, args.datadir, args.runs, args.out, bigdata=args.bigdata)
+        run_spark_rust(args.addr, args.server_pid, args.datadir, args.runs, args.out, bigdata=args.bigdata, bigdata_rows=args.bigdata_rows)
 
 
 if __name__ == "__main__":

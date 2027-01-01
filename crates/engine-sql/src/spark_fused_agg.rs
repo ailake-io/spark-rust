@@ -16,7 +16,8 @@ use std::fmt;
 use std::sync::Arc;
 
 use datafusion::arrow::array::{
-    Array, BooleanArray, Float64Array, Float64Builder, Int64Array, Int64Builder, RecordBatch,
+    Array, ArrayRef, BooleanArray, Float64Array, Float64Builder, Int32Array, Int32Builder,
+    Int64Array, Int64Builder, RecordBatch,
 };
 use datafusion::arrow::datatypes::{DataType, SchemaRef};
 use datafusion::common::config::ConfigOptions;
@@ -58,10 +59,13 @@ impl PhysicalOptimizerRule for SparkFusedPartialAggRule {
             let Some(agg) = plan.downcast_ref::<AggregateExec>() else {
                 return Ok(Transformed::no(plan));
             };
-            let Some(fused) = try_fuse_aggregate(agg)? else {
-                return Ok(Transformed::no(plan));
-            };
-            Ok(Transformed::yes(Arc::new(fused) as Arc<dyn ExecutionPlan>))
+            if let Some(fused) = try_fuse_aggregate(agg)? {
+                return Ok(Transformed::yes(Arc::new(fused) as Arc<dyn ExecutionPlan>));
+            }
+            if let Some(fused) = try_fuse_int32_pair_aggregate(agg)? {
+                return Ok(Transformed::yes(Arc::new(fused) as Arc<dyn ExecutionPlan>));
+            }
+            Ok(Transformed::no(plan))
         })
         .map(|transformed| transformed.data)
     }
@@ -606,16 +610,52 @@ fn accumulate_batch(
                 let fs = &f_arr.values()[..len];
                 let ks = &k_arr.values()[..len];
                 let vs = &v_arr.values()[..len];
+                let d_sums = &mut table.direct_sums[..DIRECT_CAP];
+                let d_states = &mut table.direct_states[..DIRECT_CAP];
+                let d_keys = &mut table.direct_keys;
+                let overflow = &mut table.overflow;
                 if eq_zero {
-                    for ((&f, &k), &v) in fs.iter().zip(ks.iter()).zip(vs.iter()) {
-                        if (f & mask) == 0 {
-                            table.add_non_null(k, v);
+                    for i in 0..len {
+                        if (fs[i] & mask) == 0 {
+                            let k = ks[i];
+                            let v = vs[i];
+                            if (k as u64) < (DIRECT_CAP as u64) {
+                                let idx = k as usize;
+                                let st = &mut d_states[idx];
+                                if *st == 2 {
+                                    d_sums[idx] += v;
+                                } else {
+                                    if *st == 0 {
+                                        d_keys.push(idx as u16);
+                                    }
+                                    *st = 2;
+                                    d_sums[idx] = v;
+                                }
+                            } else {
+                                overflow.get_or_insert_with(OverflowMap::new).add(k, Some(v));
+                            }
                         }
                     }
                 } else {
-                    for ((&f, &k), &v) in fs.iter().zip(ks.iter()).zip(vs.iter()) {
-                        if (f & mask) != 0 {
-                            table.add_non_null(k, v);
+                    for i in 0..len {
+                        if (fs[i] & mask) != 0 {
+                            let k = ks[i];
+                            let v = vs[i];
+                            if (k as u64) < (DIRECT_CAP as u64) {
+                                let idx = k as usize;
+                                let st = &mut d_states[idx];
+                                if *st == 2 {
+                                    d_sums[idx] += v;
+                                } else {
+                                    if *st == 0 {
+                                        d_keys.push(idx as u16);
+                                    }
+                                    *st = 2;
+                                    d_sums[idx] = v;
+                                }
+                            } else {
+                                overflow.get_or_insert_with(OverflowMap::new).add(k, Some(v));
+                            }
                         }
                     }
                 }
@@ -674,6 +714,640 @@ fn accumulate_batch(
                             let v = v_arr.is_valid(i).then(|| v_arr.value(i));
                             table.add_opt(k, v);
                         }
+                    }
+                }
+            }
+        },
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Multi-key Int32 fused partial aggregate (sum/min/max/count + Int32 filter)
+// ---------------------------------------------------------------------------
+
+const PAIR_K0_CAP: usize = 16;
+const PAIR_K1_CAP: usize = 1024;
+const PAIR_DIRECT_CAP: usize = PAIR_K0_CAP * PAIR_K1_CAP; // 16,384 slots (~278 KB L2-resident)
+
+#[derive(Clone, Copy, Debug)]
+enum CmpOp {
+    Eq,
+    NotEq,
+    Lt,
+    LtEq,
+    Gt,
+    GtEq,
+}
+
+impl CmpOp {
+    fn flip(self) -> Self {
+        match self {
+            Self::Eq => Self::Eq,
+            Self::NotEq => Self::NotEq,
+            Self::Lt => Self::Gt,
+            Self::LtEq => Self::GtEq,
+            Self::Gt => Self::Lt,
+            Self::GtEq => Self::LtEq,
+        }
+    }
+
+    #[inline(always)]
+    fn eval_i32(self, lhs: i32, rhs: i32) -> bool {
+        match self {
+            Self::Eq => lhs == rhs,
+            Self::NotEq => lhs != rhs,
+            Self::Lt => lhs < rhs,
+            Self::LtEq => lhs <= rhs,
+            Self::Gt => lhs > rhs,
+            Self::GtEq => lhs >= rhs,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum PairFusedFilter {
+    None,
+    Int32Cmp { col: usize, op: CmpOp, rhs: i32 },
+    General(Arc<dyn PhysicalExpr>),
+}
+
+#[derive(Clone, Copy, Debug)]
+enum PairAggOp {
+    CountStar,
+    SumF64(usize),
+    MinF64(usize),
+    MaxF64(usize),
+}
+
+fn extract_int32_cmp(expr: &dyn PhysicalExpr, schema: &SchemaRef) -> Option<(usize, CmpOp, i32)> {
+    let bin = expr.downcast_ref::<BinaryExpr>()?;
+    let op = match bin.op() {
+        Operator::Eq => CmpOp::Eq,
+        Operator::NotEq => CmpOp::NotEq,
+        Operator::Lt => CmpOp::Lt,
+        Operator::LtEq => CmpOp::LtEq,
+        Operator::Gt => CmpOp::Gt,
+        Operator::GtEq => CmpOp::GtEq,
+        _ => return None,
+    };
+    if let (Some(c), Some(lit)) = (
+        bin.left().downcast_ref::<Column>(),
+        bin.right().downcast_ref::<Literal>(),
+    ) {
+        if schema.field(c.index()).data_type() == &DataType::Int32 {
+            if let ScalarValue::Int32(Some(rhs)) = lit.value() {
+                return Some((c.index(), op, *rhs));
+            }
+        }
+    }
+    if let (Some(lit), Some(c)) = (
+        bin.left().downcast_ref::<Literal>(),
+        bin.right().downcast_ref::<Column>(),
+    ) {
+        if schema.field(c.index()).data_type() == &DataType::Int32 {
+            if let ScalarValue::Int32(Some(rhs)) = lit.value() {
+                return Some((c.index(), op.flip(), *rhs));
+            }
+        }
+    }
+    None
+}
+
+fn try_fuse_int32_pair_aggregate(
+    agg: &AggregateExec,
+) -> Result<Option<SparkFusedInt32PairAggExec>> {
+    if *agg.mode() != AggregateMode::Partial || agg.fetch().is_some() {
+        return Ok(None);
+    }
+    if agg.filter_expr().iter().any(|f| f.is_some()) {
+        return Ok(None);
+    }
+    let group_by = agg.group_expr();
+    if !group_by.is_single() || group_by.expr().len() != 2 {
+        return Ok(None);
+    }
+    let aggr_exprs = agg.aggr_expr();
+    if aggr_exprs.is_empty() || aggr_exprs.len() > 3 {
+        return Ok(None);
+    }
+    let (Some(g0), Some(g1)) = (
+        group_by.expr()[0].0.downcast_ref::<Column>(),
+        group_by.expr()[1].0.downcast_ref::<Column>(),
+    ) else {
+        return Ok(None);
+    };
+    let agg_in_schema = agg.input().schema();
+    if agg_in_schema.field(g0.index()).data_type() != &DataType::Int32
+        || agg_in_schema.field(g1.index()).data_type() != &DataType::Int32
+    {
+        return Ok(None);
+    }
+    let out_schema = agg.schema();
+    if out_schema.fields().len() != 2 + aggr_exprs.len()
+        || out_schema.field(0).data_type() != &DataType::Int32
+        || out_schema.field(1).data_type() != &DataType::Int32
+    {
+        return Ok(None);
+    }
+
+    let mut raw_ops = Vec::with_capacity(aggr_exprs.len());
+    for aggr in aggr_exprs {
+        if aggr.is_distinct() || !aggr.order_bys().is_empty() {
+            return Ok(None);
+        }
+        let state_fields = aggr.state_fields()?;
+        if state_fields.len() != 1 {
+            return Ok(None);
+        }
+        let args = aggr.expressions();
+        if args.len() != 1 {
+            return Ok(None);
+        }
+        match aggr.fun().name() {
+            "count" if state_fields[0].data_type() == &DataType::Int64 => {
+                let Some(lit) = args[0].downcast_ref::<Literal>() else {
+                    return Ok(None);
+                };
+                if lit.value().is_null() {
+                    return Ok(None);
+                }
+                raw_ops.push(PairAggOp::CountStar);
+            }
+            "sum" | "min" | "max" if state_fields[0].data_type() == &DataType::Float64 => {
+                let Some(col) = args[0].downcast_ref::<Column>() else {
+                    return Ok(None);
+                };
+                if agg_in_schema.field(col.index()).data_type() != &DataType::Float64 {
+                    return Ok(None);
+                }
+                raw_ops.push(match aggr.fun().name() {
+                    "sum" => PairAggOp::SumF64(col.index()),
+                    "min" => PairAggOp::MinF64(col.index()),
+                    _ => PairAggOp::MaxF64(col.index()),
+                });
+            }
+            _ => return Ok(None),
+        }
+    }
+
+    let agg_input = agg.input();
+    let (input, k0_col, k1_col, ops, filter) =
+        if let Some(filter_exec) = agg_input.downcast_ref::<FilterExec>() {
+            let child = Arc::clone(filter_exec.input());
+            if child.properties().partitioning.partition_count()
+                != agg.properties().partitioning.partition_count()
+            {
+                return Ok(None);
+            }
+            let map_col = |idx: usize| -> usize {
+                match filter_exec.projection() {
+                    Some(proj) => proj[idx],
+                    None => idx,
+                }
+            };
+            let k0 = map_col(g0.index());
+            let k1 = map_col(g1.index());
+            let child_schema = child.schema();
+            if child_schema.field(k0).data_type() != &DataType::Int32
+                || child_schema.field(k1).data_type() != &DataType::Int32
+            {
+                return Ok(None);
+            }
+            let mapped_ops = raw_ops
+                .into_iter()
+                .map(|op| match op {
+                    PairAggOp::CountStar => PairAggOp::CountStar,
+                    PairAggOp::SumF64(c) => PairAggOp::SumF64(map_col(c)),
+                    PairAggOp::MinF64(c) => PairAggOp::MinF64(map_col(c)),
+                    PairAggOp::MaxF64(c) => PairAggOp::MaxF64(map_col(c)),
+                })
+                .collect::<Vec<_>>();
+            let pred = filter_exec.predicate();
+            let f = match extract_int32_cmp(pred.as_ref(), &child_schema) {
+                Some((col, op, rhs)) => PairFusedFilter::Int32Cmp { col, op, rhs },
+                None => PairFusedFilter::General(Arc::clone(pred)),
+            };
+            (child, k0, k1, mapped_ops, f)
+        } else {
+            (
+                Arc::clone(agg_input),
+                g0.index(),
+                g1.index(),
+                raw_ops,
+                PairFusedFilter::None,
+            )
+        };
+
+    Ok(Some(SparkFusedInt32PairAggExec {
+        input,
+        k0_col,
+        k1_col,
+        ops,
+        filter,
+        schema: out_schema,
+        properties: Arc::clone(agg.properties()),
+    }))
+}
+
+#[derive(Debug)]
+struct SparkFusedInt32PairAggExec {
+    input: Arc<dyn ExecutionPlan>,
+    k0_col: usize,
+    k1_col: usize,
+    ops: Vec<PairAggOp>,
+    filter: PairFusedFilter,
+    schema: SchemaRef,
+    properties: Arc<PlanProperties>,
+}
+
+impl DisplayAs for SparkFusedInt32PairAggExec {
+    fn fmt_as(&self, _t: DisplayFormatType, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(
+            f,
+            "SparkFusedInt32PairAggExec: gby=[@{}, @{}], aggrs={}",
+            self.k0_col,
+            self.k1_col,
+            self.ops.len()
+        )
+    }
+}
+
+impl ExecutionPlan for SparkFusedInt32PairAggExec {
+    fn name(&self) -> &str {
+        "SparkFusedInt32PairAggExec"
+    }
+
+    fn properties(&self) -> &Arc<PlanProperties> {
+        &self.properties
+    }
+
+    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+        vec![&self.input]
+    }
+
+    fn apply_expressions(
+        &self,
+        f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
+    ) -> Result<TreeNodeRecursion> {
+        if let PairFusedFilter::General(pred) = &self.filter {
+            return f(pred);
+        }
+        Ok(TreeNodeRecursion::Continue)
+    }
+
+    fn with_new_children(
+        self: Arc<Self>,
+        mut children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        match (children.pop(), children.is_empty()) {
+            (Some(input), true) => Ok(Arc::new(Self {
+                input,
+                k0_col: self.k0_col,
+                k1_col: self.k1_col,
+                ops: self.ops.clone(),
+                filter: self.filter.clone(),
+                schema: Arc::clone(&self.schema),
+                properties: Arc::clone(&self.properties),
+            })),
+            _ => Err(DataFusionError::Internal(
+                "SparkFusedInt32PairAggExec takes one child".into(),
+            )),
+        }
+    }
+
+    fn execute(
+        &self,
+        partition: usize,
+        context: Arc<TaskContext>,
+    ) -> Result<SendableRecordBatchStream> {
+        let mut input_stream = self.input.execute(partition, context)?;
+        let k0_col = self.k0_col;
+        let k1_col = self.k1_col;
+        let ops = self.ops.clone();
+        let filter = self.filter.clone();
+        let schema = Arc::clone(&self.schema);
+
+        let out = futures::stream::once(async move {
+            let mut table = PairAggTable::new();
+            while let Some(batch) = input_stream.next().await {
+                let batch = batch?;
+                if batch.num_rows() == 0 {
+                    continue;
+                }
+                accumulate_pair_batch(&mut table, &batch, k0_col, k1_col, &ops, &filter)?;
+            }
+            table.into_batch(&ops, &schema)
+        })
+        .filter_map(|res| async move {
+            match res {
+                Ok(Some(batch)) => Some(Ok(batch)),
+                Ok(None) => None,
+                Err(err) => Some(Err(err)),
+            }
+        });
+
+        Ok(Box::pin(RecordBatchStreamAdapter::new(
+            Arc::clone(&self.schema),
+            out,
+        )))
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct PairSlot {
+    vals: [f64; 3],
+    counts: [i64; 3],
+    has_val: u8, // bitmask for aggs 0..3
+}
+
+struct PairAggTable {
+    direct_seen: Vec<u8>,
+    direct_slots: Vec<PairSlot>,
+    direct_keys: Vec<u16>,
+    overflow: std::collections::HashMap<(Option<i32>, Option<i32>), PairSlot>,
+}
+
+impl PairAggTable {
+    fn new() -> Self {
+        Self {
+            direct_seen: Vec::new(),
+            direct_slots: Vec::new(),
+            direct_keys: Vec::new(),
+            overflow: std::collections::HashMap::new(),
+        }
+    }
+
+    #[inline]
+    fn ensure_direct(&mut self) {
+        if self.direct_seen.is_empty() {
+            self.direct_seen = vec![0; PAIR_DIRECT_CAP];
+            self.direct_slots = vec![PairSlot::default(); PAIR_DIRECT_CAP];
+            self.direct_keys = Vec::with_capacity(4096);
+        }
+    }
+
+    #[inline(always)]
+    fn slot_mut(&mut self, k0: Option<i32>, k1: Option<i32>) -> &mut PairSlot {
+        if let (Some(a), Some(b)) = (k0, k1) {
+            if (a as u32) < (PAIR_K0_CAP as u32) && (b as u32) < (PAIR_K1_CAP as u32) {
+                let idx = ((a as usize) << 10) | (b as usize);
+                if self.direct_seen[idx] == 0 {
+                    self.direct_seen[idx] = 1;
+                    self.direct_keys.push(idx as u16);
+                }
+                return &mut self.direct_slots[idx];
+            }
+        }
+        self.overflow.entry((k0, k1)).or_default()
+    }
+
+    fn into_batch(self, ops: &[PairAggOp], schema: &SchemaRef) -> Result<Option<RecordBatch>> {
+        let total = self.direct_keys.len() + self.overflow.len();
+        if total == 0 {
+            return Ok(None);
+        }
+        let mut k0_b = Int32Builder::with_capacity(total);
+        let mut k1_b = Int32Builder::with_capacity(total);
+        let mut slots = Vec::with_capacity(total);
+
+        for &idx in &self.direct_keys {
+            let i = idx as usize;
+            k0_b.append_value((i >> 10) as i32);
+            k1_b.append_value((i & 1023) as i32);
+            slots.push(self.direct_slots[i]);
+        }
+        for ((k0, k1), slot) in self.overflow {
+            k0_b.append_option(k0);
+            k1_b.append_option(k1);
+            slots.push(slot);
+        }
+
+        let mut cols: Vec<ArrayRef> = Vec::with_capacity(2 + ops.len());
+        cols.push(Arc::new(k0_b.finish()));
+        cols.push(Arc::new(k1_b.finish()));
+        for (a_idx, op) in ops.iter().enumerate() {
+            match op {
+                PairAggOp::CountStar => {
+                    let mut b = Int64Builder::with_capacity(slots.len());
+                    for s in &slots {
+                        b.append_value(s.counts[a_idx]);
+                    }
+                    cols.push(Arc::new(b.finish()));
+                }
+                PairAggOp::SumF64(_) | PairAggOp::MinF64(_) | PairAggOp::MaxF64(_) => {
+                    let mut b = Float64Builder::with_capacity(slots.len());
+                    let bit = 1u8 << a_idx;
+                    for s in &slots {
+                        if (s.has_val & bit) != 0 {
+                            b.append_value(s.vals[a_idx]);
+                        } else {
+                            b.append_null();
+                        }
+                    }
+                    cols.push(Arc::new(b.finish()));
+                }
+            }
+        }
+        Ok(Some(RecordBatch::try_new(Arc::clone(schema), cols)?))
+    }
+}
+
+#[inline(always)]
+fn update_pair_slot_val(slot: &mut PairSlot, a_idx: usize, op: PairAggOp, val: Option<f64>) {
+    match op {
+        PairAggOp::CountStar => slot.counts[a_idx] += 1,
+        PairAggOp::SumF64(_) => {
+            if let Some(v) = val {
+                let bit = 1u8 << a_idx;
+                if (slot.has_val & bit) != 0 {
+                    slot.vals[a_idx] += v;
+                } else {
+                    slot.has_val |= bit;
+                    slot.vals[a_idx] = v;
+                }
+            }
+        }
+        PairAggOp::MinF64(_) => {
+            if let Some(v) = val {
+                let bit = 1u8 << a_idx;
+                if (slot.has_val & bit) != 0 {
+                    let cur = slot.vals[a_idx];
+                    if v.total_cmp(&cur).is_lt() {
+                        slot.vals[a_idx] = v;
+                    }
+                } else {
+                    slot.has_val |= bit;
+                    slot.vals[a_idx] = v;
+                }
+            }
+        }
+        PairAggOp::MaxF64(_) => {
+            if let Some(v) = val {
+                let bit = 1u8 << a_idx;
+                if (slot.has_val & bit) != 0 {
+                    let cur = slot.vals[a_idx];
+                    if v.total_cmp(&cur).is_gt() {
+                        slot.vals[a_idx] = v;
+                    }
+                } else {
+                    slot.has_val |= bit;
+                    slot.vals[a_idx] = v;
+                }
+            }
+        }
+    }
+}
+
+fn accumulate_pair_batch(
+    table: &mut PairAggTable,
+    batch: &RecordBatch,
+    k0_col: usize,
+    k1_col: usize,
+    ops: &[PairAggOp],
+    filter: &PairFusedFilter,
+) -> Result<()> {
+    table.ensure_direct();
+    let len = batch.num_rows();
+    let k0_arr = batch
+        .column(k0_col)
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .ok_or_else(|| DataFusionError::Internal("expected Int32 group key 0".into()))?;
+    let k1_arr = batch
+        .column(k1_col)
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .ok_or_else(|| DataFusionError::Internal("expected Int32 group key 1".into()))?;
+
+    // Ultra-fast specialized path for `[SumF64(v), MaxF64(v)]` (same column) + Int32Cmp filter
+    // with non-null inputs (e.g. bd01_scan_gb_50m).
+    if let (
+        [PairAggOp::SumF64(vc0), PairAggOp::MaxF64(vc1)],
+        PairFusedFilter::Int32Cmp { col, op, rhs },
+    ) = (ops, filter)
+    {
+        if vc0 == vc1 {
+            let f_arr = batch
+                .column(*col)
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .ok_or_else(|| DataFusionError::Internal("expected Int32 filter col".into()))?;
+            let v_arr = batch
+                .column(*vc0)
+                .as_any()
+                .downcast_ref::<Float64Array>()
+                .ok_or_else(|| DataFusionError::Internal("expected Float64 agg col".into()))?;
+            if k0_arr.null_count() == 0
+                && k1_arr.null_count() == 0
+                && f_arr.null_count() == 0
+                && v_arr.null_count() == 0
+            {
+                let fs = &f_arr.values()[..len];
+                let k0s = &k0_arr.values()[..len];
+                let k1s = &k1_arr.values()[..len];
+                let vs = &v_arr.values()[..len];
+                let seen = &mut table.direct_seen[..PAIR_DIRECT_CAP];
+                let slots = &mut table.direct_slots[..PAIR_DIRECT_CAP];
+                let keys = &mut table.direct_keys;
+                let overflow = &mut table.overflow;
+                let cmp_op = *op;
+                let cmp_rhs = *rhs;
+
+                for i in 0..len {
+                    if !cmp_op.eval_i32(fs[i], cmp_rhs) {
+                        continue;
+                    }
+                    let a = k0s[i];
+                    let b = k1s[i];
+                    let v = vs[i];
+                    if (a as u32) < (PAIR_K0_CAP as u32) && (b as u32) < (PAIR_K1_CAP as u32) {
+                        let idx = ((a as usize) << 10) | (b as usize);
+                        let slot = &mut slots[idx];
+                        if seen[idx] == 0 {
+                            seen[idx] = 1;
+                            keys.push(idx as u16);
+                            slot.has_val = 0b11;
+                            slot.vals[0] = v;
+                            slot.vals[1] = v;
+                        } else {
+                            slot.vals[0] += v;
+                            if v > slot.vals[1] || v.is_nan() {
+                                slot.vals[1] = v;
+                            }
+                        }
+                    } else {
+                        let slot = overflow.entry((Some(a), Some(b))).or_default();
+                        update_pair_slot_val(slot, 0, PairAggOp::SumF64(*vc0), Some(v));
+                        update_pair_slot_val(slot, 1, PairAggOp::MaxF64(*vc1), Some(v));
+                    }
+                }
+                return Ok(());
+            }
+        }
+    }
+
+    // General exact path for all other filter / null / agg combinations.
+    let agg_arrays: Vec<Option<&Float64Array>> = ops
+        .iter()
+        .map(|op| match *op {
+            PairAggOp::CountStar => Ok(None),
+            PairAggOp::SumF64(c) | PairAggOp::MinF64(c) | PairAggOp::MaxF64(c) => {
+                let arr = batch
+                    .column(c)
+                    .as_any()
+                    .downcast_ref::<Float64Array>()
+                    .ok_or_else(|| DataFusionError::Internal("expected Float64 agg col".into()))?;
+                Ok(Some(arr))
+            }
+        })
+        .collect::<Result<_>>()?;
+
+    let mut feed_row = |i: usize| {
+        let k0 = k0_arr.is_valid(i).then(|| k0_arr.value(i));
+        let k1 = k1_arr.is_valid(i).then(|| k1_arr.value(i));
+        let slot = table.slot_mut(k0, k1);
+        for (a_idx, (&op, arr)) in ops.iter().zip(agg_arrays.iter()).enumerate() {
+            let v = arr.and_then(|a| a.is_valid(i).then(|| a.value(i)));
+            update_pair_slot_val(slot, a_idx, op, v);
+        }
+    };
+
+    match filter {
+        PairFusedFilter::None => {
+            for i in 0..len {
+                feed_row(i);
+            }
+        }
+        PairFusedFilter::Int32Cmp { col, op, rhs } => {
+            let f_arr = batch
+                .column(*col)
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .ok_or_else(|| DataFusionError::Internal("expected Int32 filter col".into()))?;
+            for i in 0..len {
+                if f_arr.is_valid(i) && op.eval_i32(f_arr.value(i), *rhs) {
+                    feed_row(i);
+                }
+            }
+        }
+        PairFusedFilter::General(pred) => match pred.evaluate(batch)? {
+            ColumnarValue::Scalar(ScalarValue::Boolean(Some(true))) => {
+                for i in 0..len {
+                    feed_row(i);
+                }
+            }
+            ColumnarValue::Scalar(_) => {}
+            ColumnarValue::Array(arr) => {
+                let bools = arr
+                    .as_any()
+                    .downcast_ref::<BooleanArray>()
+                    .ok_or_else(|| {
+                        DataFusionError::Internal("filter predicate did not evaluate to Boolean".into())
+                    })?;
+                for i in 0..len {
+                    if bools.is_valid(i) && bools.value(i) {
+                        feed_row(i);
                     }
                 }
             }
