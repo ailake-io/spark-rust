@@ -31,8 +31,15 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Install fast linker (mold)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends mold
+
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
+        with:
+          key: e2e-v2
 
       - name: Setup Python
         uses: actions/setup-python@v5
@@ -44,11 +51,13 @@ jobs:
           python3 -m pip install --upgrade pip
           python3 -m pip install "pyspark>=4.0.0,<4.4.0" "pyarrow>=15.0.0" "pandas>=2.0.0" "cloudpickle>=2.2.0"
 
-      - name: Build release binaries
+      - name: Build unified release binary (fast profile, no LTO)
+        env:
+          RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+          CARGO_PROFILE_RELEASE_LTO: "off"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
         run: |
-          cargo build --release -j 2 -p spark-rust --bin master
-          cargo build --release -j 2 -p spark-rust --bin worker
-          cargo build --release -j 2 -p spark-rust --bin connect
+          cargo build --release -p spark-rust --bin spark-rust-bin
 
       - name: E2E Test 1 — SPARK_HOME tarball + sbin daemons + PySpark Connect
         run: |
@@ -106,7 +115,7 @@ jobs:
           import spark_rust
 
           # Mode 1: Single-node local + RDD
-          spark = spark_rust.connect(mode="local", port=15112, rdd=True)
+          spark = spark_rust.connect(mode="local", addr="127.0.0.1:15112", rdd=True)
           try:
               s = spark.sql("SELECT SUM(id) AS s FROM range(100)").collect()[0]["s"]
               assert s == 4950, s
@@ -119,9 +128,6 @@ jobs:
           spark = spark_rust.connect(
               mode="standalone",
               workers=2,
-              port=15122,
-              master_port=17177,
-              ui_port=18180,
           )
           try:
               def double_batch(iterator):

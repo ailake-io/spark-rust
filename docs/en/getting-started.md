@@ -14,7 +14,7 @@ spark-rust k8s deploy --workers 4       # Mode 3 — Kubernetes cluster
 ```
 
 To package from a local checkout: `deploy/package.sh` produces
-`dist/spark-rust-1.0.0-bin-linux-<arch>.tar.gz` (install offline via
+`dist/spark-rust-1.0.1-bin-linux-<arch>.tar.gz` (install offline via
 `deploy/install.sh --tarball ...`, uninstall via `deploy/install.sh --uninstall`).
 
 ### Python wheel (`pip install spark-rust`)
@@ -25,7 +25,7 @@ the Docker image below or build locally with `deploy/install.sh --from-source`.
 
 ```bash
 deploy/build-wheel.sh
-pip install dist/spark_rust-1.0.0-py3-none-manylinux_*_<arch>.whl
+pip install dist/spark_rust-1.0.1-py3-none-manylinux_*_<arch>.whl
 ```
 
 ```python
@@ -38,9 +38,9 @@ spark = spark_rust.connect(mode="local", rdd=True)         # Mode 1: single-node
 ### Published Docker image (GHCR — `linux/amd64` & `linux/arm64`)
 
 ```bash
-docker pull ghcr.io/ailake-io/spark-rust:1.0.0
+docker pull ghcr.io/ailake-io/spark-rust:1.0.1
 docker run --rm -p 15002:15002 -e SPARK_RUST_CONNECT_ADDR=0.0.0.0:15002 \
-  ghcr.io/ailake-io/spark-rust:1.0.0 connect
+  ghcr.io/ailake-io/spark-rust:1.0.1 connect
 ```
 
 ## Build from source

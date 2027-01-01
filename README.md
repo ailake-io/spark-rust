@@ -1,8 +1,8 @@
 [Português](README.pt-BR.md) | **English**
 
-# spark-rust `v1.0.0`
+# spark-rust `v1.0.1`
 
-[![Release](https://img.shields.io/github/v/release/ailake-io/spark-rust)](https://github.com/ailake-io/spark-rust/releases/tag/v1.0.0)
+[![Release](https://img.shields.io/github/v/release/ailake-io/spark-rust)](https://github.com/ailake-io/spark-rust/releases/tag/v1.0.1)
 [![CI (Linux)](https://github.com/ailake-io/spark-rust/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/ailake-io/spark-rust/actions/workflows/ci.yml)
 [![Platform](https://img.shields.io/badge/platform-Linux%20x86__64%20%7C%20aarch64-blue)](#quick-start-linux-x86_64--aarch64)
 [![License](https://img.shields.io/badge/license-Apache--2.0-green)](#license)
@@ -27,7 +27,15 @@ spark = SparkSession.builder.remote("sc://localhost:15002").getOrCreate()
       .show())
 ```
 
-## Highlights in `v1.0.0`
+## What's new in `v1.0.1`
+
+See the full release history in [CHANGELOG.md](CHANGELOG.md).
+
+- **Fused Big Data execution operators**: new `SparkFusedInt32PairAggExec` (multi-key `Int32` filter + partial aggregation in an L2 direct table) and `SparkFusedStarJoinAggExec` (1-way/2-way `CollectLeft` inner star-schema join + partial aggregation with dense `OnceCell` LUTs and dictionary-encoded build group columns in L1 accumulators) — **18/18 wins vs. Spark 4.3.0** and **4/4 wins vs. DuckDB 2.0.1 on the 100M-row Big Data Parquet suite** (`~2.2 GB` on disk, 3 GB RAM cap).
+- **Spark 4.3.0 parity fixes**: native Spark-exact CSV & JSON file writers (`spark_text_write`: session time-zone timestamps, NTZ, Base64 JSON binary, `[01 02 FF]` CSV binary, whitespace trimming, `""` emptyValue, and all 10 CSV + JSON write options); Arrow `@udf` return-type coercion (matching PySpark 4.3); `parse_json` duplicate-key `SparkException`; non-nullable `LATERAL variant_explode` output; `FROM VALUES (...) t(cols) PIVOT/UNPIVOT`; full `from_xml`/`to_xml` options; `DATETIME_WEEK_BASED_PATTERN` (`IllegalArgumentException`) and `format_string`/`printf` error parity; join column alias scoping fix.
+- **Faster builds & ~3× smaller packages**: unified multicall `spark-rust-bin` binary (symlinks for `spark-rust-master`, `spark-rust-worker`, `spark-rust-connect`), `mold` linker + `codegen-units = 16` + `strip = "symbols"` in release builds, and **0 compiler warnings** across the entire workspace.
+
+## Highlights in `v1.0.x`
 
 - **Spark SQL & DataFrames (Spark 4.3.0 compatibility)** on Apache DataFusion and
   Apache Arrow: ANSI arithmetic & overflow semantics, decimals, dates/timestamps
@@ -99,40 +107,47 @@ spark = SparkSession.builder.remote("sc://localhost:15002").getOrCreate()
     DuckDB workloads via the external `duckdb` plugin.
     → [DuckDB and DuckLake](docs/en/duckdb.md)
 
-## Benchmarks (`v1.0.0`)
+## Benchmarks (`v1.0.1` — including 100M-row Big Data)
 
 Measured sequentially with **equal resources** (**4 CPU cores** via
 `taskset -c 0-3`, **3 GB RAM** via cgroup `MemoryMax=3G`, Intel Core i7-6820HQ),
-median of 5 runs after 1 warm-up. All **14 queries produced identical results**
-across all three engines. `spark-rust` times include the full **Spark Connect
-gRPC + Arrow** client-server round trip, while Spark and DuckDB ran in-process:
+median of 5 runs after 1 warm-up (3 runs for the 100M-row Big Data Parquet
+suite, 32 Snappy files / ~2.2 GB on disk). All **18 queries produced identical
+results** across all three engines. `spark-rust` times include the full **Spark
+Connect gRPC + Arrow** client-server round trip, while Spark and DuckDB ran
+in-process:
 
-| Query | Spark 4.3.0 | spark-rust `v1.0.0` | DuckDB 2.0.1 | vs. Spark | vs. DuckDB |
+| Query | Spark 4.3.0 | spark-rust `v1.0.1` | DuckDB 2.0.1 | vs. Spark | vs. DuckDB |
 |---|---:|---:|---:|---:|---:|
-| aggregate, 10M rows | 158.3 ms | **27.8 ms** | 32.4 ms | **5.7×** | **1.2×** |
-| `GROUP BY` 1,000 keys, 10M rows | 219.7 ms | **41.9 ms** | 121.2 ms | **5.2×** | **2.9×** |
-| `GROUP BY` 1M keys, 10M rows | 1,290.1 ms | **208.7 ms** | 586.9 ms | **6.2×** | **2.8×** |
-| join 5M × 1.7M | 1,078.3 ms | **67.0 ms** | 231.7 ms | **16.1×** | **3.5×** |
-| `count(DISTINCT)`, 10M rows | 249.5 ms | **67.2 ms** | 231.0 ms | **3.7×** | **3.4×** |
-| sort 10M, `LIMIT 5` | 284.1 ms | **34.8 ms** | 146.2 ms | **8.2×** | **4.2×** |
-| `row_number()` window, 2M rows | 302.6 ms | **147.3 ms** | 179.2 ms | **2.1×** | **1.2×** |
-| string `concat` + `LIKE`, 5M rows | 307.5 ms | **85.5 ms** | 304.1 ms | **3.6×** | **3.6×** |
-| CTE + filter, 20M rows | 72.3 ms | **45.5 ms** | 130.2 ms | **1.6×** | **2.9×** |
-| aggregate, 50M rows | 114.7 ms | **89.8 ms** | 132.7 ms | **1.3×** | **1.5×** |
-| Parquet filter + `GROUP BY` 1k keys, 5M rows | 297.9 ms | **36.4 ms** | 39.5 ms | **8.2×** | **1.1×** |
-| Parquet join 5M × 100k + aggregate | 252.7 ms | **49.0 ms** | 64.9 ms | **5.2×** | **1.3×** |
-| Parquet sort 5M, `LIMIT 10` | 242.4 ms | **11.8 ms** | 33.2 ms | **20.6×** | **2.8×** |
-| Parquet write 5M rows (Snappy) | 543.8 ms | **115.1 ms** | 339.7 ms | **4.7×** | **3.0×** |
-| **Peak RSS (`VmHWM`, full suite)** | 2,397.8 MB | **276.0 MB** | 462.3 MB | **8.7× less** | **1.7× less** |
+| aggregate, 10M rows | 177.1 ms | **25.5 ms** | 30.1 ms | **6.9×** | **1.2×** |
+| `GROUP BY` 1,000 keys, 10M rows | 242.8 ms | **39.8 ms** | 110.8 ms | **6.1×** | **2.8×** |
+| `GROUP BY` 1M keys, 10M rows | 1,234.5 ms | **198.4 ms** | 561.9 ms | **6.2×** | **2.8×** |
+| join 5M × 1.7M | 967.1 ms | **63.7 ms** | 213.4 ms | **15.2×** | **3.4×** |
+| `count(DISTINCT)`, 10M rows | 286.8 ms | **64.1 ms** | 201.4 ms | **4.5×** | **3.1×** |
+| sort 10M, `LIMIT 5` | 315.8 ms | **33.7 ms** | 109.8 ms | **9.4×** | **3.3×** |
+| `row_number()` window, 2M rows | 279.3 ms | **140.5 ms** | 182.9 ms | **2.0×** | **1.3×** |
+| string `concat` + `LIKE`, 5M rows | 287.2 ms | **81.3 ms** | 254.0 ms | **3.5×** | **3.1×** |
+| CTE + filter, 20M rows | 64.6 ms | **40.5 ms** | 114.0 ms | **1.6×** | **2.8×** |
+| aggregate, 50M rows | 126.1 ms | **78.9 ms** | 122.7 ms | **1.6×** | **1.6×** |
+| Parquet filter + `GROUP BY` 1k keys, 5M rows | 279.9 ms | 34.8 ms | **33.3 ms** | **8.0×** | 0.96× |
+| Parquet join 5M × 100k + aggregate | 258.6 ms | **36.9 ms** | 59.5 ms | **7.0×** | **1.6×** |
+| Parquet sort 5M, `LIMIT 10` | 244.2 ms | **11.7 ms** | 30.1 ms | **20.8×** | **2.6×** |
+| Parquet write 5M rows (Snappy) | 556.7 ms | **111.5 ms** | 312.5 ms | **5.0×** | **2.8×** |
+| **BigData 100M** Parquet filter + `GROUP BY` 5k keys | 1,882.3 ms | **469.8 ms** | 636.6 ms | **4.0×** | **1.4×** |
+| **BigData 100M** Parquet 3-way star join + agg | 5,233.1 ms | **562.1 ms** | 913.8 ms | **9.3×** | **1.6×** |
+| **BigData 100M** Parquet filter + Top-20 sort | 3,106.7 ms | **166.1 ms** | 917.9 ms | **18.7×** | **5.5×** |
+| **BigData 100M** ETL scan → 50M Parquet write | 9,241.7 ms | **2,198.4 ms** | 2,290.3 ms | **4.2×** | **1.04×** |
+| **Peak RSS (`VmHWM`, full 18-query suite)** | 2,661.2 MB | **457.4 MB** | 400.8 MB | **5.8× less** | 0.88× |
 
-- Fastest on **14 of 14 queries** overall against **both** Apache Spark 4.3.0
-  (1.28× to 20.57×) and DuckDB 2.0.1 (**10 of 10** over `range()` and **4 of 4**
-  over Parquet, 1.08× to 4.20×), even including the full Spark Connect
-  gRPC+Arrow client-server round trip.
-- **8.7× lower peak memory** than Apache Spark 4.3.0 and **1.7× lower** than
-  DuckDB 2.0.1.
-- Full methodology, reproducible script ([`tools/bench/run_benchmark.py`](tools/bench/run_benchmark.py) / [`tools/bench/run.sh`](tools/bench/run.sh)), validation matrix (**655/655** Rust tests across 91 suites
-  + live MinIO, Ballista and Spark 4.3.0 differential suites) and caveats:
+- Fastest on **18 of 18 queries** against Apache Spark 4.3.0 (**1.59×** to
+  **20.82×**) and **17 of 18 queries** against DuckDB 2.0.1 (**10 of 10** over
+  `range()`, **3 of 4** over 5M Parquet — within 1.5 ms including Connect gRPC
+  on `p01` — and **4 of 4** on the **100M-row Big Data Parquet** suite, up to
+  **5.53×** faster).
+- **5.8× lower peak memory** than Apache Spark 4.3.0 (`457.4 MB` vs.
+  `2,661.2 MB`) while streaming 100M-row Parquet datasets inside the 3 GB cgroup
+  limit.
+- Full methodology, reproducible script ([`tools/bench/run_benchmark.py`](tools/bench/run_benchmark.py) / [`tools/bench/run.sh`](tools/bench/run.sh), run with `BIGDATA=1 BIGDATA_ROWS=100000000`), validation matrix (**655/655** Rust tests across 91 suites + live MinIO, Ballista and Spark 4.3.0 differential suites) and caveats:
   [compatibility and benchmarks](docs/en/compatibility.md).
 
 ## Quick start (Linux `x86_64` / `aarch64`)
@@ -145,7 +160,7 @@ gRPC + Arrow** client-server round trip, while Spark and DuckDB ran in-process:
 curl -fsSL https://raw.githubusercontent.com/ailake-io/spark-rust/main/deploy/install.sh | bash
 ```
 
-Downloads the verified [v1.0.0 release](https://github.com/ailake-io/spark-rust/releases/tag/v1.0.0)
+Downloads the verified [v1.0.1 release](https://github.com/ailake-io/spark-rust/releases/tag/v1.0.1)
 (SHA-256 checked), installs into `~/.local/share/spark-rust` (`bin/`, `sbin/`,
 `conf/`, `kubernetes/`, `docker/`, `python/spark_rust_rdd.py`) and symlinks
 `spark-rust`, `spark-rust-master`, `spark-rust-worker` and `spark-rust-connect`
@@ -156,7 +171,7 @@ run `deploy/install.sh --uninstall`.
 
 ```bash
 pip install "pyspark[connect]>=4.0.0,<4.4.0" pyarrow pandas cloudpickle
-pip install "https://github.com/ailake-io/spark-rust/releases/download/v1.0.0/spark_rust-1.0.0-py3-none-manylinux_2_39_$(uname -m).whl"
+pip install "https://github.com/ailake-io/spark-rust/releases/download/v1.0.1/spark_rust-1.0.1-py3-none-manylinux_2_39_$(uname -m).whl"
 ```
 
 *(From a local checkout, you can also build the wheel via `deploy/build-wheel.sh`.)*
@@ -164,9 +179,9 @@ pip install "https://github.com/ailake-io/spark-rust/releases/download/v1.0.0/sp
 **Option 3 — Multi-arch Docker image (`linux/amd64` + `linux/arm64`, GHCR):**
 
 ```bash
-docker pull ghcr.io/ailake-io/spark-rust:1.0.0
+docker pull ghcr.io/ailake-io/spark-rust:1.0.1
 docker run --rm -p 15002:15002 -e SPARK_RUST_CONNECT_ADDR=0.0.0.0:15002 \
-  ghcr.io/ailake-io/spark-rust:1.0.0 connect
+  ghcr.io/ailake-io/spark-rust:1.0.1 connect
 ```
 
 **Option 4 — Build from source** (Rust stable + C toolchain, no JDK):
@@ -233,7 +248,7 @@ on newer Python/grpcio versions.
 
 3. **Kubernetes (`k8s`)** — native Deployment + worker StatefulSet (or Docker Compose):
    ```bash
-   spark-rust k8s deploy --workers 4 --image ghcr.io/ailake-io/spark-rust:1.0.0
+   spark-rust k8s deploy --workers 4 --image ghcr.io/ailake-io/spark-rust:1.0.1
    spark-rust k8s scale 6
    spark-rust k8s status
    spark-rust k8s port-forward                   # Connect :15002 + Web UI :8080
@@ -288,6 +303,7 @@ on newer Python/grpcio versions.
 | [DuckDB and DuckLake](docs/en/duckdb.md) | DuckLake time-travel tables and DuckDB queries |
 | [Platform](docs/en/platform.md) | Unity Catalog, declarative pipelines, DAG jobs, ingestion, web UI |
 | [Architecture](docs/en/architecture.md) | workspace crates, execution engine and query lifecycle |
+| [Changelog](CHANGELOG.md) | release history and detailed changes per version |
 
 Per-function audit logs and inventories live in
 [`docs/spark-4.3-compatibility.md`](docs/spark-4.3-compatibility.md),

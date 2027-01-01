@@ -2432,7 +2432,7 @@ checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 
 [[package]]
 name = "engine-cluster"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "ballista-core",
  "ballista-executor",
@@ -2448,7 +2448,7 @@ dependencies = [
 
 [[package]]
 name = "engine-connect"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "arrow-json 60.2.0",
  "base64 0.23.1",
@@ -2486,18 +2486,18 @@ dependencies = [
 
 [[package]]
 name = "engine-core"
-version = "1.0.0"
+version = "1.0.1"
 
 [[package]]
 name = "engine-graph"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "engine-ml"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "arrow 60.2.0",
  "fancy-regex",
@@ -2508,7 +2508,7 @@ dependencies = [
 
 [[package]]
 name = "engine-platform"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -2534,7 +2534,7 @@ dependencies = [
 
 [[package]]
 name = "engine-rdd"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "bincode",
  "flate2",
@@ -2548,11 +2548,11 @@ dependencies = [
 
 [[package]]
 name = "engine-spi"
-version = "1.0.0"
+version = "1.0.1"
 
 [[package]]
 name = "engine-sql"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -5271,7 +5271,7 @@ dependencies = [
 
 [[package]]
 name = "spark-rust"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "engine-cluster",

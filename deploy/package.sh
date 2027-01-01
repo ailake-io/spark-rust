@@ -11,7 +11,7 @@ cd "$REPO"
 
 OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
 if [ "$OS" != "linux" ]; then
-  echo "spark-rust v1.0.0 packages target Linux only (detected: $OS)" >&2
+  echo "spark-rust v1.0.1 packages target Linux only (detected: $OS)" >&2
   exit 1
 fi
 
@@ -55,17 +55,22 @@ fi
 
 if [ -z "$BIN_DIR" ]; then
   if [ "$SKIP_BUILD" -eq 0 ]; then
-    cargo build --release -j "${JOBS:-4}" -p spark-rust --bin master --bin worker --bin connect
+    cargo build --release -j "${JOBS:-4}" -p spark-rust --bin spark-rust-bin
   fi
   BIN_DIR="$REPO/target/release"
 fi
 
-for bin in master worker connect; do
-  if [ ! -x "$BIN_DIR/$bin" ] && [ ! -x "$BIN_DIR/spark-rust-$bin" ]; then
-    echo "missing binary $bin in $BIN_DIR (run without --skip-build first)" >&2
-    exit 1
-  fi
-done
+USE_MULTICALL=0
+if [ -x "$BIN_DIR/spark-rust-bin" ]; then
+  USE_MULTICALL=1
+else
+  for bin in master worker connect; do
+    if [ ! -x "$BIN_DIR/$bin" ] && [ ! -x "$BIN_DIR/spark-rust-$bin" ]; then
+      echo "missing binary spark-rust-bin or $bin in $BIN_DIR (run without --skip-build first)" >&2
+      exit 1
+    fi
+  done
+fi
 
 PKG_NAME="spark-rust-${VERSION}-bin-linux-${ARCH}"
 if [ "$WITH_JVM" = "1" ]; then
@@ -77,17 +82,27 @@ trap 'rm -rf "$STAGE"' EXIT
 ROOT="$STAGE/$PKG_NAME"
 mkdir -p "$ROOT/bin" "$ROOT/sbin" "$ROOT/conf" "$ROOT/python" "$ROOT/kubernetes" "$ROOT/docker" "$OUT_DIR"
 
-# Binaries (strip staged copies when `strip` is available to keep archives compact)
-for bin in master worker connect; do
-  if [ -x "$BIN_DIR/spark-rust-$bin" ]; then
-    install -m 0755 "$BIN_DIR/spark-rust-$bin" "$ROOT/bin/spark-rust-$bin"
-  else
-    install -m 0755 "$BIN_DIR/$bin" "$ROOT/bin/spark-rust-$bin"
-  fi
+# Binaries (single multicall binary + symlinks keeps archives ~3x smaller)
+if [ "$USE_MULTICALL" -eq 1 ]; then
+  install -m 0755 "$BIN_DIR/spark-rust-bin" "$ROOT/bin/spark-rust-bin"
   if [ "${NO_STRIP:-0}" != "1" ] && command -v strip >/dev/null 2>&1; then
-    strip --strip-unneeded "$ROOT/bin/spark-rust-$bin" 2>/dev/null || true
+    strip --strip-unneeded "$ROOT/bin/spark-rust-bin" 2>/dev/null || true
   fi
-done
+  for bin in master worker connect; do
+    ln -sf spark-rust-bin "$ROOT/bin/spark-rust-$bin"
+  done
+else
+  for bin in master worker connect; do
+    if [ -x "$BIN_DIR/spark-rust-$bin" ]; then
+      install -m 0755 "$BIN_DIR/spark-rust-$bin" "$ROOT/bin/spark-rust-$bin"
+    else
+      install -m 0755 "$BIN_DIR/$bin" "$ROOT/bin/spark-rust-$bin"
+    fi
+    if [ "${NO_STRIP:-0}" != "1" ] && command -v strip >/dev/null 2>&1; then
+      strip --strip-unneeded "$ROOT/bin/spark-rust-$bin" 2>/dev/null || true
+    fi
+  done
+fi
 
 # Unified CLI & sbin/ daemon scripts (Apache Spark layout)
 install -m 0755 "$REPO/deploy/dist/bin/spark-rust" "$ROOT/bin/spark-rust"

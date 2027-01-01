@@ -17,7 +17,7 @@ members = [
 [workspace.package]
 edition = "2021"
 license = "Apache-2.0"
-version = "1.0.0"
+version = "1.0.1"
 
 [workspace.dependencies]
 datafusion = { version = "56.0.0", features = ["avro"] }
@@ -64,6 +64,12 @@ all = "warn"
 [profile.dev]
 debug = "line-tables-only"
 
+# Skip debuginfo for external dependencies so dev/CI builds and caches stay fast
+# and compact while preserving file:line backtraces in workspace crates.
+[profile.dev.package."*"]
+debug = false
+
 [profile.release]
 lto = "thin"
-codegen-units = 4
+codegen-units = 16
+strip = "symbols"

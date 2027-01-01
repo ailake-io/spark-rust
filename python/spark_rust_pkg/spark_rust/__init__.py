@@ -21,13 +21,14 @@ import time
 from pathlib import Path
 from typing import Dict, List, Optional
 
-__version__ = "1.0.0"
+__version__ = "1.0.1"
 __all__ = [
     "__version__",
     "SparkRustServer",
     "SparkRustCluster",
     "bin_dir",
     "binary_path",
+    "binary_command",
     "k8s_manifest_path",
     "start_connect_server",
     "start_standalone_cluster",
@@ -64,23 +65,38 @@ def k8s_manifest_path() -> Optional[Path]:
     return None
 
 
-def binary_path(name: str) -> str:
-    """Resolve a spark-rust binary (`connect`, `master`, `worker`, or `spark-rust-*`)."""
+def binary_command(name: str) -> List[str]:
+    """Resolve the command argv prefix to invoke `connect`, `master`, or `worker`.
+
+    Supports both the unified multicall binary (`spark-rust-bin <service>`) and
+    standalone/symlinked `spark-rust-<service>` binaries.
+    """
     canonical = name if name.startswith("spark-rust-") else f"spark-rust-{name}"
     short = name.removeprefix("spark-rust-")
     bdir = bin_dir()
     if bdir is not None:
         for candidate in (bdir / canonical, bdir / short):
             if candidate.is_file() and os.access(candidate, os.X_OK):
-                return str(candidate)
+                return [str(candidate)]
+        multicall = bdir / "spark-rust-bin"
+        if multicall.is_file() and os.access(multicall, os.X_OK):
+            return [str(multicall), short]
     for candidate in (canonical, short):
         found = shutil.which(candidate)
         if found:
-            return found
+            return [found]
+    found_multi = shutil.which("spark-rust-bin")
+    if found_multi:
+        return [found_multi, short]
     raise FileNotFoundError(
-        f"could not locate {canonical!r} binary; install the Linux spark-rust wheel "
+        f"could not locate {canonical!r} or 'spark-rust-bin'; install the Linux spark-rust wheel "
         "or run deploy/install.sh"
     )
+
+
+def binary_path(name: str) -> str:
+    """Resolve a spark-rust executable path (`connect`, `master`, `worker`, or `spark-rust-*`)."""
+    return binary_command(name)[0]
 
 
 def _pick_free_port(host: str = "127.0.0.1") -> int:
@@ -238,8 +254,8 @@ def start_connect_server(
     if env:
         child_env.update(env)
 
-    exe = binary_path("connect")
-    proc = subprocess.Popen([exe], env=child_env)
+    cmd = binary_command("connect")
+    proc = subprocess.Popen(cmd, env=child_env)
     try:
         _wait_for_port(host, port, wait_timeout, proc)
     except Exception:
@@ -275,7 +291,7 @@ def start_standalone_cluster(
 
     master_proc = subprocess.Popen(
         [
-            binary_path("master"),
+            *binary_command("master"),
             "--host",
             "127.0.0.1",
             "--port",
@@ -296,7 +312,7 @@ def start_standalone_cluster(
         for idx in range(workers):
             w_port = _pick_free_port("127.0.0.1")
             w_args = [
-                binary_path("worker"),
+                *binary_command("worker"),
                 f"127.0.0.1:{master_port}",
                 "--bind",
                 "127.0.0.1",
@@ -323,7 +339,7 @@ def start_standalone_cluster(
         connect_env["SPARK_RUST_CONNECT_ADDR"] = f"127.0.0.1:{connect_port}"
         connect_env.setdefault("SPARK_RUST_WAREHOUSE_DIR", str(work_dir / "warehouse"))
         connect_proc = subprocess.Popen(
-            [binary_path("connect")],
+            binary_command("connect"),
             env=connect_env,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,

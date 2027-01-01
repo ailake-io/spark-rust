@@ -1,6 +1,7 @@
 # Reproducible Benchmarks (`Spark 4.3.0` vs. `spark-rust` vs. `DuckDB`)
 
-This directory contains the exact 14-query suite used for the tables in
+This directory contains the exact 18-query suite (14 standard + 4 Big Data
+Parquet) used for the tables in
 [README.md](../../README.md), [README.pt-BR.md](../../README.pt-BR.md),
 [docs/en/compatibility.md](../../docs/en/compatibility.md), and
 [docs/pt/compatibilidade.md](../../docs/pt/compatibilidade.md).
@@ -29,13 +30,16 @@ chmod +x tools/bench/run.sh
 tools/bench/run.sh
 ```
 
-To also run the 50M-row multi-file Big Data Parquet workload (16 Snappy Parquet
-files, ~1.1 GB on disk: 50M multi-key `GROUP BY`, 50M 3-way star-schema join,
-50M Top-20 global sort, and 50M scan → 25M Parquet ETL write, all streaming
+To also run the multi-file Big Data Parquet workload (default 50M rows / 16
+Snappy files / ~1.1 GB on disk, or 100M rows / 32 Snappy files / ~2.2 GB on
+disk via `BIGDATA_ROWS=100000000`: multi-key `GROUP BY`, 3-way star-schema
+join, Top-20 global sort, and full scan → 50% Parquet ETL write, all streaming
 within the 3 GB memory cap):
 
 ```bash
 BIGDATA=1 tools/bench/run.sh
+# Or the 100M-row Big Data suite published in the v1.0.1 README:
+BIGDATA=1 BIGDATA_ROWS=100000000 tools/bench/run.sh
 ```
 
 Each engine runs sequentially under **4 CPU cores** (`taskset -c 0-3`) and

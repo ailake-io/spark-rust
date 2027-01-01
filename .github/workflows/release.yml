@@ -53,14 +53,22 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Install fast linker (mold)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends mold
+
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
         with:
-          key: release-${{ matrix.arch }}
+          key: release-v2-${{ matrix.arch }}
 
-      - name: Free runner disk space and configure swap
+      - name: Ensure disk space and swap
         run: |
-          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/.ghcup || true
+          AVAIL_GB="$(df -BG --output=avail / 2>/dev/null | tail -n 1 | tr -dc '0-9' || echo 0)"
+          if [ "${AVAIL_GB:-0}" -lt 25 ]; then
+            sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/.ghcup || true
+          fi
           MNT_GB="$(df -BG --output=avail /mnt 2>/dev/null | tail -n 1 | tr -dc '0-9' || echo 0)"
           if [ "${MNT_GB:-0}" -ge 10 ]; then
             SWAP_PATH="/mnt/swapfile"
@@ -73,14 +81,14 @@ jobs:
           df -h / /mnt || true
           free -h || true
 
-      - name: Build release binaries
+      - name: Build unified multicall release binary
+        env:
+          RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
         run: |
-          # Compile all shared library crates using all cores first, then link
-          # each binary sequentially so ThinLTO stays within runner RAM.
-          cargo build --release --workspace --lib
-          cargo build --release -j 2 -p spark-rust --bin master
-          cargo build --release -j 2 -p spark-rust --bin worker
-          cargo build --release -j 2 -p spark-rust --bin connect
+          # Build a single multicall binary (`spark-rust-bin`) instead of three
+          # separate ThinLTO binaries (master/worker/connect): ~3x faster LTO/link
+          # and ~3x smaller tarballs, Python wheels, and Docker images.
+          cargo build --release -p spark-rust --bin spark-rust-bin
 
       - name: Package SPARK_HOME tarball (Linux ${{ matrix.arch }})
         run: deploy/package.sh --skip-build --out-dir dist
@@ -88,12 +96,12 @@ jobs:
       - name: Build Linux Python wheel (${{ matrix.arch }})
         run: deploy/build-wheel.sh --skip-build --out-dir dist
 
-      - name: Stage stripped binaries for Docker image
+      - name: Stage stripped binary for Docker image
         run: |
           rm -rf deploy/docker/bin deploy/docker/jvm
           mkdir -p deploy/docker/bin deploy/docker/jvm
-          cp target/release/{master,worker,connect} deploy/docker/bin/
-          strip --strip-unneeded deploy/docker/bin/{master,worker,connect}
+          cp target/release/spark-rust-bin deploy/docker/bin/
+          strip --strip-unneeded deploy/docker/bin/spark-rust-bin || true
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3

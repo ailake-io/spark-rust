@@ -39,41 +39,50 @@ Cada engine rodou com os mesmos limites: **4 núcleos de CPU**
 Core i7-6820HQ. Spark 4.3.0 em `local[4]` com `--driver-memory 2g` e
 `spark.sql.shuffle.partitions=4`; DuckDB 2.0.1 (Cyanoptera) com `threads=4` e
 `memory_limit=3GB`; spark-rust em build release no modo local (4 partições,
-seguindo o limite de CPU), consultado pelo PySpark via Spark Connect. Cada
-valor é a mediana de 5 execuções após um aquecimento; os resultados foram
-idênticos nos três (14/14).
+seguindo o limite de CPU), consultado pelo PySpark via Spark Connect. Cada valor é a mediana de 5 execuções após um aquecimento (3 execuções na carga Big Data Parquet de 100M linhas); os resultados foram idênticos nos três motores (18/18).
 
 ### Consultas sobre `range()`
 
-| Consulta | Spark 4.3.0 (ms) | spark-rust (ms) | DuckDB 2.0.1 (ms) |
+| Consulta | Spark 4.3.0 (ms) | spark-rust `v1.0.1` (ms) | DuckDB 2.0.1 (ms) |
 |---|---:|---:|---:|
-| agregação, 10M linhas | 158,3 | **27,8** | 32,4 |
-| `GROUP BY` 1.000 chaves, 10M linhas | 219,7 | **41,9** | 121,2 |
-| `GROUP BY` 1M chaves, 10M linhas | 1.290,1 | **208,7** | 586,9 |
-| join 5M × 1,7M | 1.078,3 | **67,0** | 231,7 |
-| `count(DISTINCT)`, 10M linhas | 249,5 | **67,2** | 231,0 |
-| ordenação 10M, `LIMIT 5` | 284,1 | **34,8** | 146,2 |
-| janela `row_number()`, 2M linhas | 302,6 | **147,3** | 179,2 |
-| `concat` + `LIKE` em strings, 5M linhas | 307,5 | **85,5** | 304,1 |
-| CTE + filtro, 20M linhas | 72,3 | **45,5** | 130,2 |
-| agregação, 50M linhas | 114,7 | **89,8** | 132,7 |
+| agregação, 10M linhas | 177,1 | **25,5** | 30,1 |
+| `GROUP BY` 1.000 chaves, 10M linhas | 242,8 | **39,8** | 110,8 |
+| `GROUP BY` 1M chaves, 10M linhas | 1.234,5 | **198,4** | 561,9 |
+| join 5M × 1,7M | 967,1 | **63,7** | 213,4 |
+| `count(DISTINCT)`, 10M linhas | 286,8 | **64,1** | 201,4 |
+| ordenação 10M, `LIMIT 5` | 315,8 | **33,7** | 109,8 |
+| janela `row_number()`, 2M linhas | 279,3 | **140,5** | 182,9 |
+| `concat` + `LIKE` em strings, 5M linhas | 287,2 | **81,3** | 254,0 |
+| CTE + filtro, 20M linhas | 64,6 | **40,5** | 114,0 |
+| agregação, 50M linhas | 126,1 | **78,9** | 122,7 |
 
-### Consultas em arquivos Parquet (5M linhas, Snappy) e pico de memória
+### Consultas em arquivos Parquet (5M linhas, Snappy)
 
 Arquivos Parquet pré-gerados em disco (4 arquivos `fact` de 1,25M linhas + `dim` de 100k linhas), com o mesmo limite de 4 núcleos e 3 GB de memória:
 
-| Cenário | Spark 4.3.0 | spark-rust | DuckDB 2.0.1 |
+| Cenário | Spark 4.3.0 | spark-rust `v1.0.1` | DuckDB 2.0.1 |
 |---|---:|---:|---:|
-| Parquet filtro + `GROUP BY` 1.000 chaves, 5M linhas | 297,9 ms | **36,4 ms** | 39,5 ms |
-| Parquet join 5M × 100k + agregação | 252,7 ms | **49,0 ms** | 64,9 ms |
-| Parquet ordenação 5M, `LIMIT 10` | 242,4 ms | **11,8 ms** | 33,2 ms |
-| escrita Parquet 5M linhas (Snappy) | 543,8 ms | **115,1 ms** | 339,7 ms |
-| Pico de memória RSS (`VmHWM`, suíte completa) | 2.397,8 MB | **276,0 MB** | 462,3 MB |
+| Parquet filtro + `GROUP BY` 1.000 chaves, 5M linhas | 279,9 ms | 34,8 ms | **33,3 ms** |
+| Parquet join 5M × 100k + agregação | 258,6 ms | **36,9 ms** | 59,5 ms |
+| Parquet ordenação 5M, `LIMIT 10` | 244,2 ms | **11,7 ms** | 30,1 ms |
+| escrita Parquet 5M linhas (Snappy) | 556,7 ms | **111,5 ms** | 312,5 ms |
+
+### Carga Big Data Parquet (100M linhas, 32 arquivos, ~2,2 GB em disco) e pico de memória
+
+Dataset estrela multi-arquivo Parquet Snappy (`fact_100m`: 32 arquivos × 3,125M linhas; `dim_store`: 1.000 linhas; `dim_cat`: 50 linhas), processado em streaming dentro do mesmo limite de **4 núcleos / 3 GB de RAM**:
+
+| Cenário | Spark 4.3.0 | spark-rust `v1.0.1` | DuckDB 2.0.1 |
+|---|---:|---:|---:|
+| BigData 100M Parquet filtro + `GROUP BY` 5k chaves | 1.882,3 ms | **469,8 ms** | 636,6 ms |
+| BigData 100M Parquet join estrela 3 tabelas + agg | 5.233,1 ms | **562,1 ms** | 913,8 ms |
+| BigData 100M Parquet filtro + ordenação Top-20 | 3.106,7 ms | **166,1 ms** | 917,9 ms |
+| BigData 100M ETL scan → escrita 50M Parquet | 9.241,7 ms | **2.198,4 ms** | 2.290,3 ms |
+| Pico de memória RSS (`VmHWM`, suíte de 18 consultas) | 2.661,2 MB | **457,4 MB** | 400,8 MB |
 
 Como ler:
 
-- O spark-rust (`--release` com Thin LTO, release `v1.0.0`) foi o mais rápido em **14 de 14 consultas** frente tanto ao Apache Spark 4.3.0 (**1,28×** até **20,57×** em Top-N sobre Parquet e **16,08×** em join 5M × 1,7M) quanto ao DuckDB 2.0.1 (**10 de 10** em `range()` e **4 de 4** em Parquet — **1,08×** a **4,20×**, incluindo escrita Parquet 5M Snappy em **115,1 ms**, **2,95× mais rápido** que o DuckDB 2.0.1), consumindo **8,7× menos RAM** que o Spark (`276 MB` vs. `2.398 MB`) e **1,7× menos** que o DuckDB 2.0.1 (`462 MB`).
-- Script reproduzível e SQL exato das 14 consultas: [`tools/bench/run_benchmark.py`](../../tools/bench/run_benchmark.py) e [`tools/bench/run.sh`](../../tools/bench/run.sh) (nota: `q01` roda primeiro e inclui `avg(id)`, enquanto `q10` roda depois com JIT da JVM aquecido e sem `avg(id)`, e `q09` filtra 1/7 das linhas antes de agregar).
+- O spark-rust (`--release` com Thin LTO, release `v1.0.1`, incluindo `SparkFusedInt32PairAggExec` e `SparkFusedStarJoinAggExec`) foi o mais rápido em **18 de 18 consultas** frente ao Apache Spark 4.3.0 (**1,59×** até **20,82×** em Top-N sobre Parquet e **18,71×** em Big Data 100M Top-20) e em **17 de 18 consultas** frente ao DuckDB 2.0.1 (**10 de 10** em `range()`, **3 de 4** em Parquet 5M — a 1,5 ms incluindo gRPC Connect em `p01` — e **4 de 4** na carga **Big Data Parquet de 100M linhas**, até **5,53×** mais rápido), consumindo **5,8× menos RAM de pico** que o Spark (`457,4 MB` vs. `2.661,2 MB`).
+- Script reproduzível e SQL exato das 18 consultas: [`tools/bench/run_benchmark.py`](../../tools/bench/run_benchmark.py) e [`tools/bench/run.sh`](../../tools/bench/run.sh) (`BIGDATA=1 BIGDATA_ROWS=100000000 tools/bench/run.sh`; nota: `q01` roda primeiro e inclui `avg(id)`, enquanto `q10` roda depois com JIT da JVM aquecido e sem `avg(id)`, e `q09` filtra 1/7 das linhas antes de agregar). Veja [CHANGELOG.md](../../CHANGELOG.md) para a lista completa de mudanças da `v1.0.1`.
 - Os números do spark-rust incluem a ida e volta do Spark Connect e a
   transferência Arrow; Spark e DuckDB rodaram no próprio processo.
 - É um notebook com dados gerados: use para ordem de grandeza, não como
@@ -108,7 +117,7 @@ Na sonda ampla `p127` contra o Apache Spark 4.3.0 (20 collations × 42 palavras 
 - **GraphX** tem runtime distribuído BSP/Pregel sobre TCP com suporte a endereços multi-host (`TcpBspCluster::bind_hosts`), timeouts de `accept`/leitura para detecção de queda de peer, placement round-robin a partir de workers do scheduler (`TcpBspCluster::from_scheduler_workers` / `plan_cluster_placement`) e recuperação tolerante a falhas via checkpoints de superstep (`distributed_pregel_fault_tolerant`, **5/5** testes unitários + validação multi-host em **3 containers Docker independentes** com queda de worker no superstep 2, rollback de checkpoint e convergência exata de `12/12` vértices).
 - **SQL e formatos**: subconsultas `IN`/`NOT IN` multi-valor (`F.struct("a","b").isin(s2.select("x","y"))`) suportam 3VL exato para `NULL`s e emitem `[DATATYPE_MISMATCH.IN_SUBQUERY_LENGTH_MISMATCH]` em aridade divergente; `LateralJoin` aceita subconsultas aninhadas (`Scalar`, `In`, `Exists`) e o fallback de `LATERAL` usa `SPARK_RUST_LATERAL_MAX_BINDINGS` (padrão 10.000) como limite de cache em memória (com evicção na saturação, sem erro acima de 10 mil valores externos distintos; validado ao vivo com 15 valores distintos e `MAX_BINDINGS=3`). `to_avro` sem schema coincide byte a byte com o Spark 4.3.0 inclusive em literais (6/6), e leitura/escrita Avro particionada em MinIO S3 real com `avroSchemaUrl` HTTPS foi validada ao vivo contra o Spark 4.3.0. O formato **AI-Lake (`format("ailake")`)** suporta leitura e escrita completas via Spark Connect (`SaveMode` `overwrite`/`append`/`error`/`ignore`), arquivos únicos e diretórios multi-arquivo em disco local e object storage (`s3://`, `gs://`, `abfss://`, `oci://`), opções de armazenamento/índice (`embeddingColumn`, `metric`, `precision` `f32`/`f16`/`i8`, `preNormalize`, `hnswM`, `hnswEfConstruction`, `keepRawForReranking`, `indexType`, `includeEmbeddings`) e busca vetorial kNN multi-arquivo via opções de leitura (`queryVector`/`k`/`ef`) ou pela função de tabela SQL `ailake_search(path, query_vector [, k [, ef [, column [, include_embeddings]]]])` (validado em **5/5** `native_sql_ailake_compat` + **5/5** checks ao vivo via PySpark Connect e MinIO `s3://` real). O writer Parquet paralelo usa `tokio::task::JoinSet` com cancelamento (`abort_all`) e espera das partições irmãs antes de propagar erro (`5/5` `spark_parquet_write`). A contagem de `COUNT(DISTINCT)` em `UNICODE_AI` agora também coincide com o Spark 4.3.0 (`28/28`).
 - **RDD**: no adaptador Python (`python/spark_rust_rdd.py`), `cartesian` executa de forma distribuída em chunks limitados (sem `.collect()` no driver, sem fallback `crossJoin`), com spill automático para disco via `SpooledTemporaryFile` em partições grandes/desbalanceadas (`SPARK_RUST_CARTESIAN_SPILL_BYTES`, padrão `4 MiB`) e cache único de descoberta de partições desconhecidas liberado explicitamente em `unpersist()` e via `weakref.finalize`, preservando `P_l * P_r` partições, reavaliação por elemento/partição e atalho para esquerda vazia; `saveAsTextFile` usa `write_text_rdd_with_options` em streaming por partição tanto em disco local quanto em object storage remoto (`RemoteTextPartUploader` com `put_multipart` em chunks de 5 MiB em todos os 7 codecs — `uncompressed`, `gzip`, `bzip2`, `deflate`, `snappy`, `lz4` via `HadoopBlockWriter` em blocos de 256 KiB e `zstd` — além de prefixo de staging remoto e guardas `Drop` contra cancelamento abrupto e rollback completo em qualquer erro tardio), preservando exatamente 1 arquivo `part-00000..part-(N-1)` por partição (incluindo partições vazias, `emptyRDD` e `NativeSession::read_batches` preservando partições explícitas sob volume) e verificando existência prévia sem disparar acumuladores — validado nos testes versionados `test_spark_rust_rdd_cartesian_accumulators.py`, `test_spark_rust_rdd_save_text_accumulators.py`, `test_spark_rust_rdd_lineage.py`, spill forçado de `cartesian`, ações repetidas + `unpersist()`, e **MinIO `s3://` real** (erro tardio com zero sobras, multipart > 5 MiB plain/gzip e streaming `deflate`/`snappy`/`lz4`). No `engine-rdd`, `PySparkHashProfile::configured()` permite selecionar o perfil CPython globalmente via `SPARK_RUST_PYSPARK_HASH_PROFILE=auto|siphash13|siphash24` (mantendo `SipHash24` como padrão para retrocompatibilidade com fixtures Python 3.10), além de `PySparkAutoPartitioner`.
-- **Regressão consolidada na release `v1.0.0`**: **655/655** testes Rust em 91 suítes (`--workspace --lib` + `-p engine-rdd --tests` + `-p engine-cluster --tests`, incluindo **20/20** `write_commit_ledger_tests` e **22/22** `streaming::checkpoint_tests`, mais 5 suítes de integração `engine-connect`) + integração ao vivo em **MinIO `s3://` real** (incluindo substituição concorrente por peer), recuperação de queda antes de `commit(end)` na Python Data Source de streaming, testes Python RDD versionados, spill forçado de `cartesian` (`4 KiB`), smoke de instalação/implantação via `deploy/install.sh` + cluster Ballista (`master` + `worker`s + `connect`) e baterias diferenciais ao vivo contra Apache Spark 4.3.0 — 100% verdes.
+- **Regressão consolidada até a release `v1.0.1`**: **655/655** testes Rust em 91 suítes + **0 warnings de compilação** em todo o workspace + integração ao vivo em **MinIO `s3://` real**, recuperação de queda antes de `commit(end)` na Python Data Source de streaming, testes Python RDD versionados, spill forçado de `cartesian` (`4 KiB`), sondas diferenciais da `v1.0.1` (11/11 escritores CSV e JSON idênticos byte-a-byte ao Spark, coerção de retorno em `@udf` Arrow, `parse_json` com chaves duplicadas, `LATERAL variant_explode` não-anulável, `VALUES ... PIVOT/UNPIVOT`, opções XML, `DATETIME_WEEK_BASED_PATTERN`, `format_string`), smoke de empacotamento com binário unificado `spark-rust-bin` e a suíte Big Data de 18 consultas / 100M linhas — 100% verdes.
 - **Diferenças arquiteturais aceitas**: `EXPLAIN` descreve os operadores do DataFusion em vez de Catalyst/codegen JVM; ordem das linhas sem `ORDER BY` é própria e estável; collations Unicode usam ICU4X (Spark usa ICU4J).
 
 - As APIs `SparkContext`/RDD não fazem parte do Spark Connect.

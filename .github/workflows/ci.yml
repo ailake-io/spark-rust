@@ -53,13 +53,24 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Install fast linker (mold)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends mold
+
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
+        with:
+          key: ci-v2
 
       - name: Check workspace compilation
+        env:
+          RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
         run: cargo check --workspace --bins --tests
 
       - name: Run workspace unit tests
+        env:
+          RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
         run: cargo test --workspace --lib -- --test-threads=4
 
   python-rdd-unit:

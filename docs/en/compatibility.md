@@ -39,41 +39,50 @@ Each engine ran under the same limits: **4 CPU cores** (`taskset -c 0-3`) and
 Spark 4.3.0 in `local[4]` with `--driver-memory 2g` and
 `spark.sql.shuffle.partitions=4`; DuckDB 2.0.1 (Cyanoptera) with `threads=4`,
 `memory_limit=3GB`; spark-rust release build in local mode (4 partitions,
-following the CPU limit), queried by PySpark over Spark Connect. Each value is
-the median of 5 runs after one warm-up; results were identical in all three
-engines (14/14).
+following the CPU limit), queried by PySpark over Spark Connect. Each value is the median of 5 runs after one warm-up (3 runs for the 100M-row Big Data Parquet workload); results were identical in all three engines (18/18).
 
 ### Queries over `range()`
 
-| Query | Spark 4.3.0 (ms) | spark-rust (ms) | DuckDB 2.0.1 (ms) |
+| Query | Spark 4.3.0 (ms) | spark-rust `v1.0.1` (ms) | DuckDB 2.0.1 (ms) |
 |---|---:|---:|---:|
-| aggregate, 10M rows | 158.3 | **27.8** | 32.4 |
-| `GROUP BY` 1,000 keys, 10M rows | 219.7 | **41.9** | 121.2 |
-| `GROUP BY` 1M keys, 10M rows | 1,290.1 | **208.7** | 586.9 |
-| join 5M × 1.7M | 1,078.3 | **67.0** | 231.7 |
-| `count(DISTINCT)`, 10M rows | 249.5 | **67.2** | 231.0 |
-| sort 10M, `LIMIT 5` | 284.1 | **34.8** | 146.2 |
-| `row_number()` window, 2M rows | 302.6 | **147.3** | 179.2 |
-| string `concat` + `LIKE`, 5M rows | 307.5 | **85.5** | 304.1 |
-| CTE + filter, 20M rows | 72.3 | **45.5** | 130.2 |
-| aggregate, 50M rows | 114.7 | **89.8** | 132.7 |
+| aggregate, 10M rows | 177.1 | **25.5** | 30.1 |
+| `GROUP BY` 1,000 keys, 10M rows | 242.8 | **39.8** | 110.8 |
+| `GROUP BY` 1M keys, 10M rows | 1,234.5 | **198.4** | 561.9 |
+| join 5M × 1.7M | 967.1 | **63.7** | 213.4 |
+| `count(DISTINCT)`, 10M rows | 286.8 | **64.1** | 201.4 |
+| sort 10M, `LIMIT 5` | 315.8 | **33.7** | 109.8 |
+| `row_number()` window, 2M rows | 279.3 | **140.5** | 182.9 |
+| string `concat` + `LIKE`, 5M rows | 287.2 | **81.3** | 254.0 |
+| CTE + filter, 20M rows | 64.6 | **40.5** | 114.0 |
+| aggregate, 50M rows | 126.1 | **78.9** | 122.7 |
 
-### Queries over Parquet files (5M rows, Snappy) and peak memory
+### Queries over Parquet files (5M rows, Snappy)
 
 Pre-generated Parquet files on disk (four 1.25M-row `fact` files + one 100k-row `dim` file), under the same 4-core and 3 GB limits:
 
-| Scenario | Spark 4.3.0 | spark-rust | DuckDB 2.0.1 |
+| Scenario | Spark 4.3.0 | spark-rust `v1.0.1` | DuckDB 2.0.1 |
 |---|---:|---:|---:|
-| Parquet filter + `GROUP BY` 1,000 keys, 5M rows | 297.9 ms | **36.4 ms** | 39.5 ms |
-| Parquet join 5M × 100k + aggregate | 252.7 ms | **49.0 ms** | 64.9 ms |
-| Parquet sort 5M, `LIMIT 10` | 242.4 ms | **11.8 ms** | 33.2 ms |
-| Parquet write 5M rows (Snappy) | 543.8 ms | **115.1 ms** | 339.7 ms |
-| Peak RSS (`VmHWM`, full suite) | 2,397.8 MB | **276.0 MB** | 462.3 MB |
+| Parquet filter + `GROUP BY` 1,000 keys, 5M rows | 279.9 ms | 34.8 ms | **33.3 ms** |
+| Parquet join 5M × 100k + aggregate | 258.6 ms | **36.9 ms** | 59.5 ms |
+| Parquet sort 5M, `LIMIT 10` | 244.2 ms | **11.7 ms** | 30.1 ms |
+| Parquet write 5M rows (Snappy) | 556.7 ms | **111.5 ms** | 312.5 ms |
+
+### Big Data Parquet workload (100M rows, 32 files, ~2.2 GB on disk) and peak memory
+
+Multi-file Snappy Parquet star-schema dataset (`fact_100m`: 32 files × 3.125M rows; `dim_store`: 1,000 rows; `dim_cat`: 50 rows), streaming within the same **4 cores / 3 GB RAM** cgroup limit:
+
+| Scenario | Spark 4.3.0 | spark-rust `v1.0.1` | DuckDB 2.0.1 |
+|---|---:|---:|---:|
+| BigData 100M Parquet filter + `GROUP BY` 5k keys | 1,882.3 ms | **469.8 ms** | 636.6 ms |
+| BigData 100M Parquet 3-way star join + agg | 5,233.1 ms | **562.1 ms** | 913.8 ms |
+| BigData 100M Parquet filter + Top-20 sort | 3,106.7 ms | **166.1 ms** | 917.9 ms |
+| BigData 100M ETL scan → 50M Parquet write | 9,241.7 ms | **2,198.4 ms** | 2,290.3 ms |
+| Peak RSS (`VmHWM`, full 18-query suite) | 2,661.2 MB | **457.4 MB** | 400.8 MB |
 
 How to read it:
 
-- spark-rust (`--release` with Thin LTO, release `v1.0.0`) was fastest on **14 of 14 queries** against both Apache Spark 4.3.0 (**1.28×** up to **20.57×** on Parquet Top-N and **16.08×** on join 5M × 1.7M) and DuckDB 2.0.1 (**10 of 10** over `range()` and **4 of 4** over Parquet — **1.08×** to **4.20×**, including 5M-row Snappy Parquet write in **115.1 ms**, **2.95× faster** than DuckDB 2.0.1), while using **8.7× less RAM** than Spark (`276 MB` vs. `2,398 MB`) and **1.7× less** than DuckDB 2.0.1 (`462 MB`).
-- Reproducible benchmark script and exact SQL for all 14 queries: [`tools/bench/run_benchmark.py`](../../tools/bench/run_benchmark.py) and [`tools/bench/run.sh`](../../tools/bench/run.sh) (note: `q01` runs first and includes `avg(id)`, whereas `q10` runs later with warm JVM JIT and omits `avg(id)`, and `q09` filters to 1/7 of rows before aggregating).
+- spark-rust (`--release` with Thin LTO, release `v1.0.1`, including `SparkFusedInt32PairAggExec` and `SparkFusedStarJoinAggExec`) was fastest on **18 of 18 queries** against Apache Spark 4.3.0 (**1.59×** up to **20.82×** on Parquet Top-N and **18.71×** on 100M Big Data Top-20) and **17 of 18 queries** against DuckDB 2.0.1 (**10 of 10** over `range()`, **3 of 4** over 5M Parquet — within 1.5 ms including Spark Connect gRPC on `p01` — and **4 of 4** on the **100M-row Big Data Parquet** workload, up to **5.53×** faster), while using **5.8× less peak RAM** than Spark (`457.4 MB` vs. `2,661.2 MB`).
+- Reproducible benchmark script and exact SQL for all 18 queries: [`tools/bench/run_benchmark.py`](../../tools/bench/run_benchmark.py) and [`tools/bench/run.sh`](../../tools/bench/run.sh) (`BIGDATA=1 BIGDATA_ROWS=100000000 tools/bench/run.sh`; note: `q01` runs first and includes `avg(id)`, whereas `q10` runs later with warm JVM JIT and omits `avg(id)`, and `q09` filters to 1/7 of rows before aggregating). See [CHANGELOG.md](../../CHANGELOG.md) for the complete `v1.0.1` change list.
 - Spark Connect adds a round trip and Arrow transfer to spark-rust's numbers;
   Spark and DuckDB ran in-process.
 - This is one laptop and generated data: use it for orders of magnitude, not
@@ -107,7 +116,7 @@ The engine uses ICU4X for Unicode sort keys and locale tailoring. On the full `p
 - **GraphX** provides distributed BSP/Pregel over TCP with multi-host binding (`TcpBspCluster::bind_hosts`), peer accept/read timeouts for dead-worker detection, scheduler worker placement (`TcpBspCluster::from_scheduler_workers` / `plan_cluster_placement`), and fault-tolerant superstep checkpointing with worker crash recovery (`distributed_pregel_fault_tolerant`, **5/5** unit tests + live multi-host verification across **3 independent Docker containers** with a superstep-2 crash, checkpoint rollback, and exact `12/12` vertex convergence).
 - **SQL and formats**: multi-value `IN`/`NOT IN` subqueries (`F.struct("a","b").isin(s2.select("x","y"))`) preserve exact SQL 3VL NULL handling and raise `[DATATYPE_MISMATCH.IN_SUBQUERY_LENGTH_MISMATCH]` on arity mismatch; `LateralJoin` supports nested subqueries (`Scalar`, `In`, `Exists`) and the `LATERAL` fallback uses `SPARK_RUST_LATERAL_MAX_BINDINGS` (default 10,000) as a bounded memoization cache (evicting on saturation rather than failing past 10k distinct outer values; verified live with 15 distinct outer values and `MAX_BINDINGS=3`). `to_avro` without schema matches Spark 4.3.0 byte-for-byte on literals (6/6), and partitioned Avro read/write on real MinIO S3 with HTTPS `avroSchemaUrl` was verified live against Spark 4.3.0. **AI-Lake (`format("ailake")`)** supports full read/write over Spark Connect (`SaveMode` `overwrite`/`append`/`error`/`ignore`), single files and multi-file directories on both local FS and object storage (`s3://`, `gs://`, `abfss://`, `oci://`), storage/index options (`embeddingColumn`, `metric`, `precision` `f32`/`f16`/`i8`, `preNormalize`, `hnswM`, `hnswEfConstruction`, `keepRawForReranking`, `indexType`, `includeEmbeddings`), and multi-file kNN search via DataFrame `queryVector`/`k`/`ef` options or the SQL table-valued function `ailake_search(path, query_vector [, k [, ef [, column [, include_embeddings]]]])` (verified in **5/5** `native_sql_ailake_compat` + **5/5** live PySpark Connect & MinIO `s3://` checks). The parallel Parquet writer uses `tokio::task::JoinSet` to abort and await every sibling partition task before returning an error (`5/5` `spark_parquet_write`). `UNICODE_AI` `COUNT(DISTINCT)` now matches Spark 4.3.0 (`28/28`).
 - **RDD**: in the Python adapter (`python/spark_rust_rdd.py`), `cartesian` runs fully distributed in bounded 2048-row chunks (no driver `.collect()`, no `crossJoin` fallback), spills skewed/large partition inputs to disk via `SpooledTemporaryFile` (`SPARK_RUST_CARTESIAN_SPILL_BYTES`, default `4 MiB`), and reuses a single unknown-partition discovery cache across repeated actions with explicit cleanup in `unpersist()` and `weakref.finalize`, preserving `P_l * P_r` partitions, per-left-item right re-evaluation, and empty-left short-circuiting; `saveAsTextFile` uses streaming per-partition `write_text_rdd_with_options` on both local FS and remote object storage (`RemoteTextPartUploader` using 5 MiB `put_multipart` streaming chunks across all 7 codecs — `uncompressed`, `gzip`, `bzip2`, `deflate`, `snappy`, `lz4` via 256 KiB `HadoopBlockWriter`, and `zstd` — plus a remote staging prefix, async `Drop` guards for abrupt cancellation, and full rollback of all written keys on any late error), emitting exact 1-file-per-partition layouts (`part-00000..part-(N-1)` including empty partitions, `emptyRDD`, and `NativeSession::read_batches` coalescing explicit partitions under volume) and pre-evaluation `PATH_ALREADY_EXISTS` guards — verified via `test_spark_rust_rdd_cartesian_accumulators.py`, `test_spark_rust_rdd_save_text_accumulators.py`, `test_spark_rust_rdd_lineage.py`, forced-spill skewed `cartesian`, repeated actions + `unpersist()`, and **live MinIO `s3://`** (late failure with zero debris, > 5 MiB plain/gzip multipart, and streaming `deflate`/`snappy`/`lz4`). In `engine-rdd`, `PySparkHashProfile::configured()` allows selecting the CPython profile process-wide via `SPARK_RUST_PYSPARK_HASH_PROFILE=auto|siphash13|siphash24` (keeping `SipHash24` default for backward compatibility with Python 3.10 fixtures), alongside `PySparkAutoPartitioner`.
-- **Consolidated regression at release `v1.0.0`**: **655/655** Rust tests across 91 suites (`--workspace --lib` + `-p engine-rdd --tests` + `-p engine-cluster --tests`, including **20/20** `write_commit_ledger_tests` and **22/22** `streaming::checkpoint_tests`, plus 5 `engine-connect` integration suites) + live **MinIO `s3://`** integration (including concurrent peer replacement), live Python `DataSource.streamReader` crash-before-commit restart recovery, versioned Python RDD suites, forced-spill `cartesian` (`4 KiB`), `deploy/install.sh` + installed Ballista cluster smoke (`master` + `worker`s + `connect`), and live differential suites against Apache Spark 4.3.0 — 100% passing.
+- **Consolidated regression through release `v1.0.1`**: **655/655** Rust tests across 91 suites + **0 compiler warnings** workspace-wide + live **MinIO `s3://`** integration, live Python `DataSource.streamReader` crash-before-commit restart recovery, versioned Python RDD suites, forced-spill `cartesian` (`4 KiB`), `v1.0.1` differential probes (11/11 byte-exact Spark CSV & JSON writers, Arrow `@udf` return-type coercion, `parse_json` duplicate keys, non-nullable `LATERAL variant_explode`, `VALUES ... PIVOT/UNPIVOT`, XML options, `DATETIME_WEEK_BASED_PATTERN`, `format_string`), unified multicall `spark-rust-bin` packaging smoke, and the 18-query / 100M-row Big Data benchmark — 100% passing.
 - **Accepted architectural differences**: `EXPLAIN` prints DataFusion plans rather than Catalyst/JVM codegen; row order without `ORDER BY` is deterministic in spark-rust; Unicode collations use ICU4X (Spark uses ICU4J).
 
 - `SparkContext`/RDD APIs are not part of Spark Connect. `python/spark_rust_rdd.py`

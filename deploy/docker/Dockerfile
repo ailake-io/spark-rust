@@ -3,7 +3,7 @@
 # host or CI runner), so the image needs no Rust toolchain.
 FROM ubuntu:24.04
 
-ARG VERSION=1.0.0
+ARG VERSION=1.0.1
 # WITH_JVM=1 adds Java 21 and the JVM bridge for Java/Scala UDFs and JARs.
 ARG WITH_JVM=0
 
@@ -24,7 +24,12 @@ RUN apt-get update \
 COPY deploy/docker/bin/ /usr/local/bin/
 COPY deploy/docker/jvm/ /opt/jvm-bridge/
 
-RUN ln -sf /usr/local/bin/master /usr/local/bin/spark-rust-master \
+RUN if [ -x /usr/local/bin/spark-rust-bin ]; then \
+      ln -sf /usr/local/bin/spark-rust-bin /usr/local/bin/master \
+   && ln -sf /usr/local/bin/spark-rust-bin /usr/local/bin/worker \
+   && ln -sf /usr/local/bin/spark-rust-bin /usr/local/bin/connect; \
+    fi \
+ && ln -sf /usr/local/bin/master /usr/local/bin/spark-rust-master \
  && ln -sf /usr/local/bin/worker /usr/local/bin/spark-rust-worker \
  && ln -sf /usr/local/bin/connect /usr/local/bin/spark-rust-connect
 

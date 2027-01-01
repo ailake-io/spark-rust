@@ -12,7 +12,7 @@ cd "$REPO"
 
 OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
 if [ "$OS" != "linux" ]; then
-  echo "spark-rust v1.0.0 wheels target Linux only (detected: $OS)" >&2
+  echo "spark-rust v1.0.1 wheels target Linux only (detected: $OS)" >&2
   exit 1
 fi
 
@@ -56,7 +56,7 @@ fi
 
 if [ -z "$BIN_DIR" ]; then
   if [ "$SKIP_BUILD" -eq 0 ]; then
-    cargo build --release -j "${JOBS:-4}" -p spark-rust --bin master --bin worker --bin connect
+    cargo build --release -j "${JOBS:-4}" -p spark-rust --bin spark-rust-bin
   fi
   BIN_DIR="$REPO/target/release"
 fi
@@ -64,9 +64,9 @@ fi
 if [ -z "$PLAT_TAG" ]; then
   MAX_GLIBC=""
   if command -v objdump >/dev/null 2>&1; then
-    for b in connect master worker; do
-      cand="$BIN_DIR/spark-rust-$b"
-      [ -f "$cand" ] || cand="$BIN_DIR/$b"
+    for b in spark-rust-bin connect master worker; do
+      cand="$BIN_DIR/$b"
+      [ -f "$cand" ] || cand="$BIN_DIR/spark-rust-$b"
       [ -f "$cand" ] || continue
       ver="$(objdump -T "$cand" 2>/dev/null | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sed 's/GLIBC_//' | sort -Vu | tail -n 1 || true)"
       if [ -n "$ver" ]; then
@@ -155,13 +155,7 @@ add_file("spark_rust/_k8s/spark-rust.yaml", (repo / "deploy" / "k8s" / "spark-ru
 add_file("spark_rust_rdd.py", (repo / "python" / "spark_rust_rdd.py").read_bytes(), 0o644)
 add_file("spark_rust_hll_tables.py", (repo / "python" / "spark_rust_hll_tables.py").read_bytes(), 0o644)
 
-for bin_name in ("master", "worker", "connect"):
-    src = bin_dir / f"spark-rust-{bin_name}"
-    if not src.is_file():
-        src = bin_dir / bin_name
-    if not src.is_file():
-        raise FileNotFoundError(f"missing release binary {bin_name} in {bin_dir}")
-    data = src.read_bytes()
+def maybe_strip(data: bytes) -> bytes:
     if os.environ.get("NO_STRIP", "0") != "1":
         import shutil, subprocess, tempfile
         if shutil.which("strip"):
@@ -173,7 +167,19 @@ for bin_name in ("master", "worker", "connect"):
                 data = Path(tmp_bin).read_bytes()
             finally:
                 Path(tmp_bin).unlink(missing_ok=True)
-    add_file(f"spark_rust/_bin/spark-rust-{bin_name}", data, 0o755)
+    return data
+
+multicall = bin_dir / "spark-rust-bin"
+if multicall.is_file():
+    add_file("spark_rust/_bin/spark-rust-bin", maybe_strip(multicall.read_bytes()), 0o755)
+else:
+    for bin_name in ("master", "worker", "connect"):
+        src = bin_dir / f"spark-rust-{bin_name}"
+        if not src.is_file():
+            src = bin_dir / bin_name
+        if not src.is_file():
+            raise FileNotFoundError(f"missing release binary spark-rust-bin or {bin_name} in {bin_dir}")
+        add_file(f"spark_rust/_bin/spark-rust-{bin_name}", maybe_strip(src.read_bytes()), 0o755)
 
 add_file(f"{dist_info}/METADATA", metadata.encode("utf-8"), 0o644)
 add_file(f"{dist_info}/WHEEL", wheel_meta.encode("utf-8"), 0o644)

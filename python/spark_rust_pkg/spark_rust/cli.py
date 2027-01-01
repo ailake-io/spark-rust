@@ -9,12 +9,12 @@ import shutil
 import subprocess
 import sys
 
-from . import __version__, bin_dir, binary_path, k8s_manifest_path
+from . import __version__, bin_dir, binary_command, k8s_manifest_path
 
 
 def _exec_binary(name: str, argv: list[str]) -> None:
-    exe = binary_path(name)
-    os.execv(exe, [exe, *argv])
+    cmd = binary_command(name)
+    os.execv(cmd[0], [*cmd, *argv])
 
 
 def main_connect() -> None:

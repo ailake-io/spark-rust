@@ -6,7 +6,7 @@
 #
 # Options:
 #   deploy/install.sh [PREFIX]                 (default ~/.local; builds from source inside a repo checkout)
-#   deploy/install.sh --version v1.0.0         (download specific GitHub Release tarball + verify SHA-256)
+#   deploy/install.sh --version v1.0.1         (download specific GitHub Release tarball + verify SHA-256)
 #   deploy/install.sh --tarball FILE           (install from a local .tar.gz distribution archive)
 #   deploy/install.sh --from-source            (compile --release from local checkout and install)
 #   deploy/install.sh --no-build               (with --from-source, reuse existing target/release binaries)
@@ -31,7 +31,7 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --prefix) PREFIX="${2:?--prefix requires a path}"; shift 2 ;;
     --home) INSTALL_HOME="${2:?--home requires a path}"; shift 2 ;;
-    --version) VERSION="${2:?--version requires a tag, e.g. v1.0.0}"; shift 2 ;;
+    --version) VERSION="${2:?--version requires a tag, e.g. v1.0.1}"; shift 2 ;;
     --tarball) TARBALL="${2:?--tarball requires a file path}"; shift 2 ;;
     --from-source) FROM_SOURCE=1; shift ;;
     --no-build) NO_BUILD=1; shift ;;
@@ -72,7 +72,7 @@ fi
 
 OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
 if [ "$OS" != "linux" ]; then
-  echo "spark-rust v1.0.0 currently supports Linux only (detected: $OS)." >&2
+  echo "spark-rust v1.0.1 currently supports Linux only (detected: $OS)." >&2
   exit 1
 fi
 
@@ -150,7 +150,7 @@ else
     VERSION="$(curl -fsSL "https://api.github.com/repos/${REPO_SLUG}/releases/latest" \
       | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
     if [ -z "$VERSION" ]; then
-      VERSION="v1.0.0"
+      VERSION="v1.0.1"
     fi
   fi
   VER_NUM="${VERSION#v}"
