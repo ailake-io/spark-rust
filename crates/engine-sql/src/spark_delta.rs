@@ -107,6 +107,7 @@ impl DeltaRoot {
         }
     }
 
+    #[allow(dead_code)]
     pub(crate) fn is_remote(&self) -> bool {
         matches!(self, Self::Remote { .. })
     }
@@ -303,7 +304,7 @@ struct AddFile {
 }
 
 #[derive(Default)]
-struct DeltaState {
+pub(crate) struct DeltaState {
     table_id: Option<String>,
     schema_string: Option<String>,
     partition_columns: Vec<String>,
@@ -1251,7 +1252,7 @@ pub(crate) async fn write_delta_table(
     }
 
     let mut add_actions: Vec<serde_json::Value> = Vec::new();
-    let mut batch_offset = 0_usize;
+    let batch_offset = 0_usize;
     for (signature, rows) in &groups {
         let mut mask: Vec<bool> = vec![false; batches.iter().map(|b| b.num_rows()).sum()];
         for &row in rows {
@@ -1311,7 +1312,7 @@ pub(crate) async fn write_delta_table(
             .map(urlencode_segment)
             .collect::<Vec<_>>()
             .join("/");
-        let mut written_batches: Vec<RecordBatch> = Vec::new();
+        let written_batches: Vec<RecordBatch> = Vec::new();
         for (batch_index, _) in members.iter().map(|(batch_index, _)| (*batch_index, ())) {
             match written_batches.iter().position(|_| false) {
                 _ => {}
@@ -1450,9 +1451,6 @@ pub(crate) async fn read_delta_cdf(
     root: &DeltaRoot,
     options: &DeltaCdfOptions,
 ) -> Result<(SchemaRef, Vec<RecordBatch>, u64)> {
-    use datafusion::arrow::array::{
-        ArrayRef as CDFArrayRef, StringArray, TimestampMicrosecondArray,
-    };
     use datafusion::arrow::datatypes::{Field as CDFField, TimeUnit};
 
     let (json_logs, checkpoints) = root.log_files().await?;
@@ -1477,7 +1475,7 @@ pub(crate) async fn read_delta_cdf(
     // Target schema at end_version: replay metadata actions in order.
     let mut schema_string: Option<String> = None;
     let mut partition_columns: Vec<String> = Vec::new();
-    let mut apply_metadata = |value: &serde_json::Value,
+    let apply_metadata = |value: &serde_json::Value,
                               schema_string: &mut Option<String>,
                               partition_columns: &mut Vec<String>| {
         if let Some(text) = value
@@ -1668,7 +1666,6 @@ async fn read_cdf_file(
     commit_ts_ms: Option<i64>,
 ) -> Result<Vec<RecordBatch>> {
     use datafusion::arrow::array::{ArrayRef, StringArray};
-    use datafusion::arrow::compute::concat_batches;
     let decoded_path = urlencoding_decode(relative_path);
     if kind == "delete" && !root.exists(&decoded_path).await? {
         // Physically removed data files cannot resurrect deleted rows.

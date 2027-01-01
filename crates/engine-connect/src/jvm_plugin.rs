@@ -851,6 +851,7 @@ impl Accumulator for JvmAggAccumulator {
 }
 
 /// Scalar value helper used by tests/mocks to build single-row batches.
+#[allow(dead_code)]
 pub fn scalar_array(value: &ScalarValue) -> ArrayRef {
     value.to_array_of_size(1).expect("scalar to array")
 }

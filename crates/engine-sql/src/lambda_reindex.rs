@@ -93,6 +93,7 @@ impl PhysicalOptimizerRule for LambdaReindexRule {
             } else if let Some(filter) = plan.downcast_ref::<FilterExec>() {
                 let width = filter.input().schema().fields().len();
                 if let Some(predicate) = reindex(filter.predicate(), width, &[])? {
+                    #[allow(deprecated)]
                     let rebuilt = FilterExec::try_new(predicate, Arc::clone(filter.input()))?
                         .with_projection(filter.projection().as_ref().map(|p| p.to_vec()))?;
                     return Ok(Transformed::yes(Arc::new(rebuilt) as Arc<dyn ExecutionPlan>));

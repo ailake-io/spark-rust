@@ -948,7 +948,7 @@ fn spark_multi_f64_list(rows: &[Vec<f64>]) -> arrow::array::ListArray {
 }
 
 fn spark_tree_nodes_struct_array(rows: &[SparkTreeNodeRow]) -> arrow::array::StructArray {
-    use arrow::array::{ArrayRef, Float64Array, Int32Array, Int64Array, ListArray, StructArray};
+    use arrow::array::{ArrayRef, Float64Array, Int32Array, Int64Array, StructArray};
     use arrow::datatypes::{DataType, Field};
     use std::sync::Arc;
     let stats_rows: Vec<Vec<f64>> = rows.iter().map(|r| r.impurity_stats.clone()).collect();

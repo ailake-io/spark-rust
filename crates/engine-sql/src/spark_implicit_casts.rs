@@ -1062,6 +1062,7 @@ impl datafusion::logical_expr::AggregateUDFImpl for SparkCoercedAggregate {
         self.inner.create_groups_accumulator(args)
     }
 
+    #[allow(deprecated)]
     fn is_nullable(&self) -> bool {
         self.inner.is_nullable()
     }

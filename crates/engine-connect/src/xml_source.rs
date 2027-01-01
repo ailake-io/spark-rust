@@ -117,6 +117,7 @@ fn parse_rows(text: &str, row_tag: &str) -> Result<Vec<Element>, String> {
                     let attribute = attribute.map_err(|error| error.to_string())?;
                     let key =
                         String::from_utf8_lossy(attribute.key.local_name().as_ref()).into_owned();
+                    #[allow(deprecated)]
                     let value = attribute
                         .unescape_value()
                         .map_err(|error| error.to_string())?
@@ -697,7 +698,7 @@ pub(crate) fn write_xml(batches: &[RecordBatch], options: &XmlOptions) -> Result
             &Value::Object(ordered),
             1,
             options,
-        );
+        )?;
     }
     out.push_str(&format!("</{}>", options.root_tag));
     Ok(out)

@@ -494,7 +494,7 @@ mod tests {
 pub(crate) fn interval_qualifier(field: &Field) -> Option<String> {
     match field.data_type() {
         DataType::Interval(IntervalUnit::YearMonth) | DataType::Interval(IntervalUnit::MonthDayNano) => {
-            source_interval_type(field).filter(|name| {
+            source_interval_type(field).filter(|_name| {
                 field.data_type() == &DataType::Interval(IntervalUnit::YearMonth)
                     || field.metadata().contains_key(SPARK_INTERVAL_TYPE_METADATA)
             })

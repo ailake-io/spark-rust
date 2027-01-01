@@ -1583,7 +1583,7 @@ pub(crate) async fn write_iceberg_table(
     let mut list_entries: Vec<serde_json::Value> = Vec::new();
     let mut total_rows = added_rows;
     let mut total_files: i64 = manifest_entries.len() as i64;
-    let mut total_size = added_bytes;
+    let total_size = added_bytes;
     if !overwrite {
         if let Some(previous_list) = metadata
             .get("snapshots")

@@ -531,7 +531,6 @@ pub fn failover_write_stream(
             match stream.next().await {
                 Some(Ok(batch)) => return Some((Ok(batch), state)),
                 None => {
-                    state.done = true;
                     return None;
                 }
                 Some(Err(error)) => {
@@ -760,6 +759,7 @@ fn failover_stream_with_buffer_limit(
     .boxed()
 }
 
+/// Encodes a logical plan and session settings into `ExecuteQueryParams`.
 pub fn execute_query_params<T: 'static + AsLogicalPlan>(
     plan: &LogicalPlan,
     extension_codec: &dyn LogicalExtensionCodec,

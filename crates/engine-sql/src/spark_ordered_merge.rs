@@ -5,6 +5,8 @@
 //! order. [`SparkOrderedMergeRule`] swaps that exchange, under an aggregate
 //! whose result depends on input order, for [`OrderedMergeExec`].
 
+#![allow(deprecated)]
+
 use std::fmt;
 use std::sync::Arc;
 

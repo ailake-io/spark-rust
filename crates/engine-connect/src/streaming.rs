@@ -57,6 +57,7 @@ pub(crate) struct StreamingQueryHandle {
     drain_requested: AtomicU64,
     drained: AtomicU64,
     wake: Arc<Notify>,
+    #[allow(dead_code)]
     cycle_done: Arc<Notify>,
     terminated: Arc<Notify>,
     /// A continuous-trigger query: Spark reports no progress for it and
@@ -2578,6 +2579,7 @@ fn parse_spark_duration(text: &str) -> Result<Duration, ConnectError> {
     Ok(factor.mul_f64(value.max(0.0)))
 }
 
+#[allow(dead_code)]
 fn detect_source(rel: &proto::Relation) -> Option<SourceKind> {
     detect_source_with_session(None, rel)
 }
@@ -2889,6 +2891,7 @@ async fn execute_above_aggregate(
 }
 
 /// The stream-stream Join reached from `rel` through stateless operators.
+#[allow(dead_code)]
 fn stream_join_mut(rel: &mut proto::Relation) -> Option<&mut proto::Join> {
     if matches!(rel.rel_type, Some(proto::relation::RelType::Join(_))) {
         return match &mut rel.rel_type {
@@ -4412,6 +4415,7 @@ fn collect_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
 }
 
 impl ConnectSession {
+    #[allow(dead_code)]
     pub(crate) fn streaming_registry(
         &self,
     ) -> &Arc<std::sync::RwLock<HashMap<String, Arc<StreamingQueryHandle>>>> {

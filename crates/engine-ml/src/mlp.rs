@@ -264,7 +264,6 @@ impl MultilayerPerceptronClassifier {
                 let mut delta: Vec<f64> = output.to_vec();
                 delta[*target] -= 1.0;
                 for layer in (0..self.layers.len() - 1).rev() {
-                    let in_size = self.layers[layer];
                     let base = layer_offset(&self.layers, layer);
                     let mut augmented = activations[layer].clone();
                     augmented.push(1.0);

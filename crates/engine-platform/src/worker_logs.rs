@@ -108,6 +108,7 @@ impl ClusterTls {
             .map_err(|e| format!("cluster TLS certificate: {e}"))?;
         let key = PrivateKeyDer::from_pem_slice(&self.key)
             .map_err(|e| format!("cluster TLS key: {e}"))?;
+        #[allow(deprecated)]
         let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
         let mut roots = rustls::RootCertStore::empty();
         for ca in CertificateDer::pem_slice_iter(&self.ca) {

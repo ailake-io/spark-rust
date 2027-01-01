@@ -2356,6 +2356,7 @@ impl ConnectSession {
                     .insert(function.function_name.to_ascii_lowercase(), registered);
                 Ok(())
             }
+            #[allow(deprecated)]
             Some(proto::command::CommandType::SqlCommand(sql_command)) => {
                 if let Some(input) = &sql_command.input {
                     self.plan_relation(input)
@@ -3648,7 +3649,8 @@ impl ConnectSession {
                             .map(|row| row.get(index).and_then(|v| v.as_bool()))
                             .collect::<Vec<_>>(),
                     )),
-                    other => {
+                    #[allow(unreachable_patterns)]
+            other => {
                         return Err(ConnectError::UnsupportedPlan(format!(
                             "Python UDTF output field {} has unsupported type {other}",
                             field.name()
@@ -5801,6 +5803,7 @@ impl ConnectSession {
         })
     }
 
+    #[allow(dead_code)]
     fn is_builtin_function(name: &str) -> bool {
         spark_functions::builtin(name).is_some()
     }
@@ -6810,6 +6813,7 @@ impl ConnectSession {
                 let relation = self.table_read_relation(&request.table_name).await?;
                 return self.plan_relation(&relation).await;
             }
+            #[allow(unreachable_patterns)]
             other => {
                 return Err(ConnectError::UnsupportedPlan(format!(
                     "catalog operation {other:?} is not supported by the native catalog yet"
@@ -13388,6 +13392,7 @@ impl ConnectSession {
         let join_type = match nearest.join_type.to_ascii_lowercase().as_str() {
             "inner" => JoinType::Inner,
             "leftouter" => JoinType::Left,
+            #[allow(unreachable_patterns)]
             other => {
                 return Err(ConnectError::UnsupportedPlan(format!(
                     "NearestByJoin join_type must be inner or leftouter, received {other}"
@@ -13404,6 +13409,7 @@ impl ConnectSession {
         let descending = match nearest.direction.to_ascii_lowercase().as_str() {
             "distance" => false,
             "similarity" => true,
+            #[allow(unreachable_patterns)]
             other => {
                 return Err(ConnectError::UnsupportedPlan(format!(
                     "NearestByJoin direction must be distance or similarity, received {other}"
@@ -19634,6 +19640,7 @@ fn connect_literal_scalar(
                 ),
             )))
         }
+        #[allow(deprecated)]
         Some(proto::expression::literal::LiteralType::Array(array)) => {
             let element_type = match array.element_type.as_ref() {
                 Some(data_type) => connect_data_type(data_type)?,
@@ -19661,6 +19668,7 @@ fn connect_literal_scalar(
                 &element_type,
             )))
         }
+        #[allow(deprecated)]
         Some(proto::expression::literal::LiteralType::Struct(value)) => {
             let names: Vec<String> = match value
                 .struct_type
@@ -20157,7 +20165,8 @@ fn unique_output_names(expressions: Vec<Expr>, schema: &datafusion::common::DFSc
                     }
                     column.name.clone()
                 }
-                other => {
+                #[allow(unreachable_patterns)]
+            other => {
                     let name = other.schema_name().to_string();
                     if !names.contains(&name) && !column_names.contains(&name) {
                         names.insert(name);
@@ -25149,7 +25158,8 @@ fn connect_window_expression(
             if unresolved.arguments.len() == 2 {
                 let ignore_nulls = match connect_expression(&unresolved.arguments[1], session)? {
                     Expr::Literal(ScalarValue::Boolean(Some(value)), _) => value,
-                    other => {
+                    #[allow(unreachable_patterns)]
+            other => {
                         return Err(ConnectError::UnsupportedPlan(format!(
                             "{name} ignoreNulls must be a non-NULL Boolean literal, got {other}"
                         )));
@@ -25222,7 +25232,8 @@ fn connect_window_expression(
                             ConnectError::Sql(datafusion::error::DataFusionError::from(e))
                         })?
                     }
-                    other => {
+                    #[allow(unreachable_patterns)]
+            other => {
                         return Err(ConnectError::UnsupportedPlan(format!(
                             "nth_value offset must be a positive integer literal, got {other}"
                         )));
@@ -25240,7 +25251,8 @@ fn connect_window_expression(
                 let ignore_nulls = match connect_expression(&unresolved.arguments[index], session)?
                 {
                     Expr::Literal(ScalarValue::Boolean(Some(value)), _) => value,
-                    other => {
+                    #[allow(unreachable_patterns)]
+            other => {
                         return Err(ConnectError::UnsupportedPlan(format!(
                             "{name} ignoreNulls must be a non-NULL Boolean literal, got {other}"
                         )));

@@ -22,6 +22,7 @@ pub(crate) fn bind_sql_parameters(sql: &proto::Sql) -> Result<String, ConnectErr
         named.push((name.clone(), expression_sql(expression)?));
     }
     let mut positional = Vec::new();
+    #[allow(deprecated)]
     for literal in &sql.pos_args {
         positional.push(literal_sql(literal)?);
     }
@@ -223,6 +224,7 @@ fn literal_sql(literal: &proto::expression::Literal) -> Result<String, ConnectEr
             }
             format!("map({})", items.join(", "))
         }
+        #[allow(deprecated)]
         LiteralType::Struct(value) => {
             let names: Vec<String> = match value
                 .struct_type

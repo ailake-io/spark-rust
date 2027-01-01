@@ -393,12 +393,16 @@ pub async fn collect_stream(
 /// requires a client certificate signed by the cluster CA and every client
 /// connects over TLS with the node's certificate.
 pub struct ClusterTls {
+    /// Tonic server TLS configuration.
     pub server: tonic::transport::ServerTlsConfig,
+    /// Tonic client TLS configuration.
     pub client: tonic::transport::ClientTlsConfig,
     /// The same certificate, key and CA as PEM, for servers not built with
     /// tonic (the scheduler serves through axum).
     pub cert_pem: Vec<u8>,
+    /// Private key in PEM format.
     pub key_pem: Vec<u8>,
+    /// Cluster CA certificate in PEM format.
     pub ca_pem: Vec<u8>,
 }
 
@@ -410,10 +414,12 @@ pub fn set_cluster_tls(tls: ClusterTls) {
     let _ = CLUSTER_TLS.set(tls);
 }
 
+/// Returns whether cluster mutual TLS has been enabled for this process.
 pub fn cluster_tls_enabled() -> bool {
     CLUSTER_TLS.get().is_some()
 }
 
+/// Returns the process-wide cluster mutual TLS configuration, if enabled.
 pub fn cluster_tls() -> Option<&'static ClusterTls> {
     CLUSTER_TLS.get()
 }

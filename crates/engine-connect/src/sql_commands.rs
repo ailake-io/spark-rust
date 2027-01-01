@@ -271,7 +271,7 @@ fn parse_row_format(
     }
     i += 3;
     let mut format = RowFormat::default();
-    let mut literal = |at: usize| -> Result<String, ConnectError> {
+    let literal = |at: usize| -> Result<String, ConnectError> {
         tokens
             .get(at)
             .filter(|t| matches!(t.token, Token::SingleQuotedString(_) | Token::DoubleQuotedString(_)))

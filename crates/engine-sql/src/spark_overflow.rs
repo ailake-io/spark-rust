@@ -979,7 +979,7 @@ impl datafusion::logical_expr::planner::ExprPlanner for StringArithmeticPlanner 
     > {
         use datafusion::logical_expr::planner::PlannerResult;
         use sqlparser::ast::BinaryOperator as B;
-        let (kind, symbol, op) = match expr.op {
+        let (kind, symbol, _op) = match expr.op {
             B::Plus => (OpKind::Arithmetic, "+", Some(Operator::Plus)),
             B::Minus => (OpKind::Arithmetic, "-", Some(Operator::Minus)),
             B::Multiply => (OpKind::Arithmetic, "*", Some(Operator::Multiply)),

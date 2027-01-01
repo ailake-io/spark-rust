@@ -752,7 +752,7 @@ pub fn write_fpgrowth_model(
     items_list: &arrow::array::ListArray,
     freqs: Vec<i64>,
 ) -> Result<(), FPGrowthError> {
-    use arrow::array::{Array, ArrayRef, Int64Array};
+    use arrow::array::{ArrayRef, Int64Array};
     use arrow::datatypes::{DataType, Field, Schema};
     use arrow::record_batch::RecordBatch;
     use parquet::arrow::ArrowWriter;

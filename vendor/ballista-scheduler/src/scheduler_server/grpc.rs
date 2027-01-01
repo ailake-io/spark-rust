@@ -124,6 +124,12 @@ struct CancelOnAbandon<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan>
     job_id: ballista_core::JobId,
 }
 
+impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> CancelOnAbandon<T, U> {
+    fn disarm(&mut self) {
+        self.server = None;
+    }
+}
+
 impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> Drop
     for CancelOnAbandon<T, U>
 {
@@ -546,7 +552,7 @@ impl<T: 'static + AsLogicalPlan, U: 'static + AsExecutionPlan> SchedulerGrpc
                     status.status,
                     Some(job_status::Status::Successful(_) | job_status::Status::Failed(_))
                 ) {
-                    abandon.server = None;
+                    abandon.disarm();
                 }
                 Ok::<_, tonic::Status>(GetJobStatusResult {
                     status: Some(status),

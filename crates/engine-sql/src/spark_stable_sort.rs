@@ -149,7 +149,10 @@ pub(crate) fn stable_sort(
         {
             let maps: Arc<dyn ExecutionPlan> =
                 Arc::new(PositionExec::new(Arc::clone(exchange.input()), None));
-            Arc::clone(&input).with_new_children(vec![maps])?
+            #[allow(deprecated)]
+            {
+                Arc::clone(&input).with_new_children(vec![maps])?
+            }
         }
         _ => Arc::new(PositionExec::new(input, swap_key)),
     };

@@ -86,6 +86,7 @@ impl Updates {
     }
 }
 
+#[allow(dead_code)]
 struct ControlPartition {
     schema: SchemaRef,
     batches: Vec<RecordBatch>,
@@ -147,6 +148,7 @@ impl PartitionStream for ControlPartition {
     }
 }
 
+#[allow(dead_code)]
 pub(super) fn query(
     session: &crate::ConnectSession,
     schema: SchemaRef,

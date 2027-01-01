@@ -308,6 +308,7 @@ pub(crate) fn python_worker_concurrency() -> usize {
 
 /// `run(i)` for i in 0..count on up to [`python_worker_concurrency`]
 /// threads; results in index order.
+#[allow(dead_code)]
 fn run_workers_concurrently<T: Send>(
     count: usize,
     run: impl Fn(usize) -> Result<T, ConnectError> + Sync,
@@ -586,6 +587,7 @@ mod tests {
     }
 }
 
+#[allow(dead_code)]
 fn scalar_to_json_value(
     value: &datafusion::common::ScalarValue,
 ) -> Result<serde_json::Value, ConnectError> {
@@ -683,6 +685,7 @@ impl PythonMapPartitionsExec {
         }
     }
 
+    #[allow(dead_code)]
     pub fn spec(&self) -> &PythonMapPartitionsSpec {
         &self.spec
     }
@@ -865,6 +868,7 @@ impl PythonMapPartitionsCodec {
         }
     }
 
+    #[allow(dead_code)]
     pub fn with_secret(secret: Vec<u8>) -> Self {
         Self {
             secret_override: Some(secret),

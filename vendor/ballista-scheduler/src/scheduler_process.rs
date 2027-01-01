@@ -298,6 +298,7 @@ async fn serve_cluster_tls(
             .add(ca.map_err(|e| internal(e.to_string()))?)
             .map_err(|e| internal(e.to_string()))?;
     }
+    #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let verifier =
         rustls::server::WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider.clone())

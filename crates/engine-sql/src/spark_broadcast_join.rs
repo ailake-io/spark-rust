@@ -10,6 +10,8 @@
 //! local relation `(8 + Σ defaultSize)` a row, a projection scales its
 //! child by the row sizes, a filter keeps it, a join multiplies its sides.
 
+#![allow(deprecated)]
+
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{DataType, Schema};

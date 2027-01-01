@@ -378,7 +378,7 @@ impl RFormulaModel {
         let gen = spark_uid12;
         // Categorical feature columns in first-appearance order.
         let mut cat_cols: Vec<String> = Vec::new();
-        let mut push_cat = |name: &str, cats: &mut Vec<String>| {
+        let push_cat = |name: &str, cats: &mut Vec<String>| {
             if self.indexers.contains_key(name) && !cats.iter().any(|c| c == name) {
                 cats.push(name.to_string());
             }

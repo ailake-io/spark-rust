@@ -1114,7 +1114,9 @@ fn parse_localized_offset(
     pos += 1;
     let at = |i: usize| text.get(i).copied().and_then(digit);
     let pair = |i: usize| Some(at(i)? * 10 + at(i + 1)?);
-    let (mut h, mut m, mut s) = (0, 0, 0);
+    let (mut h, mut m, mut s);
+    m = 0;
+    s = 0;
     if full {
         let (Some(hours), Some(':')) = (pair(pos), text.get(pos + 2).copied()) else {
             return Err(position);

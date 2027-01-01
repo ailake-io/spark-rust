@@ -132,6 +132,7 @@ pub fn init_cluster_tls() -> Result<bool> {
     let (cert_pem, key_pem, ca_pem) = (read(&cert)?, read(&key)?, read(&ca)?);
     // Both rustls providers are compiled in; pick one for the process (an
     // error means another component already installed one, which is fine).
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     let identity = Identity::from_pem(&cert_pem, &key_pem);
     let ca = Certificate::from_pem(&ca_pem);

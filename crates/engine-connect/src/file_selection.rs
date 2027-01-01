@@ -194,9 +194,7 @@ fn parse_timestamp(key: &str, value: &str) -> Result<i64, String> {
     let ([year, month, day], [hour, minute, second]) = (
         <[i64; 3]>::try_from(date).map_err(|_| error())?,
         <[i64; 3]>::try_from(time).map_err(|_| error())?,
-    ) else {
-        return Err(error());
-    };
+    );
     // Days from civil (Howard Hinnant).
     let y = if month <= 2 { year - 1 } else { year };
     let era = y.div_euclid(400);

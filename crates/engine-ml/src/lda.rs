@@ -8,7 +8,6 @@
 //! form (Spark processes mini-batches online, so fitted topics differ
 //! numerically while inference semantics match).
 
-use std::collections::BTreeMap;
 use std::fmt;
 
 use crate::{MlVector, VectorError};

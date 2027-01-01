@@ -22424,6 +22424,7 @@ impl NativeSession {
         result
     }
 
+    #[allow(dead_code)]
     async fn sql_text(&self, query: &str) -> Result<NativeQuery> {
         let normalized = spark_string_literals::normalize_string_literals(query);
         self.sql_normalized(normalized.as_deref().unwrap_or(query)).await
@@ -22855,8 +22856,8 @@ impl NativeQuery {
         let column = self.resolve_nested_columns(col(datafusion::common::Column::from_qualified_name(
             &target,
         )))?;
-        let (data_type, _) = column.data_type_and_nullable(schema)?;
-        let DataType::Struct(fields) = data_type else {
+        let (_, field) = column.to_field(schema)?;
+        let DataType::Struct(fields) = field.data_type() else {
             return Err(DataFusionError::Plan(format!(
                 "[CANNOT_RESOLVE_STAR_EXPAND] Cannot resolve `{target}`.* given input columns. \
                  SQLSTATE: 42704"

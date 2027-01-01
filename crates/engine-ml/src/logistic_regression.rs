@@ -1954,6 +1954,7 @@ fn sparse_dot(vector: &SparseVector, coefficients: &[f64]) -> f64 {
         .sum()
 }
 
+#[allow(dead_code)]
 fn add_scaled_vector(vector: &MlVector, scale: f64, gradient: &mut [f64]) {
     match vector {
         MlVector::Dense(values) => {
@@ -1969,6 +1970,7 @@ fn add_scaled_vector(vector: &MlVector, scale: f64, gradient: &mut [f64]) {
     }
 }
 
+#[allow(dead_code)]
 fn objective_and_gradient(
     samples: &[MlVector],
     labels: &[f64],

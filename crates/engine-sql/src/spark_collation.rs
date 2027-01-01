@@ -782,6 +782,7 @@ fn string_literal(expr: &Expr) -> Option<&str> {
     }
 }
 
+#[allow(dead_code)]
 fn regex_escape(text: &str) -> String {
     let mut out = String::new();
     for c in text.chars() {
@@ -1165,7 +1166,7 @@ impl VisitorMut for Rewriter {
                 let Expr::Function(function) = expr else {
                     unreachable!()
                 };
-                if let FunctionArguments::List(list) = &mut function.args {
+                if let FunctionArguments::List(_list) = &mut function.args {
                     function.name = sqlparser::ast::ObjectName(vec![
                         sqlparser::ast::ObjectNamePart::Identifier(sqlparser::ast::Ident::new(
                             COLLATE_INPUT,

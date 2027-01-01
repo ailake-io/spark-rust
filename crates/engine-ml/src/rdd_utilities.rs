@@ -985,7 +985,6 @@ impl StreamingTest {
                 "window_ms and slide_ms must be positive".to_string(),
             ));
         }
-        let mut tester = StreamingTest::new(self.method);
         let mut results = Vec::new();
         let mut emitted = 0_usize;
         if timed_batches.is_empty() {
@@ -1001,8 +1000,7 @@ impl StreamingTest {
                     window_tester.register_batch(batch)?;
                 }
             }
-            tester = window_tester;
-            if let Ok(result) = tester.test() {
+            if let Ok(result) = window_tester.test() {
                 emitted += 1;
                 if emitted > 1 {
                     results.push(result);
@@ -1243,9 +1241,9 @@ fn beta_continued_fraction(a: f64, b: f64, x: f64) -> f64 {
     let max_iter = 200;
     let eps = 3e-14;
     let fp_min = 1e-300;
-    let mut qab = a + b;
-    let mut qap = a + 1.0;
-    let mut qam = a - 1.0;
+    let qab = a + b;
+    let qap = a + 1.0;
+    let qam = a - 1.0;
     let mut c = 1.0;
     let mut d = 1.0 - qab * x / qap;
     if d.abs() < fp_min {
@@ -1255,7 +1253,6 @@ fn beta_continued_fraction(a: f64, b: f64, x: f64) -> f64 {
     let mut h = d;
     for m in 1..=max_iter {
         let m_f = m as f64;
-        let mut del = h;
         // even step
         let aa = m_f * (b - m_f) * x / ((qam + 2.0 * m_f) * (a + 2.0 * m_f));
         d = 1.0 + aa * d;
@@ -1267,7 +1264,7 @@ fn beta_continued_fraction(a: f64, b: f64, x: f64) -> f64 {
             c = fp_min;
         }
         d = 1.0 / d;
-        del = d * c;
+        let mut del = d * c;
         h *= del;
         // odd step
         let aa = -(a + m_f) * (qab + m_f) * x / ((a + 2.0 * m_f) * (qap + 2.0 * m_f));

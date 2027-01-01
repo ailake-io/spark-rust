@@ -4,7 +4,6 @@
 //! positive-class rate (binary), with a reserved index 0 for the
 //! global mean (unseen/null categories when `handleInvalid=keep`).
 
-use std::collections::BTreeMap;
 use std::fmt;
 
 /// How unseen categories are handled at transform time.

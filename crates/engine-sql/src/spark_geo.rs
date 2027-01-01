@@ -40,6 +40,7 @@ struct Geometry {
     base_type: u32,
     /// 0 = XY, 1 = XYZ, 2 = XYM, 3 = XYZM.
     dim_code: u8,
+    #[allow(dead_code)]
     srid: Option<u32>,
     geom: Geom,
 }
@@ -312,6 +313,7 @@ impl SparkGeoFunction {
         Self::new(GeoKind::Srid)
     }
 
+    #[allow(dead_code)]
     fn default_srid(&self) -> u32 {
         match self.kind {
             GeoKind::GeogFromWkb => 4326,

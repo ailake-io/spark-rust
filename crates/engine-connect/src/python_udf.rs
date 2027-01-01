@@ -731,6 +731,7 @@ pub(crate) struct RegisteredUdtf {
 
 /// Execute a registered Python UDTF (eval_type 300 or 302) over the
 /// given argument rows, returning output rows grouped by input row.
+#[allow(dead_code)]
 pub(crate) fn run_python_udtf_rows(
     udtf: &RegisteredUdtf,
     arg_rows: &[Vec<serde_json::Value>],

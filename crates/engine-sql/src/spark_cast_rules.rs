@@ -1882,10 +1882,10 @@ pub(crate) fn mark_nullable_casts(expr: Expr, schema: &DFSchema, under_cast: boo
             return Ok(expr);
         }
     }
-    let Ok((from, nullable)) = inner.data_type_and_nullable(schema) else {
+    let Ok((_, inner_field)) = inner.to_field(schema) else {
         return Ok(expr);
     };
-    if nullable || !force_nullable(&from, field.data_type()) {
+    if inner_field.is_nullable() || !force_nullable(inner_field.data_type(), field.data_type()) {
         return Ok(expr);
     }
     Ok(spark_nullable(expr))

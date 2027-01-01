@@ -51,6 +51,7 @@ impl ItemType {
         }
     }
 
+    #[allow(dead_code)]
     fn tag(self) -> u8 {
         self as u8
     }

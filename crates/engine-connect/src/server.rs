@@ -372,6 +372,7 @@ impl SparkConnectServer {
             .filter(|t| !t.is_empty());
         // Both rustls providers are compiled in; pick one for the process
         // (an error means one is already installed, which is fine).
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
         // TCP_NODELAY like grpc-java/Netty, so small final frames are not
         // held back by Nagle.
@@ -1685,6 +1686,7 @@ impl SparkConnectServer {
             // PySpark wraps relation plans in SqlCommand{input} (and SQL text
             // in SqlCommand{sql}); execute those as root relations.
             let sql_command_relation = match &command.command_type {
+                #[allow(deprecated)]
                 Some(proto::command::CommandType::SqlCommand(sql_command)) => {
                     if let Some(input) = &sql_command.input {
                         Some((*input).clone())
@@ -3417,6 +3419,7 @@ fn semantics_fingerprint(
     }
 }
 
+#[allow(dead_code)]
 fn is_sql_root_plan(plan: &proto::Plan) -> bool {
     matches!(
         plan.op_type.as_ref(),

@@ -620,7 +620,7 @@ impl GaussianMixtureModel {
     /// models are full-covariance; log-likelihood/iterations are not
     /// persisted and load as zero.
     pub fn load(path: impl AsRef<std::path::Path>) -> Result<Self, GaussianMixtureError> {
-        use arrow::array::{Array, Float64Array, Int8Array, Int32Array, ListArray, StructArray};
+        use arrow::array::{Array, Float64Array, Int8Array, Int32Array, ListArray};
 
         let root = path.as_ref();
         let (uid, params) = crate::spark_ml_read_metadata(

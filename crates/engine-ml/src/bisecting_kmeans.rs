@@ -543,7 +543,7 @@ impl BisectingKMeansModel {
     /// leaf centers are retained; assignments are not persisted by Spark.
     pub fn load(path: impl AsRef<std::path::Path>) -> Result<Self, BisectingKMeansError> {
         use arrow::array::{
-            Array, Float64Array, Int8Array, Int32Array, Int64Array, ListArray, StructArray,
+            Array, Float64Array, Int8Array, Int32Array, ListArray, StructArray,
         };
 
         let root = path.as_ref();

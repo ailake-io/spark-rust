@@ -2383,7 +2383,7 @@ fn extract_ratings_cols(
 }
 
 async fn distributed_one_hot_category_size(
-    session: &NativeSession,
+    _session: &NativeSession,
     query: &NativeQuery,
     input_column: &str,
 ) -> Result<usize, ConnectError> {
@@ -7941,7 +7941,6 @@ impl ConnectSession {
                         ml_params_map.insert(key.clone(), lit);
                     }
                 }
-                let object_id = uuid::Uuid::new_v4().to_string();
                 return Ok(proto::MlCommandResult {
                     result_type: Some(proto::ml_command_result::ResultType::OperatorInfo(
                         proto::ml_command_result::MlOperatorInfo {
@@ -9243,9 +9242,9 @@ impl ConnectSession {
                     let elements = m
                         .columns()
                         .iter()
-                        .map(|(_, _, labels)| proto::expression::Literal {
-                            data_type: None,
-                            literal_type: Some(LiteralType::Array(Array {
+                        .map(|(_, _, labels)| {
+                            #[allow(deprecated)]
+                            let arr = Array {
                                 element_type: Some(string_type.clone()),
                                 elements: labels
                                     .iter()
@@ -9254,16 +9253,22 @@ impl ConnectSession {
                                         literal_type: Some(LiteralType::String(l.clone())),
                                     })
                                     .collect(),
-                            })),
+                            };
+                            proto::expression::Literal {
+                                data_type: None,
+                                literal_type: Some(LiteralType::Array(arr)),
+                            }
                         })
                         .collect();
+                    #[allow(deprecated)]
+                    let outer_arr = Array {
+                        element_type: Some(crate::server::arrow_type_to_connect(&inner_type)),
+                        elements,
+                    };
                     Ok(proto::MlCommandResult {
                         result_type: Some(proto::ml_command_result::ResultType::Param(proto::expression::Literal {
                             data_type: Some(crate::server::arrow_type_to_connect(&outer_type)),
-                            literal_type: Some(LiteralType::Array(Array {
-                                element_type: Some(crate::server::arrow_type_to_connect(&inner_type)),
-                                elements,
-                            })),
+                            literal_type: Some(LiteralType::Array(outer_arr)),
                         })),
                     })
                 }
@@ -9537,6 +9542,7 @@ fn double_array_param_result(values: &[f64]) -> Result<proto::MlCommandResult, C
             literal_type: Some(proto::expression::literal::LiteralType::Double(*value)),
         })
         .collect();
+    #[allow(deprecated)]
     let array = proto::expression::literal::Array {
         element_type: Some(crate::server::arrow_type_to_connect(
             &ArrowDataType::Float64,
@@ -15512,6 +15518,7 @@ fn ml_vectors_array(rows: &[MlVector]) -> ArrayRef {
 }
 
 /// `array<string>` literal (ML params such as `inputCols`).
+#[allow(deprecated)]
 fn string_list_literal(values: &[&str]) -> proto::expression::Literal {
     use proto::expression::literal::{Array, LiteralType};
     proto::expression::Literal {
