@@ -1399,9 +1399,9 @@ impl VariantFunction {
                     .into_iter()
                     .map(|text| {
                         guard(text.map(|text| {
-                            parse_json_node(&text).map_err(|error| {
+                            parse_json_node(&text).map_err(|_| {
                                 DataFusionError::Execution(format!(
-                                    "[MALFORMED_RECORD_IN_PARSING.WITHOUT_SUGGESTION] Malformed records are detected in record parsing: {error}"
+                                    "[_JVM_EXCEPTION:org.apache.spark.SparkException] [MALFORMED_RECORD_IN_PARSING.WITHOUT_SUGGESTION] Malformed records are detected in record parsing: {text}.\nParse Mode: FAILFAST. To process malformed records as null result, try setting the option 'mode' as 'PERMISSIVE'.  SQLSTATE: 22023"
                                 ))
                             })
                         })
@@ -1841,9 +1841,9 @@ impl datafusion::catalog::TableFunctionImpl for VariantExplodeFunction {
             (positions, keys, values)
         };
         let schema = Arc::new(ArrowSchema::new(vec![
-            Field::new("pos", DataType::Int32, true),
+            Field::new("pos", DataType::Int32, self.outer),
             Field::new("key", DataType::Utf8, true),
-            Field::new("value", variant_type(), true),
+            Field::new("value", variant_type(), self.outer),
         ]));
         let batch = RecordBatch::try_new(
             Arc::clone(&schema),

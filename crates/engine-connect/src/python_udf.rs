@@ -458,18 +458,24 @@ try:
             try:
                 result_array = pa.array(results, type=output_type, from_pandas=False)
             except (pa.ArrowInvalid, pa.ArrowTypeError, TypeError, ValueError):
-                if eval_type == 100 and (pa.types.is_string(output_type) or pa.types.is_large_string(output_type)):
+                if pa.types.is_string(output_type) or pa.types.is_large_string(output_type):
                     coerced = [None if v is None else (v if isinstance(v, str) else str(v)) for v in results]
                     result_array = pa.array(coerced, type=output_type, from_pandas=False)
-                elif eval_type == 100 and pa.types.is_integer(output_type):
-                    coerced = [v if (isinstance(v, int) and not isinstance(v, bool)) else None for v in results]
-                    result_array = pa.array(coerced, type=output_type, from_pandas=False)
-                elif eval_type == 100 and pa.types.is_floating(output_type):
-                    coerced = [float(v) if (isinstance(v, (int, float)) and not isinstance(v, bool)) else None for v in results]
-                    result_array = pa.array(coerced, type=output_type, from_pandas=False)
-                elif eval_type == 100 and pa.types.is_boolean(output_type):
-                    coerced = [v if isinstance(v, bool) else None for v in results]
-                    result_array = pa.array(coerced, type=output_type, from_pandas=False)
+                elif pa.types.is_integer(output_type):
+                    if any(isinstance(v, bool) for v in results):
+                        raise
+                    inferred = pa.array(results, from_pandas=False)
+                    if (
+                        pa.types.is_floating(inferred.type)
+                        or pa.types.is_string(inferred.type)
+                        or pa.types.is_large_string(inferred.type)
+                    ):
+                        result_array = inferred.cast(output_type, safe=False)
+                    else:
+                        raise
+                elif pa.types.is_floating(output_type) or pa.types.is_boolean(output_type):
+                    inferred = pa.array(results, from_pandas=False)
+                    result_array = inferred.cast(output_type, safe=False)
                 else:
                     raise
         else:
