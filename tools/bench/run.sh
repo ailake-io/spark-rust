@@ -20,8 +20,14 @@ OUTDIR="${OUTDIR:-$REPO/target/bench_out}"
 RUNS="${RUNS:-5}"
 CPUS="${CPUS:-0-3}"
 MEM_LIMIT="${MEM_LIMIT:-3G}"
+BIGDATA="${BIGDATA:-0}"
 ADDR="${ADDR:-127.0.0.1:15099}"
 DATADIR="$(mktemp -d /tmp/spark_rust_bench_XXXX)"
+
+BD_FLAG=()
+if [ "$BIGDATA" = "1" ]; then
+  BD_FLAG=(--bigdata)
+fi
 
 if [ -n "${SPARK_HOME:-}" ]; then
   export PYTHONPATH="$SPARK_HOME/python:${PYTHONPATH:-}"
@@ -50,11 +56,11 @@ if [ ! -x "$CONNECT_BIN" ]; then
   (cd "$REPO" && cargo build --release -p spark-rust --bin connect)
 fi
 
-echo "=== [1/4] Preparing Parquet fixtures (5M fact + 100k dim, Snappy) ==="
-"$PYTHON" "$BENCH" --prepare --datadir "$DATADIR"
+echo "=== [1/4] Preparing Parquet fixtures (5M fact + 100k dim, Snappy; BIGDATA=$BIGDATA) ==="
+"$PYTHON" "$BENCH" --prepare --datadir "$DATADIR" "${BD_FLAG[@]}"
 
 echo "=== [2/4] Running DuckDB (CPUs=$CPUS, MemoryMax=$MEM_LIMIT, runs=$RUNS) ==="
-run_limited "$PYTHON" "$BENCH" --engine duckdb --datadir "$DATADIR" --runs "$RUNS" --out "$OUTDIR/duckdb.json"
+run_limited "$PYTHON" "$BENCH" --engine duckdb --datadir "$DATADIR" --runs "$RUNS" --out "$OUTDIR/duckdb.json" "${BD_FLAG[@]}"
 
 echo "=== [3/4] Running spark-rust (CPUs=$CPUS, MemoryMax=$MEM_LIMIT, runs=$RUNS) ==="
 run_limited env SPARK_RUST_CONNECT_ADDR="$ADDR" SPARK_RUST_PYTHON_EXECUTABLE="$PYTHON" \
@@ -67,13 +73,13 @@ for _ in $(seq 1 50); do
 done
 SERVER_PID="$(pgrep -n -f "$CONNECT_BIN" || echo "$CONN_PID")"
 "$PYTHON" "$BENCH" --engine spark-rust --addr "$ADDR" --server-pid "$SERVER_PID" \
-  --datadir "$DATADIR" --runs "$RUNS" --out "$OUTDIR/spark-rust.json"
+  --datadir "$DATADIR" --runs "$RUNS" --out "$OUTDIR/spark-rust.json" "${BD_FLAG[@]}"
 kill "$CONN_PID" "$SERVER_PID" 2>/dev/null || true
 wait "$CONN_PID" 2>/dev/null || true
 CONN_PID=0
 
 echo "=== [4/4] Running Apache Spark (CPUs=$CPUS, MemoryMax=$MEM_LIMIT, runs=$RUNS) ==="
-run_limited "$PYTHON" "$BENCH" --engine spark --datadir "$DATADIR" --runs "$RUNS" --out "$OUTDIR/spark.json"
+run_limited "$PYTHON" "$BENCH" --engine spark --datadir "$DATADIR" --runs "$RUNS" --out "$OUTDIR/spark.json" "${BD_FLAG[@]}"
 
 echo "=== COMPARISON ==="
 "$PYTHON" "$BENCH" --compare --datadir "$DATADIR" --outdir "$OUTDIR"

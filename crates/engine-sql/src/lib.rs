@@ -83,6 +83,7 @@ mod spark_aes;
 mod spark_ailake;
 pub mod spark_avro;
 pub mod spark_rebase;
+pub mod spark_text_write;
 mod spark_initcap;
 mod spark_regex;
 mod spark_extract_value;
@@ -22488,6 +22489,8 @@ impl NativeSession {
         // Mantém DDL, DML e comandos de sessão habilitados como no uso normal
         // do Spark SQL. O parser/executor DataFusion ainda limita quais
         // comandos Spark específicos estão implementados nativamente.
+        let values_for_pivot = spark_values_rewrite::parenthesize_values_for_pivot(query);
+        let query = values_for_pivot.as_deref().unwrap_or(query);
         if let Some(sources) = spark_pivot::pivot_sources(query) {
             let mut columns = Vec::with_capacity(sources.len());
             for source in sources {
@@ -24400,6 +24403,53 @@ impl NativeQuery {
         compression: Option<&str>,
         parquet_options: Option<&spark_parquet_write::ParquetWriteOptions>,
     ) -> Result<Vec<RecordBatch>> {
+        let session_tz = parquet_options
+            .map(|p| p.session_time_zone.clone())
+            .or_else(|| {
+                self.0
+                    .task_ctx()
+                    .session_config()
+                    .options()
+                    .execution
+                    .time_zone
+                    .as_ref()
+                    .map(ToString::to_string)
+            })
+            .unwrap_or_else(|| "UTC".to_owned());
+        let spark_csv = csv_options
+            .as_ref()
+            .map(|opts| spark_text_write::SparkCsvWriteOptions::from_datafusion(opts, session_tz.clone()));
+        let spark_json = spark_text_write::SparkJsonWriteOptions {
+            session_time_zone: session_tz,
+            ..Default::default()
+        };
+        self.write_to_path_with_spark_options(
+            format,
+            path,
+            partition_by,
+            sort_by,
+            spark_csv.as_ref(),
+            Some(&spark_json),
+            compression,
+            parquet_options,
+        )
+        .await
+    }
+
+    /// Full Spark-compatible file writer entry point with Spark CSV, JSON, and
+    /// Parquet write options.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn write_to_path_with_spark_options(
+        &self,
+        format: &str,
+        path: &str,
+        partition_by: Vec<String>,
+        sort_by: Vec<String>,
+        spark_csv: Option<&spark_text_write::SparkCsvWriteOptions>,
+        spark_json: Option<&spark_text_write::SparkJsonWriteOptions>,
+        compression: Option<&str>,
+        parquet_options: Option<&spark_parquet_write::ParquetWriteOptions>,
+    ) -> Result<Vec<RecordBatch>> {
         let parquet_options = parquet_options.cloned().unwrap_or_default();
         let lower_format = format.to_ascii_lowercase();
         let local_root = (!path.contains("://") || path.starts_with("file://"))
@@ -24413,12 +24463,13 @@ impl NativeQuery {
             use datafusion::common::parsers::CompressionTypeVariant as C;
             match compression.unwrap_or("none").to_ascii_lowercase().as_str() {
                 "none" | "uncompressed" => Some((C::UNCOMPRESSED, "")),
-                "gzip" => Some((C::GZIP, ".gz")),
-                "bzip2" => Some((C::BZIP2, ".bz2")),
+                "gzip" | "gz" => Some((C::GZIP, ".gz")),
+                "bzip2" | "bz2" => Some((C::BZIP2, ".bz2")),
                 // Compressed after the write (see `hadoop_codec`).
                 "deflate" => Some((C::UNCOMPRESSED, ".deflate")),
                 "lz4" => Some((C::UNCOMPRESSED, ".lz4")),
                 "snappy" => Some((C::UNCOMPRESSED, ".snappy")),
+                "zstd" => Some((C::ZSTD, ".zst")),
                 other => {
                     return Err(DataFusionError::Plan(format!(
                         "[CODEC_NOT_AVAILABLE.WITH_AVAILABLE_CODECS_SUGGESTION] The codec {other} is not available. Available codecs are bzip2, deflate, uncompressed, snappy, none, lz4, gzip. SQLSTATE: 56038"
@@ -24465,7 +24516,8 @@ impl NativeQuery {
                 path,
                 partition_by,
                 sort_by,
-                csv_options,
+                spark_csv,
+                spark_json,
                 parquet_codec,
                 text_compression,
                 extension.as_deref(),
@@ -24535,13 +24587,15 @@ impl NativeQuery {
         Ok(written)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn write_to_path_inner(
         &self,
         format: &str,
         path: &str,
         partition_by: Vec<String>,
         sort_by: Vec<String>,
-        csv_options: Option<CsvOptions>,
+        spark_csv: Option<&spark_text_write::SparkCsvWriteOptions>,
+        spark_json: Option<&spark_text_write::SparkJsonWriteOptions>,
         parquet_codec: &str,
         text_compression: Option<datafusion::common::parsers::CompressionTypeVariant>,
         remote_extension: Option<&str>,
@@ -24669,20 +24723,62 @@ impl NativeQuery {
                     frame.write_parquet(&target, options, Some(parquet)).await
                 }
                 "csv" => {
-                    let mut csv_options = csv_options
-                        .clone()
-                        .unwrap_or_else(|| CsvOptions::default().with_has_header(false));
-                    if let Some(codec) = text_compression {
-                        csv_options.compression = codec;
-                    }
-                    frame.write_csv(&target, options, Some(csv_options)).await
+                    let session_tz = self
+                        .0
+                        .task_ctx()
+                        .session_config()
+                        .options()
+                        .execution
+                        .time_zone
+                        .as_ref()
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| parquet_options.session_time_zone.clone());
+                    let csv_opts = spark_csv.cloned().unwrap_or_else(|| {
+                        spark_text_write::SparkCsvWriteOptions {
+                            session_time_zone: session_tz,
+                            ..Default::default()
+                        }
+                    });
+                    spark_text_write::write_csv(
+                        frame,
+                        &target,
+                        &partition_by,
+                        sort_by.clone(),
+                        false,
+                        text_compression
+                            .unwrap_or(datafusion::common::parsers::CompressionTypeVariant::UNCOMPRESSED),
+                        csv_opts,
+                    )
+                    .await
                 }
                 "json" => {
-                    let mut json = datafusion::config::JsonOptions::default();
-                    if let Some(codec) = text_compression {
-                        json.compression = codec;
-                    }
-                    frame.write_json(&target, options, Some(json)).await
+                    let session_tz = self
+                        .0
+                        .task_ctx()
+                        .session_config()
+                        .options()
+                        .execution
+                        .time_zone
+                        .as_ref()
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| parquet_options.session_time_zone.clone());
+                    let json_opts = spark_json.cloned().unwrap_or_else(|| {
+                        spark_text_write::SparkJsonWriteOptions {
+                            session_time_zone: session_tz,
+                            ..Default::default()
+                        }
+                    });
+                    spark_text_write::write_json(
+                        frame,
+                        &target,
+                        &partition_by,
+                        sort_by.clone(),
+                        false,
+                        text_compression
+                            .unwrap_or(datafusion::common::parsers::CompressionTypeVariant::UNCOMPRESSED),
+                        json_opts,
+                    )
+                    .await
                 }
                 "text" if text_layout_supported => self.write_text(&target, "\n").await,
                 "text" => Err(DataFusionError::Plan(
@@ -24822,7 +24918,50 @@ impl NativeQuery {
         path: &str,
         csv_options: Option<CsvOptions>,
     ) -> Result<Vec<RecordBatch>> {
+        let session_tz = self
+            .0
+            .task_ctx()
+            .session_config()
+            .options()
+            .execution
+            .time_zone
+            .as_ref()
+            .map(ToString::to_string)
+            .unwrap_or_else(|| "UTC".to_owned());
+        let spark_csv = csv_options
+            .as_ref()
+            .map(|opts| spark_text_write::SparkCsvWriteOptions::from_datafusion(opts, session_tz.clone()));
+        let spark_json = spark_text_write::SparkJsonWriteOptions {
+            session_time_zone: session_tz,
+            ..Default::default()
+        };
+        self.write_single_file_to_path_with_spark_options(
+            format,
+            path,
+            spark_csv.as_ref(),
+            Some(&spark_json),
+        )
+        .await
+    }
+
+    pub async fn write_single_file_to_path_with_spark_options(
+        &self,
+        format: &str,
+        path: &str,
+        spark_csv: Option<&spark_text_write::SparkCsvWriteOptions>,
+        spark_json: Option<&spark_text_write::SparkJsonWriteOptions>,
+    ) -> Result<Vec<RecordBatch>> {
         let options = DataFrameWriteOptions::new().with_single_file_output(true);
+        let session_tz = self
+            .0
+            .task_ctx()
+            .session_config()
+            .options()
+            .execution
+            .time_zone
+            .as_ref()
+            .map(ToString::to_string)
+            .unwrap_or_else(|| "UTC".to_owned());
         match format.to_ascii_lowercase().as_str() {
             "parquet" => {
                 // Spark's default codec (DataFusion's is zstd).
@@ -24831,14 +24970,41 @@ impl NativeQuery {
                 self.0.clone().write_parquet(path, options, Some(parquet)).await
             }
             "csv" => {
-                let csv_options =
-                    csv_options.unwrap_or_else(|| CsvOptions::default().with_has_header(false));
-                self.0
-                    .clone()
-                    .write_csv(path, options, Some(csv_options))
-                    .await
+                let csv_opts = spark_csv.cloned().unwrap_or_else(|| {
+                    spark_text_write::SparkCsvWriteOptions {
+                        session_time_zone: session_tz,
+                        ..Default::default()
+                    }
+                });
+                spark_text_write::write_csv(
+                    self.0.clone(),
+                    path,
+                    &[],
+                    Vec::new(),
+                    true,
+                    datafusion::common::parsers::CompressionTypeVariant::UNCOMPRESSED,
+                    csv_opts,
+                )
+                .await
             }
-            "json" => self.0.clone().write_json(path, options, None).await,
+            "json" => {
+                let json_opts = spark_json.cloned().unwrap_or_else(|| {
+                    spark_text_write::SparkJsonWriteOptions {
+                        session_time_zone: session_tz,
+                        ..Default::default()
+                    }
+                });
+                spark_text_write::write_json(
+                    self.0.clone(),
+                    path,
+                    &[],
+                    Vec::new(),
+                    true,
+                    datafusion::common::parsers::CompressionTypeVariant::UNCOMPRESSED,
+                    json_opts,
+                )
+                .await
+            }
             other => Err(DataFusionError::Plan(format!(
                 "native single-file writer does not support format {other}"
             ))),

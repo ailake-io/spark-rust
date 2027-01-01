@@ -687,9 +687,11 @@ fn spark_exception_classes(class: Option<&str>, state: Option<&str>) -> &'static
             "java.lang.Exception",
             "java.lang.Throwable",
         ]
-    } else if class == "INVALID_FORMAT.MISMATCH_INPUT" {
+    } else if class == "INVALID_FORMAT.MISMATCH_INPUT"
+        || class == "INCONSISTENT_BEHAVIOR_CROSS_VERSION.DATETIME_WEEK_BASED_PATTERN"
+    {
         // to_number's runtime refusal of a value (the format's own errors
-        // are analysis errors).
+        // are analysis errors) and week-based datetime pattern errors.
         &[
             "org.apache.spark.SparkIllegalArgumentException",
             "java.lang.IllegalArgumentException",

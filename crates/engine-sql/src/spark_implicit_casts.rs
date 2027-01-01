@@ -485,8 +485,17 @@ fn decimal_strings(args: &mut ScalarFunctionArgs) -> Result<()> {
         let decimal = |arg: &ColumnarValue| {
             matches!(arg.data_type(), DataType::Decimal128(..) | DataType::Decimal256(..))
         };
-        // Java's Formatter refuses an integral conversion of Spark's Decimal.
-        if matches!(conversion, 'd' | 'o' | 'x' | 'X') && args.args.get(index).is_some_and(decimal) {
+        if index >= args.args.len() {
+            return datafusion::common::exec_err!(
+                "[_JVM_EXCEPTION:java.lang.IllegalArgumentException] Format specifier '%{spec}'"
+            );
+        }
+        // Java's Formatter refuses integral and floating conversions of Spark's Decimal.
+        if matches!(
+            conversion,
+            'd' | 'o' | 'x' | 'X' | 'f' | 'e' | 'E' | 'g' | 'G' | 'a' | 'A'
+        ) && args.args.get(index).is_some_and(decimal)
+        {
             return datafusion::common::exec_err!(
                 "[_JVM_EXCEPTION:java.lang.IllegalArgumentException] {conversion} != org.apache.spark.sql.types.Decimal"
             );

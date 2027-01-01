@@ -1,12 +1,11 @@
 //! Spark's XML functions: the `xpath*` family (XPath 1.0 via sxd-xpath),
 //! `from_xml`, `schema_of_xml` and `to_xml`.
 //!
-//! XML rows follow Spark's defaults: attributes are fields prefixed with `_`,
-//! an element's text next to attributes or children is `_VALUE`, repeated
-//! child elements are arrays, and `to_xml` writes a `ROW` element indented
-//! by four spaces.
-//! ponytail: options other than dateFormat, timestampFormat and
-//! excludeAttribute are rejected.
+//! XML rows follow Spark's defaults: attributes are fields prefixed with
+//! `attributePrefix` (default `_`), an element's text next to attributes or
+//! children is `valueTag` (default `_VALUE`), repeated child elements are
+//! arrays, and `to_xml` writes a `rowTag` (default `ROW`) element indented by
+//! four spaces.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -72,10 +71,35 @@ fn first_root_element<'d>(document: &sxd_document::dom::Document<'d>) -> Option<
         })
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct XmlOptions {
     values: CsvOptions,
     exclude_attributes: bool,
+    attribute_prefix: String,
+    value_tag: String,
+    row_tag: String,
+    null_value: Option<String>,
+    ignore_surrounding_spaces: bool,
+    fail_fast: bool,
+    corrupt_record_col: String,
+    treat_empty_as_null: bool,
+}
+
+impl Default for XmlOptions {
+    fn default() -> Self {
+        Self {
+            values: CsvOptions::default(),
+            exclude_attributes: false,
+            attribute_prefix: "_".to_owned(),
+            value_tag: "_VALUE".to_owned(),
+            row_tag: "ROW".to_owned(),
+            null_value: None,
+            ignore_surrounding_spaces: true,
+            fail_fast: false,
+            corrupt_record_col: "_corrupt_record".to_owned(),
+            treat_empty_as_null: false,
+        }
+    }
 }
 
 impl XmlOptions {
@@ -96,19 +120,38 @@ impl XmlOptions {
         let values = cast(entries.column(1), &DataType::Utf8)?;
         let (keys, values) = (keys.as_string::<i32>(), values.as_string::<i32>());
         for index in 0..keys.len() {
+            if keys.is_null(index) || values.is_null(index) {
+                continue;
+            }
             let (key, value) = (keys.value(index), values.value(index));
             match key.to_ascii_lowercase().as_str() {
                 "dateformat" => {
                     options.values.date_format = Some(ToJsonFunction::date_format_to_chrono(value)?)
                 }
-                "timestampformat" => {
+                "timestampformat" | "timestampntzformat" => {
                     options.values.timestamp_format =
                         Some(ToJsonFunction::timestamp_format_to_chrono(value)?)
                 }
                 "excludeattribute" => {
                     options.exclude_attributes = value.eq_ignore_ascii_case("true")
                 }
-                _ => return exec_err!("{function} option '{key}' is not supported"),
+                "attributeprefix" => options.attribute_prefix = value.to_owned(),
+                "valuetag" => options.value_tag = value.to_owned(),
+                "rowtag" => options.row_tag = value.to_owned(),
+                "nullvalue" => options.null_value = Some(value.to_owned()),
+                "ignoresurroundingspaces" => {
+                    options.ignore_surrounding_spaces = value.eq_ignore_ascii_case("true")
+                }
+                "mode" => {
+                    options.fail_fast = value.eq_ignore_ascii_case("FAILFAST");
+                }
+                "columnnameofcorruptrecord" => options.corrupt_record_col = value.to_owned(),
+                "treatemptyvaluesasnulls" => {
+                    options.treat_empty_as_null = value.eq_ignore_ascii_case("true")
+                }
+                "timezone" => options.values.session_timezone = Some(value.to_owned()),
+                // Spark ignores options that do not apply to single-row XML functions.
+                _ => {}
             }
         }
         Ok(options)
@@ -356,7 +399,20 @@ fn single_row_struct(fields: &Fields, values: Vec<ScalarValue>) -> Result<Scalar
 }
 
 fn convert_text(text: &str, schema: &JsonSchema, options: &XmlOptions) -> Result<ScalarValue> {
-    parse_field(text.trim(), schema, &options.values)
+    let normalized = if options.ignore_surrounding_spaces {
+        text.trim()
+    } else {
+        text
+    };
+    if options
+        .null_value
+        .as_deref()
+        .is_some_and(|nv| normalized == nv)
+        || (options.treat_empty_as_null && normalized.is_empty())
+    {
+        return ScalarValue::try_from(&arrow_data_type(schema));
+    }
+    parse_field(normalized, schema, &options.values)
 }
 
 fn convert_element(
@@ -373,13 +429,20 @@ fn convert_element(
     let mut values = Vec::with_capacity(fields.len());
     for field in fields {
         let data_type = arrow_data_type(&field.schema);
-        let value = if field.name == "_VALUE" {
+        let value = if field.name == options.value_tag {
             convert_text(&element_text(element), &field.schema, options)?
-        } else if let Some(attribute) = field
-            .name
-            .strip_prefix('_')
-            .and_then(|name| element.attribute(name))
+        } else if !options.exclude_attributes
+            && field
+                .name
+                .strip_prefix(options.attribute_prefix.as_str())
+                .and_then(|name| element.attribute(name))
+                .is_some()
         {
+            let attribute = field
+                .name
+                .strip_prefix(options.attribute_prefix.as_str())
+                .and_then(|name| element.attribute(name))
+                .unwrap();
             convert_text(attribute.value(), &field.schema, options)?
         } else {
             let children = child_elements(element, &field.name);
@@ -472,13 +535,15 @@ impl ScalarUDFImpl for FromXml {
         };
         let data_type = arrow_data_type(&schema);
         let mut options = XmlOptions::from_map(args.args.get(2), "from_xml")?;
-        options.values.session_timezone = args
-            .config_options
-            .execution
-            .time_zone
-            .as_ref()
-            .map(|timezone| timezone.to_string())
-            .or_else(|| Some("UTC".to_owned()));
+        if options.values.session_timezone.is_none() {
+            options.values.session_timezone = args
+                .config_options
+                .execution
+                .time_zone
+                .as_ref()
+                .map(|timezone| timezone.to_string())
+                .or_else(|| Some("UTC".to_owned()));
+        }
         let scalar = matches!(args.args[0], ColumnarValue::Scalar(_));
         let input = args.args[0].to_array(args.number_rows)?;
         let input = input.as_string::<i32>();
@@ -496,8 +561,10 @@ impl ScalarUDFImpl for FromXml {
             let value = match sxd_document::parser::parse(text) {
                 Ok(package) => match first_root_element(&package.as_document()) {
                     Some(root) => convert_element(root, &schema, &options)?,
+                    None if options.fail_fast => return Err(xml_error("from_xml")),
                     None => ScalarValue::try_from(&data_type)?,
                 },
+                Err(_) if options.fail_fast => return Err(xml_error("from_xml")),
                 Err(_) => ScalarValue::try_from(&data_type)?,
             };
             values.push(value);
@@ -570,7 +637,7 @@ fn infer_element(element: Element<'_>, options: &XmlOptions) -> Inferred {
     if !options.exclude_attributes {
         for attribute in element.attributes() {
             fields.insert(
-                format!("_{}", attribute.name().local_part()),
+                format!("{}{}", options.attribute_prefix, attribute.name().local_part()),
                 infer_text(attribute.value()),
             );
         }
@@ -604,7 +671,7 @@ fn infer_element(element: Element<'_>, options: &XmlOptions) -> Inferred {
         return infer_text(&text);
     }
     if !text.trim().is_empty() {
-        fields.insert("_VALUE".into(), infer_text(&text));
+        fields.insert(options.value_tag.clone(), infer_text(&text));
     }
     Inferred::Struct(fields)
 }
@@ -669,9 +736,10 @@ impl ScalarUDFImpl for SchemaOfXml {
         // Spark's default PERMISSIVE mode infers a malformed document as the
         // corrupt-record column.
         let corrupt = || {
-            Ok(ColumnarValue::Scalar(ScalarValue::Utf8(Some(
-                "STRUCT<_corrupt_record: STRING>".to_owned(),
-            ))))
+            Ok(ColumnarValue::Scalar(ScalarValue::Utf8(Some(format!(
+                "STRUCT<{}: STRING>",
+                options.corrupt_record_col
+            )))))
         };
         // Over-deep documents stay an error (stack protection), not corrupt.
         if nesting_depth(xml) > MAX_XML_DEPTH {
@@ -685,7 +753,7 @@ impl ScalarUDFImpl for SchemaOfXml {
         };
         let inferred = match infer_element(root, &options) {
             Inferred::Struct(fields) => Inferred::Struct(fields),
-            other => Inferred::Struct(BTreeMap::from([("_VALUE".to_owned(), other)])),
+            other => Inferred::Struct(BTreeMap::from([(options.value_tag.clone(), other)])),
         };
         Ok(ColumnarValue::Scalar(ScalarValue::Utf8(Some(
             format_inferred(&inferred),
@@ -749,9 +817,13 @@ fn write_element(
                 if column.is_null(row) {
                     continue;
                 }
-                if field.name() == "_VALUE" {
+                if field.name().as_str() == options.value_tag.as_str() {
                     value = Some(escape_xml(&format_atomic(&column, row, &options.values)?));
-                } else if let Some(attribute) = field.name().strip_prefix('_') {
+                } else if !options.exclude_attributes
+                    && !options.attribute_prefix.is_empty()
+                    && field.name().starts_with(options.attribute_prefix.as_str())
+                {
+                    let attribute = &field.name()[options.attribute_prefix.len()..];
                     attributes.push_str(&format!(
                         " {attribute}=\"{}\"",
                         escape_xml(&format_atomic(&column, row, &options.values)?)
@@ -837,7 +909,7 @@ impl ScalarUDFImpl for ToXml {
                 continue;
             }
             let mut text = String::new();
-            write_element(&mut text, "ROW", &input, row, 0, &options)?;
+            write_element(&mut text, &options.row_tag, &input, row, 0, &options)?;
             output.append_value(text.trim_end_matches('\n'));
         }
         let array: ArrayRef = Arc::new(output.finish());

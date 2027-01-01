@@ -10733,8 +10733,29 @@ impl ConnectSession {
             )));
         }
 
-        let csv_options = if format == "csv" {
-            Some(csv_writer_options(&write_options)?)
+        let session_time_zone = self
+            .sql
+            .get_spark_config("spark.sql.session.timeZone")
+            .unwrap_or_else(|| "UTC".to_owned());
+        let spark_csv_options = if format == "csv" {
+            Some(spark_csv_writer_options(&write_options, session_time_zone.clone())?)
+        } else {
+            None
+        };
+        let spark_json_options = if format == "json" {
+            let default_ignore_nulls = self
+                .sql
+                .get_spark_config("spark.sql.jsonGenerator.ignoreNullFields")
+                .map(|v| !v.eq_ignore_ascii_case("false"))
+                .unwrap_or(true);
+            let mut opts = spark_json_writer_options(&write_options, session_time_zone.clone())?;
+            if !write_options
+                .keys()
+                .any(|k| k.eq_ignore_ascii_case("ignoreNullFields"))
+            {
+                opts.ignore_null_fields = default_ignore_nulls;
+            }
+            Some(opts)
         } else {
             None
         };
@@ -10769,36 +10790,7 @@ impl ConnectSession {
                 .find(|(key, _)| key.eq_ignore_ascii_case("spark.rust.text.expectedPartitions"))
                 .and_then(|(_, value)| value.trim().parse::<usize>().ok());
             (line_sep, compression, rdd_layout, expected_partitions)
-        } else if format == "csv" {
-            ("\n", None, false, None)
         } else {
-            // Spark ignores options a format does not use (`header` on a
-            // Parquet write). Parquet/ORC options only pick codecs and
-            // encodings (ponytail: accepted, written with the default codec);
-            // JSON options that change the text written are refused.
-            let mut names = write_options
-                .keys()
-                .filter(|key| {
-                    format == "json"
-                        && [
-                            "dateformat",
-                            "timestampformat",
-                            "timestampntzformat",
-                            "linesep",
-                            "encoding",
-                            "charset",
-                            "pretty",
-                        ]
-                        .contains(&key.to_ascii_lowercase().as_str())
-                })
-                .cloned()
-                .collect::<Vec<_>>();
-            if !names.is_empty() {
-                return Err(ConnectError::UnsupportedPlan(format!(
-                    "native file writer does not yet support per-write options: {}",
-                    names.join(", ")
-                )));
-            }
             ("\n", None, false, None)
         };
         if format == "text"
@@ -11289,44 +11281,6 @@ impl ConnectSession {
                     .await?;
                 return Ok(());
             }
-            let explicit_nulls = format == "json"
-                && write_options.iter().any(|(key, value)| {
-                    key.eq_ignore_ascii_case("ignoreNullFields")
-                        && value.eq_ignore_ascii_case("false")
-                });
-            if explicit_nulls {
-                if remote || !write.partitioning_columns.is_empty() {
-                    return Err(ConnectError::UnsupportedPlan(
-                        "native JSON writer supports ignoreNullFields=false only for unpartitioned local paths".into(),
-                    ));
-                }
-                let batches = query.collect().await.map_err(ConnectError::Sql)?;
-                let mut writer = arrow_json::WriterBuilder::new()
-                    .with_explicit_nulls(true)
-                    .build::<_, arrow_json::writer::LineDelimited>(Vec::new());
-                for batch in &batches {
-                    writer
-                        .write(batch)
-                        .map_err(|error| ConnectError::UnsupportedPlan(error.to_string()))?;
-                }
-                writer
-                    .finish()
-                    .map_err(|error| ConnectError::UnsupportedPlan(error.to_string()))?;
-                let io = |error: std::io::Error| {
-                    ConnectError::UnsupportedPlan(format!(
-                        "could not write JSON to {write_target:?}: {error}"
-                    ))
-                };
-                std::fs::create_dir_all(target_path_obj).map_err(io)?;
-                let file = target_path_obj
-                    .join(format!("part-00000-{}-c000.json", uuid::Uuid::new_v4()));
-                std::fs::write(&file, writer.into_inner()).map_err(io)?;
-                engine_sql::write_hadoop_crc(&file).map_err(ConnectError::Sql)?;
-                let success = target_path_obj.join("_SUCCESS");
-                std::fs::write(&success, []).map_err(io)?;
-                engine_sql::write_hadoop_crc(&success).map_err(ConnectError::Sql)?;
-                return Ok(());
-            }
             if format == "text" {
                 if text_rdd_layout {
                     query
@@ -11432,12 +11386,13 @@ impl ConnectSession {
                     session_time_zone: conf("spark.sql.session.timeZone", "UTC"),
                 };
                 query
-                    .write_to_path_with_parquet(
+                    .write_to_path_with_spark_options(
                         &format,
                         write_target,
                         write.partitioning_columns.clone(),
                         write.sort_column_names.clone(),
-                        csv_options,
+                        spark_csv_options.as_ref(),
+                        spark_json_options.as_ref(),
                         compression.as_deref(),
                         Some(&parquet_options),
                     )
@@ -21508,32 +21463,23 @@ fn parse_option_char(name: &str, value: &str) -> Result<Option<u8>, ConnectError
     Ok(Some(byte))
 }
 
-fn csv_writer_options(
+fn parse_option_unicode_char(name: &str, value: &str) -> Result<Option<char>, ConnectError> {
+    let mut chars = value.chars();
+    let Some(ch) = chars.next() else {
+        return Ok(None);
+    };
+    if chars.next().is_some() {
+        return Err(ConnectError::UnsupportedPlan(format!(
+            "CSV option {name} must contain a single character"
+        )));
+    }
+    Ok(Some(ch))
+}
+
+fn spark_csv_writer_options(
     options: &HashMap<String, String>,
-) -> Result<datafusion::common::config::CsvOptions, ConnectError> {
-    const SUPPORTED: &[&str] = &[
-        "header",
-        "sep",
-        "delimiter",
-        "quote",
-        "escape",
-        "nullvalue",
-        "quoteall",
-        "compression",
-        "codec",
-        // Read-side or table options a write ignores, as Spark does (a
-        // `LOCATION` table keeps `path`).
-        "path",
-        "inferschema",
-        "mode",
-        "multiline",
-        "enforceschema",
-        "samplingratio",
-        "columnnameofcorruptrecord",
-        "pathglobfilter",
-        "recursivefilelookup",
-        "basepath",
-    ];
+    session_time_zone: String,
+) -> Result<engine_sql::spark_text_write::SparkCsvWriteOptions, ConnectError> {
     let mut normalized = HashMap::with_capacity(options.len());
     for (name, value) in options {
         let key = name.to_ascii_lowercase();
@@ -21542,18 +21488,6 @@ fn csv_writer_options(
                 "CSV writer option {name:?} duplicates another option case-insensitively"
             )));
         }
-    }
-    let mut unsupported = normalized
-        .keys()
-        .filter(|name| !SUPPORTED.contains(&name.as_str()))
-        .cloned()
-        .collect::<Vec<_>>();
-    unsupported.sort();
-    if !unsupported.is_empty() {
-        return Err(ConnectError::UnsupportedPlan(format!(
-            "native CSV writer does not support options: {}",
-            unsupported.join(", ")
-        )));
     }
 
     if let (Some(sep), Some(delimiter)) = (normalized.get("sep"), normalized.get("delimiter")) {
@@ -21564,35 +21498,129 @@ fn csv_writer_options(
             ));
         }
     }
-    let separator = normalized
-        .get("sep")
-        .or_else(|| normalized.get("delimiter"))
-        .copied()
-        .unwrap_or(",");
-    let delimiter = parse_option_char("sep", separator)?.ok_or_else(|| {
-        ConnectError::UnsupportedPlan("CSV writer option sep cannot be empty".into())
-    })?;
-    let quote = match normalized.get("quote") {
-        Some(value) => parse_option_char("quote", value)?.unwrap_or(0),
-        None => b'"',
+
+    let mut out = engine_sql::spark_text_write::SparkCsvWriteOptions {
+        session_time_zone,
+        ..Default::default()
     };
-    let escape = match normalized.get("escape") {
-        Some(value) => parse_option_char("escape", value)?,
-        None => Some(b'\\'),
-    };
-    let header = option_bool(&normalized, "header")?.unwrap_or(false);
-    let mut writer_options = datafusion::common::config::CsvOptions::default()
-        .with_has_header(header)
-        .with_delimiter(delimiter)
-        .with_quote(quote)
-        .with_escape(escape);
-    // Spark escapes quotes inside values (`\"`) instead of doubling them.
-    writer_options.double_quote = Some(escape.is_none());
-    if option_bool(&normalized, "quoteall")?.unwrap_or(false) {
-        writer_options.quote_style = datafusion::common::parsers::CsvQuoteStyle::Always;
+
+    if let Some(sep) = normalized.get("sep").or_else(|| normalized.get("delimiter")) {
+        if sep.is_empty() {
+            return Err(ConnectError::UnsupportedPlan(
+                "CSV writer option sep cannot be empty".into(),
+            ));
+        }
+        out.sep = (*sep).to_owned();
     }
-    writer_options.null_value = normalized.get("nullvalue").map(|value| (*value).to_owned());
-    Ok(writer_options)
+    if let Some(quote) = normalized.get("quote") {
+        out.quote = parse_option_unicode_char("quote", quote)?;
+    }
+    if let Some(escape) = normalized.get("escape") {
+        out.escape = parse_option_unicode_char("escape", escape)?;
+    }
+    if let Some(esc_esc) = normalized.get("chartoescapequoteescaping") {
+        out.char_to_escape_quote_escaping =
+            parse_option_unicode_char("charToEscapeQuoteEscaping", esc_esc)?;
+    }
+    if let Some(header) = option_bool(&normalized, "header")? {
+        out.header = header;
+    }
+    if let Some(quote_all) = option_bool(&normalized, "quoteall")? {
+        out.quote_all = quote_all;
+    }
+    if let Some(escape_quotes) = option_bool(&normalized, "escapequotes")? {
+        out.escape_quotes = escape_quotes;
+    }
+    if let Some(ignore_lead) = option_bool(&normalized, "ignoreleadingwhitespace")? {
+        out.ignore_leading_white_space = ignore_lead;
+    }
+    if let Some(ignore_trail) = option_bool(&normalized, "ignoretrailingwhitespace")? {
+        out.ignore_trailing_white_space = ignore_trail;
+    }
+    if let Some(null_value) = normalized.get("nullvalue") {
+        out.null_value = (*null_value).to_owned();
+    }
+    if let Some(empty_value) = normalized.get("emptyvalue") {
+        out.empty_value = Some((*empty_value).to_owned());
+    }
+    if let Some(date_format) = normalized.get("dateformat") {
+        out.date_format = Some((*date_format).to_owned());
+    }
+    if let Some(ts_format) = normalized.get("timestampformat") {
+        out.timestamp_format = Some((*ts_format).to_owned());
+    }
+    if let Some(ts_ntz_format) = normalized.get("timestampntzformat") {
+        out.timestamp_ntz_format = Some((*ts_ntz_format).to_owned());
+    }
+    if let Some(line_sep) = normalized.get("linesep") {
+        out.line_sep = (*line_sep).to_owned();
+    }
+    if let Some(encoding) = normalized
+        .get("encoding")
+        .or_else(|| normalized.get("charset"))
+    {
+        out.encoding = (*encoding).to_owned();
+    }
+    if let Some(tz) = normalized.get("timezone") {
+        out.session_time_zone = (*tz).to_owned();
+    }
+    if let Some(nan_value) = normalized.get("nanvalue") {
+        out.nan_value = (*nan_value).to_owned();
+    }
+    if let Some(pos_inf) = normalized.get("positiveinf") {
+        out.positive_inf = (*pos_inf).to_owned();
+    }
+    if let Some(neg_inf) = normalized.get("negativeinf") {
+        out.negative_inf = (*neg_inf).to_owned();
+    }
+    Ok(out)
+}
+
+fn spark_json_writer_options(
+    options: &HashMap<String, String>,
+    session_time_zone: String,
+) -> Result<engine_sql::spark_text_write::SparkJsonWriteOptions, ConnectError> {
+    let mut normalized = HashMap::with_capacity(options.len());
+    for (name, value) in options {
+        let key = name.to_ascii_lowercase();
+        if normalized.insert(key.clone(), value.as_str()).is_some() {
+            return Err(ConnectError::UnsupportedPlan(format!(
+                "JSON writer option {name:?} duplicates another option case-insensitively"
+            )));
+        }
+    }
+    let mut out = engine_sql::spark_text_write::SparkJsonWriteOptions {
+        session_time_zone,
+        ..Default::default()
+    };
+    if let Some(date_format) = normalized.get("dateformat") {
+        out.date_format = Some((*date_format).to_owned());
+    }
+    if let Some(ts_format) = normalized.get("timestampformat") {
+        out.timestamp_format = Some((*ts_format).to_owned());
+    }
+    if let Some(ts_ntz_format) = normalized.get("timestampntzformat") {
+        out.timestamp_ntz_format = Some((*ts_ntz_format).to_owned());
+    }
+    if let Some(line_sep) = normalized.get("linesep") {
+        out.line_sep = (*line_sep).to_owned();
+    }
+    if let Some(encoding) = normalized
+        .get("encoding")
+        .or_else(|| normalized.get("charset"))
+    {
+        out.encoding = (*encoding).to_owned();
+    }
+    if let Some(ignore_nulls) = option_bool(&normalized, "ignorenullfields")? {
+        out.ignore_null_fields = ignore_nulls;
+    }
+    if let Some(pretty) = option_bool(&normalized, "pretty")? {
+        out.pretty = pretty;
+    }
+    if let Some(tz) = normalized.get("timezone") {
+        out.session_time_zone = (*tz).to_owned();
+    }
+    Ok(out)
 }
 
 /// Options only CSV reads/writes use (lower case).

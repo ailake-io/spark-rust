@@ -590,8 +590,51 @@ pub(crate) fn format(
     let utc = local
         .checked_sub_signed(chrono::TimeDelta::seconds(i64::from(offset)))
         .unwrap_or(*local);
+    Ok(format_items(&items, local, &utc, &zone, offset))
+}
+
+/// Precompiled Spark `DateTimeFormatter` pattern for fast repeated formatting
+/// (e.g., CSV and JSON file writers).
+pub(crate) struct CompiledFormat {
+    items: Vec<Item>,
+}
+
+impl CompiledFormat {
+    pub(crate) fn compile(pattern: &str) -> Result<Self> {
+        if let Some(error) = crate::spark_datetime_parse::pattern_error(pattern, false) {
+            return Err(DataFusionError::Execution(error));
+        }
+        Ok(Self {
+            items: compile(pattern)?,
+        })
+    }
+
+    pub(crate) fn format_utc(&self, utc: &NaiveDateTime, zone: &Zone) -> String {
+        let offset = zone.offset_at_utc(utc);
+        let local = utc
+            .checked_add_signed(chrono::TimeDelta::seconds(i64::from(offset)))
+            .unwrap_or(*utc);
+        format_items(&self.items, &local, utc, zone, offset)
+    }
+
+    pub(crate) fn format_local(&self, local: &NaiveDateTime, zone: &Zone) -> String {
+        let offset = zone.offset_at_local(local);
+        let utc = local
+            .checked_sub_signed(chrono::TimeDelta::seconds(i64::from(offset)))
+            .unwrap_or(*local);
+        format_items(&self.items, local, &utc, zone, offset)
+    }
+}
+
+fn format_items(
+    items: &[Item],
+    local: &NaiveDateTime,
+    utc: &NaiveDateTime,
+    zone: &Zone,
+    offset: i32,
+) -> String {
     let mut out = String::new();
-    for item in &items {
+    for item in items {
         match item {
             Item::Literal(text) => out.push_str(text),
             Item::Value(field, min, sign) => {
@@ -616,11 +659,11 @@ pub(crate) fn format(
             Item::Text(field, style) => out.push_str(&text(local, *field, *style)),
             Item::Offset(index, zero) => out.push_str(&offset_text(offset, *index, zero)),
             Item::LocalizedOffset(full) => out.push_str(&localized_offset(offset, *full)),
-            Item::ZoneText { full, generic } => out.push_str(&zone.text(&utc, *full, *generic)),
+            Item::ZoneText { full, generic } => out.push_str(&zone.text(utc, *full, *generic)),
             Item::ZoneId => out.push_str(&zone.id),
         }
     }
-    Ok(out)
+    out
 }
 
 /// java.time's `LocalDate.of` / `LocalTime.of` checks, as Spark's

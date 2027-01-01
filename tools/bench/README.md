@@ -29,8 +29,17 @@ chmod +x tools/bench/run.sh
 tools/bench/run.sh
 ```
 
+To also run the 50M-row multi-file Big Data Parquet workload (16 Snappy Parquet
+files, ~1.1 GB on disk: 50M multi-key `GROUP BY`, 50M 3-way star-schema join,
+50M Top-20 global sort, and 50M scan → 25M Parquet ETL write, all streaming
+within the 3 GB memory cap):
+
+```bash
+BIGDATA=1 tools/bench/run.sh
+```
+
 Each engine runs sequentially under **4 CPU cores** (`taskset -c 0-3`) and
 **3 GB RAM** (`systemd-run --user --scope -p MemoryMax=3G`). Each query runs
-1 warm-up + 5 timed iterations (median reported), outputs are verified for
-numerical/exact equality across all three engines, and peak RSS (`VmHWM`) is
-read from `/proc/<pid>/status`.
+1 warm-up + 5 timed iterations (median reported; 3 iterations for Big Data
+queries), outputs are verified for numerical/exact equality across all three
+engines, and peak RSS (`VmHWM`) is read from `/proc/<pid>/status`.

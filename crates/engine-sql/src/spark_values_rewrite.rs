@@ -22,6 +22,8 @@ const END: &[Keyword] = &[
     Keyword::FULL,
     Keyword::HAVING,
     Keyword::WINDOW,
+    Keyword::PIVOT,
+    Keyword::UNPIVOT,
 ];
 
 pub(crate) fn rewrite_bare_values(sql: &str) -> Option<String> {
@@ -107,6 +109,103 @@ pub(crate) fn rewrite_bare_values(sql: &str) -> Option<String> {
                 .join(", ")
         ));
         changed = true;
+    }
+    changed.then(|| out.concat())
+}
+
+/// Wraps `FROM VALUES (...), (...)` in parentheses as `FROM (VALUES (...), (...))`
+/// when `PIVOT` or `UNPIVOT` appears in the query, because sqlparser only
+/// attaches trailing `PIVOT`/`UNPIVOT` clauses to a parenthesised derived table.
+pub(crate) fn parenthesize_values_for_pivot(sql: &str) -> Option<String> {
+    let upper = sql.to_ascii_uppercase();
+    if !upper.contains("VALUES") || (!upper.contains("PIVOT") && !upper.contains("UNPIVOT")) {
+        return None;
+    }
+    let bare_fixed = rewrite_bare_values(sql);
+    let sql = bare_fixed.as_deref().unwrap_or(sql);
+    let tokens = Tokenizer::new(&crate::spark_dialect::SparkDialect, sql)
+        .tokenize()
+        .ok()?;
+    let significant = |from: usize, step: isize| -> Option<usize> {
+        let mut index = from as isize + step;
+        while index >= 0 && (index as usize) < tokens.len() {
+            if !matches!(tokens[index as usize], Token::Whitespace(_)) {
+                return Some(index as usize);
+            }
+            index += step;
+        }
+        None
+    };
+    let is_word = |index: Option<usize>, keyword: Keyword| {
+        matches!(index.map(|i| &tokens[i]), Some(Token::Word(w)) if w.keyword == keyword)
+    };
+    let mut out = Vec::with_capacity(tokens.len() + 4);
+    let mut changed = bare_fixed.is_some();
+    let mut index = 0;
+    while index < tokens.len() {
+        let starts_values = is_word(Some(index), Keyword::VALUES)
+            && (is_word(significant(index, -1), Keyword::FROM)
+                || is_word(significant(index, -1), Keyword::JOIN))
+            && significant(index, 1).is_some_and(|next| tokens[next] == Token::LParen);
+        if !starts_values {
+            out.push(tokens[index].to_string());
+            index += 1;
+            continue;
+        }
+        // Scan one or more parenthesised tuples `( ... ) [, ( ... )]*`.
+        let mut cursor = significant(index, 1).unwrap();
+        let mut last_rparen = None;
+        loop {
+            if tokens.get(cursor) != Some(&Token::LParen) {
+                break;
+            }
+            let mut depth = 0_i32;
+            let mut end = None;
+            let mut pos = cursor;
+            while pos < tokens.len() {
+                match tokens[pos] {
+                    Token::LParen => depth += 1,
+                    Token::RParen => {
+                        depth -= 1;
+                        if depth == 0 {
+                            end = Some(pos);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                pos += 1;
+            }
+            let Some(rparen) = end else {
+                last_rparen = None;
+                break;
+            };
+            last_rparen = Some(rparen);
+            match significant(rparen, 1) {
+                Some(comma) if tokens[comma] == Token::Comma => {
+                    if let Some(next_tuple) = significant(comma, 1) {
+                        if tokens[next_tuple] == Token::LParen {
+                            cursor = next_tuple;
+                            continue;
+                        }
+                    }
+                    break;
+                }
+                _ => break,
+            }
+        }
+        if let Some(rparen) = last_rparen {
+            out.push("(".to_owned());
+            for tok in &tokens[index..=rparen] {
+                out.push(tok.to_string());
+            }
+            out.push(")".to_owned());
+            index = rparen + 1;
+            changed = true;
+        } else {
+            out.push(tokens[index].to_string());
+            index += 1;
+        }
     }
     changed.then(|| out.concat())
 }

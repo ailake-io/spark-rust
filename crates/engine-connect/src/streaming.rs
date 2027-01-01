@@ -7189,9 +7189,12 @@ fn local_partitioned_file_batch_output_root(
         return None;
     }
     match sink_format.to_ascii_lowercase().as_str() {
-        "parquet" | "json" if options.is_empty() => {}
+        "parquet" if options.is_empty() => {}
+        "json" => {
+            super::spark_json_writer_options(options, "UTC".to_owned()).ok()?;
+        }
         "csv" => {
-            super::csv_writer_options(options).ok()?;
+            super::spark_csv_writer_options(options, "UTC".to_owned()).ok()?;
         }
         // The native ORC and text writers currently reject partition columns.
         _ => return None,
@@ -7548,16 +7551,26 @@ async fn write_checkpointed_local_file_batch(
             }
             match format.as_str() {
                 "parquet" | "csv" | "json" => {
-                    let csv_options = if format == "csv" {
-                        Some(super::csv_writer_options(options)?)
+                    let session_tz = session
+                        .sql
+                        .get_spark_config("spark.sql.session.timeZone")
+                        .unwrap_or_else(|| "UTC".to_owned());
+                    let spark_csv = if format == "csv" {
+                        Some(super::spark_csv_writer_options(options, session_tz.clone())?)
+                    } else {
+                        None
+                    };
+                    let spark_json = if format == "json" {
+                        Some(super::spark_json_writer_options(options, session_tz)?)
                     } else {
                         None
                     };
                     query
-                        .write_single_file_to_path_with_options(
+                        .write_single_file_to_path_with_spark_options(
                             &format,
                             &staging_file.to_string_lossy(),
-                            csv_options,
+                            spark_csv.as_ref(),
+                            spark_json.as_ref(),
                         )
                         .await?;
                 }
